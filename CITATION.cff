@@ -27,7 +27,7 @@ authors:
 contact:
   - name: "RISE UP team"
     email: riseup-lab@googlegroups.com
-version: 0.1.0a1
+version: 0.1.0a2
 date-released: "2026-12-01"
 license: CC-BY-4.0
 repository-code: "https://github.com/RISEUP-Lab/riseup"

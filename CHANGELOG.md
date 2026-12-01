@@ -4,6 +4,15 @@ Every release of RISE UP and what it changed. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/); the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0a2] - 2026-12-01
+
+### Fixed
+
+- **macOS without the OpenMP library (`libomp`)**: RISE UP could not be imported and the dashboard
+  did not start, because scikit-digital-health imports LightGBM, whose macOS build needs `libomp`,
+  which macOS does not include. RISE UP uses no part of LightGBM, so where it cannot load, a
+  placeholder now stands in for it. Nothing RISE UP computes changes.
+
 ## [0.1.0a1] - 2026-12-01
 
 The first public release, and an **alpha**: commands, settings, file layouts and stored values may
@@ -61,4 +70,5 @@ processing again with the next.
   quality-check record. Until a later release guards against it, leave such a recording out of the
   participants file.
 
+[0.1.0a2]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a2
 [0.1.0a1]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a1

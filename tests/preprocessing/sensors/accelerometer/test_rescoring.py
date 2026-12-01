@@ -9,6 +9,8 @@ come from Webster's rules, and that skdh's own rescoring never runs.
 import numpy as np
 import pandas as pd
 import pytest
+# riseup.preprocessing before skdh, so that LightGBM's stand-in runs first where LightGBM cannot load.
+import riseup.preprocessing  # noqa: F401
 import skdh.sleep.sleep as skdh_sleep
 from skdh.sleep.sleep_classification import compute_sleep_predictions
 

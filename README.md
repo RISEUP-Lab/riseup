@@ -20,7 +20,7 @@ downstream is written against them. A dataset already in that format can be supp
 
 ## Status: alpha
 
-This is **0.1.0a1, an alpha release**. Commands, settings, file layouts and stored values may
+This is **0.1.0a2, an alpha release**. Commands, settings, file layouts and stored values may
 change from one alpha to the next without notice, and a dataset processed with one release may need
 processing again with the next. **Online novelty detection is included and under development**;
 **support for the All of Us Research Program's data will come in a later release**. What each

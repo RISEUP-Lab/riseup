@@ -3,7 +3,7 @@ name = "riseup"
 # Static for the alpha. A change of version moves every canonical store's build fingerprint
 # (`riseup.preprocessing.build_settings.FINGERPRINTED_PACKAGES` names this package), so a store
 # built under one version is not resumed under another: bump it only when no build is in flight.
-version = "0.1.0a1"
+version = "0.1.0a2"
 authors = [
     { name="Filippo Corponi" },
     { name="Bryan M. Li" },

@@ -18,13 +18,13 @@ rem delete %LOCALAPPDATA%\RISEUP (and %USERPROFILE%\.riseup, where the dashboard
 rem records of its runs).
 rem
 rem For testing a build that is not on PyPI yet, set RISEUP_SPEC to the requirement to install,
-rem for example: set "RISEUP_SPEC=riseup[dashboard] @ file:///C:/path/riseup-0.1.0a1-py3-none-any.whl"
+rem for example: set "RISEUP_SPEC=riseup[dashboard] @ file:///C:/path/riseup-0.1.0a2-py3-none-any.whl"
 rem
 rem This file must keep Windows line endings (CRLF): cmd.exe misreads labels in a file without them.
 
 setlocal EnableExtensions DisableDelayedExpansion
 
-set "RISEUP_VERSION=0.1.0a1"
+set "RISEUP_VERSION=0.1.0a2"
 set "RISEUP_EXTRAS=dashboard,e4,eplus,models,xgboost,search,explain,foundation"
 set "RISEUP_UV_VERSION=0.12.5"
 set "RISEUP_PYTHON_VERSION=3.14"

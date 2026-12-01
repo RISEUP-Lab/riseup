@@ -1,6 +1,6 @@
 # A guide to the RISE UP dashboard
 
-This guide to RISE UP 0.1.0a1, an alpha release, walks through the dashboard tab by tab: what each
+This guide to RISE UP 0.1.0a2, an alpha release, walks through the dashboard tab by tab: what each
 step does, in a few lines, and which library does the work. It is a short introduction; fuller
 documentation comes in a later release.
 
