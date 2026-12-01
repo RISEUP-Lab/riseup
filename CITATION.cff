@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "If you use RISE UP in your research, please cite it as below."
+type: software
+title: "RISE UP: Rest-activity Insights for Scalable Early-intervention Using Pre-trained models"
+abstract: >-
+  RISE UP is an open-source, one-stop platform for analysing data from
+  wearable devices in health research, used as a no-code dashboard or as a
+  Python package. It brings recordings from different devices to one common
+  format, the canonical tables, and runs processing, feature extraction,
+  machine-learning modelling (pre-trained foundation models for time series
+  included), analysis and visualisation on top of it, building on established
+  open-source packages. It is a research tool, not a clinical decision support
+  tool.
+authors:
+  - family-names: Corponi
+    given-names: Filippo
+    affiliation: Imperial College London
+    orcid: "https://orcid.org/0000-0002-6807-0617"
+  - family-names: Li
+    given-names: Bryan M.
+    affiliation: Imperial College London
+    orcid: "https://orcid.org/0000-0003-3144-4838"
+  - family-names: Calcinari
+    given-names: Giona
+    affiliation: Imperial College London
+    orcid: "https://orcid.org/0009-0003-3850-8248"
+contact:
+  - name: "RISE UP team"
+    email: riseup-lab@googlegroups.com
+version: 0.1.0a1
+date-released: "2026-12-01"
+license: CC-BY-4.0
+repository-code: "https://github.com/RISEUP-Lab/riseup"
+url: "https://github.com/RISEUP-Lab/riseup"
+keywords:
+  - wearables
+  - actigraphy
+  - rest-activity rhythms
+  - clinical research
+  - machine learning
+  - mental health
+  - digital phenotyping
+  - Python

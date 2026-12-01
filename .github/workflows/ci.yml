@@ -1,0 +1,125 @@
+# Continuous integration for riseup. No dataset is present here, so every test that needs one
+# skips with its reason.
+#
+#   checks   the lock matches pyproject.toml; every riseup.* and tests.* import resolves.
+#   tests    the test suite on Linux, the slow E4 pathway suite apart.
+#   wheel    build the sdist and the wheel, check their metadata, install the wheel with the
+#            dashboard and the E4 and EmbracePlus extras into a clean environment on Linux,
+#            Windows and macOS, and import every module and run every command's --help there.
+#   e4       the E4 pathway suite (about an hour and a half): weekly, and by hand.
+#
+# Actions are pinned by commit; the comment beside each names its release. Nothing here publishes.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC: the e4 job
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.12.5"
+  PYTHON_VERSION: "3.14"
+  MPLBACKEND: Agg
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: The lock matches pyproject.toml
+        run: uv lock --check
+      - name: Every riseup.* and tests.* import resolves
+        run: >-
+          uv run --frozen --no-dev --with pytest
+          pytest -q -p no:cacheprovider tests/test_dependency_direction.py::test_every_import_resolves
+
+  tests:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # On Linux the lock takes torch from PyTorch's CUDA 12.9 index: several GB of wheels.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install the development environment from the lock
+        run: uv sync --frozen
+      - name: The test suite, the E4 pathway suite apart
+        run: >-
+          uv run --frozen pytest -q -rs -p no:cacheprovider --durations=25
+          --ignore=tests/preprocessing/datasets/e4
+
+  wheel:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        # scikit-digital-health 0.17.15 publishes wheels for manylinux x86_64, win_amd64 and macOS
+        # 26 arm64 only; macos-26 is GitHub's macOS 26 arm64 image.
+        os: [ubuntu-24.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build the sdist and the wheel
+        run: uv build --out-dir dist
+      - name: Check their metadata
+        shell: bash
+        run: uvx --from twine twine check --strict dist/*
+      - name: Install the wheel into a clean environment
+        shell: bash
+        run: |
+          TEMP_DIR="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")"
+          uv venv --python ${{ env.PYTHON_VERSION }} "$TEMP_DIR/clean"
+          PY="$TEMP_DIR/clean/bin/python"
+          [ -x "$PY" ] || PY="$TEMP_DIR/clean/Scripts/python.exe"
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          uv pip install --python "$PY" "$(ls dist/*.whl)[dashboard,e4,eplus]"
+      - name: Every module imports and every command answers, from outside the checkout
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: '"$PY" -I "$GITHUB_WORKSPACE/scripts/check_install.py" --installed'
+
+  e4:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install the development environment from the lock
+        run: uv sync --frozen
+      - name: The E4 pathway suite
+        run: uv run --frozen pytest -q -rs -p no:cacheprovider tests/preprocessing/datasets/e4

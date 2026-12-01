@@ -1,0 +1,786 @@
+/* RISE UP dashboard -- presentation only.
+ *
+ * Read `riseup/dashboard/style.py` first: it says what this sheet is allowed
+ * to be responsible for and why it is injected rather than configured.
+ *
+ * The look is a printed research page: ink on a warm paper (a warm charcoal
+ * at night), headings in a book serif over body text in a sans, thin rules
+ * between sections rather than boxes, and one colour beyond the ink -- the
+ * sun's orange -- for what is active or what acts.
+ *
+ * Three rules hold this file together.
+ *
+ * 1. NO COLOUR LIVES HERE. Every colour is a `--riseup-*` custom property,
+ *    emitted by `style.apply()` from the palette Streamlit resolved for this
+ *    reader -- so the light and the dark look are two complete palettes rather
+ *    than one sheet with a dark patch bolted onto it, and neither can drift
+ *    from the wordmark, which is built from the same constants. The fallbacks
+ *    below are the daytime values, used only if the token block is missing.
+ * 2. NOTHING HERE MAY BE LOAD-BEARING. Streamlit's `data-testid` attributes,
+ *    and the `role` and `aria-*` attributes its widgets happen to carry, are
+ *    internal and get renamed between releases (1.63 moved its tabs from
+ *    `data-baseweb` to `role="tab"`), so every selector below is allowed to
+ *    stop matching. When one does the
+ *    page must merely look plainer -- never leak, never mislead, never hide
+ *    something a reader needed.
+ * 3. NO NETWORK. No `@import`, no webfont, no remote asset. The app runs on a
+ *    laptop or on a governed VM inside a perimeter that forbids egress, so a
+ *    stylesheet that fetches a font would render differently in the two places
+ *    and make a request from the second. Every face named is one the operating
+ *    system already has.
+ */
+
+:root {
+  /* Fallbacks only. `style.apply()` emits the palette in force ahead of this
+     sheet, and these values are what a page would use if it did not. */
+  --riseup-deep: #0f2d4a;
+  --riseup-mid: #2b5c8a;
+  --riseup-accent: #ce7c00;
+  --riseup-paper: #fcf9f3;
+  --riseup-ink: #1d1a16;
+  --riseup-muted: #665e54;
+  --riseup-line: #e4dccd;
+  --riseup-rule: #958a7a;
+  --riseup-surface: #fffefb;
+  --riseup-canvas: #f3eee4;
+  --riseup-primary: #a35800;
+  --riseup-link: #8c4a00;
+  --riseup-code-tint: rgba(29, 26, 22, 0.055);
+  --riseup-figure: #ffffff;
+
+  /* Barely round: `style.RADIUS`, which Streamlit's own widgets also take. */
+  --riseup-radius: 3px;
+  /* `--riseup-font` and `--riseup-mono` are not declared here, nor is
+     `--riseup-serif`: `style.FONT_FAMILY`, `style.MONO_FAMILY` and
+     `style.SERIF_FAMILY` are their one definitions, emitted by `style.apply()`,
+     because the same strings are also handed to Streamlit's own `theme.font`,
+     `theme.codeFont` and `theme.headingFont`, and two copies would drift. */
+}
+
+/* --- page frame ---------------------------------------------------------- */
+
+/* 🛑 The typeface is set through Streamlit's own `theme.font`, NOT from here.
+
+   This rule used to read `html, body, [class*="st-"], button, input, textarea,
+   select`, and that was a bug with a long tail. Streamlit's emotion classes all
+   begin `st-`, its icons are *ligatures* in a locally-shipped symbol font
+   (`MaterialSymbols-Rounded.woff2`, no network involved), and this sheet is
+   injected last -- so a selector of equal specificity overwrote the icon font
+   and left every icon rendering its own name as text, on top of the label
+   beside it. Expander chevrons came out as `_arrow_right` over their titles.
+
+   Exempting the icon span would have hung the fix on a `data-testid`, and a
+   renamed selector would put the garbled text back rather than leave the page
+   plainer -- the one thing this sheet may not do. So the blunt rule is gone:
+   `theme.font` reaches all of Streamlit's text and none of its icons, and what
+   stays here is the page ground only. The headings' serif comes the same way,
+   through `theme.headingFont`. */
+html,
+body {
+  font-family: var(--riseup-font);
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+.block-container {
+  max-width: 1180px;
+  padding-top: 2rem;
+  padding-bottom: 1rem;
+}
+
+/* Streamlit's own top bar carries the running indicator and the menu. Left
+   opaque it draws a hard edge across the brand block underneath it. */
+[data-testid="stHeader"] {
+  background: transparent;
+}
+
+/* --- brand: the masthead -------------------------------------------------- */
+
+.riseup-brand {
+  display: flex;
+  justify-content: center;
+  padding: 0.1rem 0 1.05rem;
+}
+
+.riseup-brand__logo {
+  width: 252px;
+  max-width: 62vw;
+  height: auto;
+}
+
+/* Where Streamlit has not said which theme is in force, both wordmarks are in
+   the markup and one is shown, keyed on the same signal as the fallback
+   palette (`style.header`, `style.theme_css`). A browser that reports no
+   preference gets the daytime mark, which is the one that reads on Streamlit's
+   own default page. */
+.riseup-brand__logo--dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .riseup-brand__logo--light {
+    display: none;
+  }
+  .riseup-brand__logo--dark {
+    display: block;
+  }
+}
+
+/* A newspaper's masthead rule: a heavy line over a hairline, in the ink. It
+   separates the brand from the section strip under it, which otherwise
+   floats. The wordmark carries the colour; the rule does not compete. */
+.riseup-rule {
+  height: 5px;
+  margin: 0;
+  border-top: 2px solid var(--riseup-ink);
+  border-bottom: 1px solid var(--riseup-ink);
+  background: transparent;
+}
+
+/* Kept in the document for screen readers and the browser's own outline, not
+   drawn: the wordmark above already says it, and saying it twice is noise. */
+.riseup-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* --- the home page ------------------------------------------------------- */
+
+/* The standfirst: the line a journal sets under a title, in the heading's
+   serif and its italic, larger than the text and lighter than a heading.
+   `.stApp p` lifts it over Streamlit's own paragraph rule, which would
+   otherwise set it at the body size. */
+.stApp p.riseup-banner {
+  margin: 1.3rem 0 2rem;
+  text-align: center;
+  font-family: var(--riseup-serif);
+  font-size: 1.62rem;
+  font-style: italic;
+  font-weight: 400;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  color: var(--riseup-ink);
+}
+
+/* A supplied figure carries its own background. This one is black line art over
+   pastel fills, so it is drawn on a card that stays white in both themes rather
+   than having its ground keyed out -- which would erase every outline and label
+   at night and leave the fills floating. `style.Palette.figure_ground` is where
+   that decision is written down. */
+.riseup-figure {
+  margin: 0 0 2rem;
+  padding: 1.1rem;
+  border: 1px solid var(--riseup-line);
+  border-radius: var(--riseup-radius);
+  background: var(--riseup-figure);
+  text-align: center;
+}
+
+.riseup-figure img {
+  width: 100%;
+  max-width: 1100px;
+  height: auto;
+}
+
+/* Prose runs as wide as the page's other blocks, so the sections line up. */
+.stApp p.riseup-prose {
+  margin: 0 0 1.1rem;
+  font-size: 1rem;
+  line-height: 1.7;
+  color: var(--riseup-ink);
+}
+
+.riseup-contact {
+  font-family: var(--riseup-mono);
+  font-size: 0.92rem;
+  color: var(--riseup-link);
+  text-decoration: none;
+  border-bottom: 1px solid var(--riseup-line);
+}
+
+/* A hovered link darkens to the ink and only its underline turns to the
+   sun's amber: a graphic ink, 3:1 on the paper, enough for a line and short of
+   the 4.5:1 that words need. */
+.riseup-contact:hover {
+  color: var(--riseup-ink);
+  border-bottom-color: var(--riseup-accent);
+}
+
+/* --- tabs: the section strip --------------------------------------------- */
+
+/* The tab strip reads as a journal's section line: small capitals, spaced,
+   in the quieter ink; the open section in the ink itself, underlined in the
+   orange (Streamlit's own selection indicator, in the primary). The label's
+   colour is held to the ink rather than left to Streamlit, which would set it
+   in the primary -- a colour chosen to carry a white label, and short of
+   4.5:1 for words on the night ground. */
+.stTabs [role="tablist"] {
+  gap: 0 1.75rem;
+  border-bottom: 1px solid var(--riseup-line);
+}
+
+/* Streamlit draws its own soft 2px line under the strip; the hairline above
+   replaces it, so the strip has one crisp rule rather than a smudge. */
+.stTabs [role="tablist"]::after {
+  background: transparent;
+}
+
+.stTabs [role="tab"] {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* The main strip is centred under the masthead, by auto margins on its first
+   and last tab rather than by centring the row: where the tabs overflow, at
+   phone width, the margins fall to nothing and the strip still scrolls from
+   its first tab, which a centred row would push out of reach. */
+.stTabs [role="tablist"] > [role="tab"]:first-child {
+  margin-left: auto;
+}
+
+.stTabs [role="tablist"] > [role="tab"]:last-child {
+  margin-right: auto;
+}
+
+.stTabs [role="tab"] p {
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--riseup-muted);
+}
+
+.stTabs [role="tab"]:hover p,
+.stTabs [role="tab"][aria-selected="true"] p {
+  color: var(--riseup-ink);
+}
+
+/* A tab strip inside a tab (Explore's Cohort and Recording) is a sub-section:
+   the same strip in sentence case, so the two levels do not look alike. */
+.stTabs .stTabs [role="tab"] p {
+  font-size: 0.92rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* ...and it starts at the left edge of the column, as the text under it does. */
+.stTabs .stTabs [role="tablist"] > [role="tab"]:first-child {
+  margin-left: 0;
+}
+
+.stTabs .stTabs [role="tablist"] > [role="tab"]:last-child {
+  margin-right: 0;
+}
+
+[data-testid="stTabPanel"] {
+  padding-top: 1.15rem;
+}
+
+/* --- motion: a page arrives ------------------------------------------------ */
+
+/* Opening a tab fades its contents in and lifts them a few pixels, so moving
+   between pages reads as a change rather than a jump. Streamlit replaces a
+   page's contents on each run, so there is no fade-out to pair with it: the new
+   page arrives, nothing cross-fades. A step on Study design or Models arrives
+   the same way: its box is keyed by the step's number (`steps.body_container_key`),
+   so a new step is a new box. Only for readers who have not asked their
+   system for less motion, and with no `animation-fill-mode`: where the
+   animation does not run, the panel simply shows at once, as it did before. */
+@keyframes riseup-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* A tab is drawn only once it is open (`app.py`), so for the first frames after
+   a click its panel is empty and the page's contents stream in over the next
+   few hundred milliseconds. A page's fade therefore waits a moment at nothing
+   before it starts, so it plays over the contents rather than over an empty
+   panel, and runs a little longer than a step's, whose box opens on a page that
+   is already there. */
+@keyframes riseup-arrive-page {
+  0%,
+  18% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stTabs [data-testid="stTabPanel"] {
+    animation: riseup-arrive-page 0.34s ease-out;
+  }
+
+  [class*="st-key-"][class*="-steps-body-"] {
+    animation: riseup-arrive 0.24s ease-out;
+  }
+
+  /* Back from hidden (below), the colophon fades in after the page has
+     settled, by which time a long page has carried it out of the window. */
+  .riseup-footer {
+    transition: opacity 0.4s ease-out 0.35s;
+  }
+}
+
+/* While those contents stream in, the colophon under the tabs would sit just
+   under the tab strip and then be pushed down in jumps. So the open page is at
+   least about a window tall, which keeps the colophon at the foot of the window
+   on a short page and below it on a long one; and in the instant between the
+   click and the first line, while the open panel holds nothing at all, the
+   colophon is hidden. It is never hidden on a page with anything on it, and
+   where these selectors stop matching it simply shows, as it did before. */
+.stTabs [data-testid="stTabPanel"][role="tabpanel"]:not(.stTabs .stTabs [data-testid="stTabPanel"]) {
+  min-height: calc(100vh - 24rem);
+}
+
+[data-testid="stMain"]:has(
+    .stTabs [data-testid="stTabPanel"][role="tabpanel"] > [data-testid="stVerticalBlock"]:empty
+  )
+  .riseup-footer {
+  visibility: hidden;
+  opacity: 0;
+  transition: none;
+}
+
+/* --- headings and body text ---------------------------------------------- */
+
+/* The serif itself comes from `theme.headingFont`. Streamlit's own heading
+   sizes are set by an emotion class that lands after this sheet, so the size
+   is the one place here that has to insist. A default h2 is display-sized,
+   which is the right weight for a magazine cover and the wrong one for a
+   section of a working tool. */
+.stApp h1,
+.stApp h2,
+.stApp h3,
+.stApp h4 {
+  color: var(--riseup-ink);
+}
+
+.stApp h2 {
+  font-size: 2.05rem !important;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.012em;
+  padding-bottom: 0.3rem;
+}
+
+.stApp h3 {
+  font-size: 1.32rem !important;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.006em;
+  margin-top: 1.5rem;
+}
+
+.stApp h4 {
+  font-size: 1.08rem !important;
+  font-weight: 700;
+}
+
+/* A section reads as a section only if something marks where it starts. A
+   hairline across the column is quieter than a box and survives a long
+   page, as the rules between a journal's sections do. Only a section of the
+   page itself: a heading inside a card or a column is already set apart. */
+[data-testid="stTabPanel"] > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] h3 {
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--riseup-line);
+}
+
+/* Inline code: the system's monospace, its colour from `theme.codeTextColor`
+   (the wordmark's steel blue), on a faint ink wash. */
+code {
+  font-family: var(--riseup-mono);
+  font-size: 0.86em;
+  color: var(--riseup-mid);
+  background: var(--riseup-code-tint);
+  padding: 0.08em 0.34em;
+  border-radius: var(--riseup-radius);
+}
+
+/* A code block sits on the recessed wash, edged by a hairline. */
+[data-testid="stCode"] pre {
+  border: 1px solid var(--riseup-line);
+  border-radius: var(--riseup-radius);
+}
+
+/* Links in running text: the accent, underlined finely, the underline taking
+   the sun's amber when hovered. */
+.stMarkdown a {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+}
+
+.stMarkdown a:hover {
+  text-decoration-color: var(--riseup-accent);
+}
+
+/* --- controls ------------------------------------------------------------ */
+
+/* 🛑 The step bars (Study design, Models) are rows of these buttons with about
+   95 px of room for each label at a 1,020 px column: the size, weight,
+   letter-spacing and padding below are the ones the bars were measured with,
+   so a change here that widens a label cuts "① Analysis". Only the corners
+   and the shadow differ from the last look. */
+.stButton button,
+.stFormSubmitButton button,
+.stDownloadButton button {
+  border-radius: var(--riseup-radius);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  padding: 0.42rem 1.15rem;
+  transition: transform 0.06s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.stButton button:active,
+.stFormSubmitButton button:active {
+  transform: translateY(1px);
+}
+
+/* A secondary button is found by its edge, so the edge is a rule (3:1 on the
+   paper) rather than a hairline. Hovered or focused, Streamlit's own orange
+   takes over. */
+.stButton button[kind^="secondary"]:not(:hover):not(:focus-visible),
+.stFormSubmitButton button[kind^="secondary"]:not(:hover):not(:focus-visible),
+.stDownloadButton button[kind^="secondary"]:not(:hover):not(:focus-visible) {
+  border-color: var(--riseup-rule);
+}
+
+/* A list of folders reads as a list, not as a row of centred captions. Scoped
+   to the dialog so it reaches the picker and nothing else; if the selector is
+   renamed the labels centre again, which is plainer and still legible. */
+[data-testid="stDialog"] .stButton button {
+  justify-content: flex-start;
+  text-align: left;
+  font-weight: 500;
+}
+
+/* A form is a section of the page, not a card on it: a rule in the ink opens
+   it and a hairline closes it, with no box between. */
+[data-testid="stForm"] {
+  border: 0;
+  border-top: 1px solid var(--riseup-ink);
+  border-bottom: 1px solid var(--riseup-line);
+  border-radius: 0;
+  padding: 1.05rem 0 0.75rem;
+  background: transparent;
+}
+
+/* A text box is a field on the paper: a shade lighter than it, edged by a
+   rule (3:1) while idle. Focused, Streamlit's own orange edge shows, which is
+   why the rule steps aside then. */
+[data-testid="stTextInputRootElement"],
+[data-testid="stTextAreaRootElement"],
+[data-testid="stNumberInputContainer"],
+[data-testid="stDateInputField"],
+[data-testid="stSelectbox"] [role="group"],
+[data-testid="stMultiSelect"] [role="group"] {
+  background-color: var(--riseup-surface);
+}
+
+[data-testid="stTextInputRootElement"]:not(:focus-within),
+[data-testid="stTextAreaRootElement"]:not(:focus-within),
+[data-testid="stNumberInputContainer"]:not(:focus-within),
+[data-testid="stDateInputField"]:not(:focus-within),
+[data-testid="stSelectbox"] [role="group"]:not(:focus-within),
+[data-testid="stMultiSelect"] [role="group"]:not(:focus-within) {
+  border-color: var(--riseup-rule);
+}
+
+/* A chosen segment or pill keeps Streamlit's orange edge and wash; its words
+   take the link's colour, the accent deep enough to read as text on both
+   grounds (Streamlit would set them in the primary, which on the night
+   ground is a mark's colour rather than a word's). */
+[data-testid="stButtonGroup"] button[data-selected]:not([data-disabled]) {
+  color: var(--riseup-link);
+}
+
+[data-testid="stTextInputRootElement"] input,
+[data-testid="stNumberInputContainer"] input,
+[data-testid="stTextAreaRootElement"] textarea {
+  background-color: transparent;
+}
+
+/* --- the step bars -------------------------------------------------------- */
+
+/* Each bar is a contents line between two rules, the ink above and a hairline
+   below, so it reads as the page's table of contents rather than a row of
+   loose buttons. Every rule in this section is scoped to the bar's container
+   (its `st-key-*-steps` class, which a script also uses to find the bar, so
+   nothing here hides or moves it), and each is decoration only: where a
+   selector stops matching, that piece of the bar falls back to Streamlit's own
+   look -- a filled orange button, orange words -- which is plainer and still
+   reads. */
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) {
+  border-top: 1px solid var(--riseup-ink);
+  border-bottom: 1px solid var(--riseup-line);
+  padding: 0.85rem 0 0.35rem;
+}
+
+/* A step's name sits over the centre of its column, where Streamlit already
+   centres the two lines under it, so a name and its state share one axis. */
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "])
+  [data-testid="stColumn"] [data-testid="stElementContainer"]:has(> .stButton) {
+  align-self: center;
+}
+
+/* A hairline between steps, in the middle of the gap Streamlit leaves between
+   columns. Not where the columns stack, at phone width. */
+@media (min-width: 640px) {
+  :is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "])
+    [data-testid="stColumn"] + [data-testid="stColumn"] {
+    position: relative;
+  }
+  :is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "])
+    [data-testid="stColumn"] + [data-testid="stColumn"]::before {
+    content: "";
+    position: absolute;
+    top: 0.15rem;
+    bottom: 0.15rem;
+    left: -0.5rem;
+    border-left: 1px solid var(--riseup-line);
+  }
+}
+
+/* In a bar, orange means where you are, as in the tab strip above it. The
+   step on screen (Streamlit's primary button) is drawn as the open tab is:
+   its name in the ink and bold, the orange indicator under the name, no
+   filled box. The indicator is a background the width of the label (the
+   button less its padding), so it changes no size. The other steps are set a
+   weight lighter, and a hovered one takes a grey indicator rather than
+   turning orange. */
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="primary"],
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="primary"]:hover,
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="primary"]:active,
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="primary"]:focus {
+  color: var(--riseup-ink);
+  font-weight: 700;
+  border-color: transparent;
+  background: linear-gradient(var(--riseup-primary), var(--riseup-primary))
+    center bottom / calc(100% - 2.3rem) 2px no-repeat transparent;
+  box-shadow: none;
+}
+
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="tertiary"] {
+  font-weight: 500;
+}
+
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "]) button[kind="tertiary"]:not(:disabled):hover {
+  color: var(--riseup-ink);
+  background: linear-gradient(var(--riseup-rule), var(--riseup-rule))
+    center bottom / calc(100% - 2.3rem) 2px no-repeat transparent;
+}
+
+/* A step still to choose (or on hold) reads in the quieter ink with its ○:
+   Streamlit sets its words in orange as an inline style, which only
+   `!important` outranks, and the state's own icon (named in its `aria-label`)
+   is how the rule finds it. Done stays green; optional and not needed stay
+   grey. Outside the bars orange keeps its meaning: "Cannot run as it stands"
+   on a model card is still orange. */
+:is([class*="st-key-"][class$="-steps"], [class*="st-key-"][class*="-steps "])
+  [data-testid="stCaptionContainer"]
+  .stMarkdownColoredText:has(> [aria-label="radio_button_unchecked icon"]) {
+  color: var(--riseup-muted) !important;
+}
+
+/* --- messages ------------------------------------------------------------ */
+
+/* The capability report is a column of these, and a stack of flat tinted
+   blocks is hard to scan. A rule down the left edge in the message's own
+   colour (Streamlit sets it as the text colour) gives each one an edge to
+   start at, as a margin note in a journal has. */
+[data-testid="stAlertContainer"] {
+  border-radius: var(--riseup-radius);
+  border-left: 3px solid currentColor;
+}
+
+[data-testid="stAlert"] p {
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+/* An expander is a section that folds: a hairline above and below rather than
+   a box, its title in the text's weight. */
+[data-testid="stExpander"] details {
+  border: 0;
+  border-top: 1px solid var(--riseup-line);
+  border-bottom: 1px solid var(--riseup-line);
+  border-radius: 0;
+  background: transparent;
+}
+
+[data-testid="stExpander"] summary {
+  padding-left: 0.15rem;
+  padding-right: 0.15rem;
+}
+
+[data-testid="stExpander"] summary p {
+  font-weight: 600;
+}
+
+[data-testid="stExpander"] summary:hover,
+[data-testid="stExpander"] summary:hover p {
+  color: var(--riseup-link);
+}
+
+[data-testid="stCaptionContainer"] p,
+.stCaption p {
+  font-size: 0.83rem;
+  line-height: 1.55;
+  color: var(--riseup-muted);
+}
+
+/* --- a running job's bar -------------------------------------------------- */
+
+/* `style.progress`: one line in the body type over a thin rule, filled in the
+   sun's amber as far as the job has come. Every running job draws this one
+   bar, so a build, an experiment and a demo read alike. The figures are set
+   tabular, so the line does not shiver as they change every few seconds. */
+.riseup-progress {
+  margin: 0.2rem 0 0.9rem;
+}
+
+.riseup-progress__text {
+  font-size: 0.92rem;
+  line-height: 1.45;
+  color: var(--riseup-ink);
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 0.45rem;
+}
+
+.riseup-progress__track {
+  position: relative;
+  height: 6px;
+  border-radius: var(--riseup-radius);
+  background: var(--riseup-line);
+  overflow: hidden;
+}
+
+.riseup-progress__fill {
+  height: 100%;
+  border-radius: var(--riseup-radius);
+  background: var(--riseup-accent);
+}
+
+/* Nothing counted yet: a short mark on the track, still where the reader asked
+   for less motion, gliding along it otherwise. */
+.riseup-progress--waiting .riseup-progress__fill {
+  width: 28%;
+  opacity: 0.55;
+}
+
+@keyframes riseup-progress-wait {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(360%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .riseup-progress__fill {
+    transition: width 0.6s ease-out;
+  }
+
+  .riseup-progress--waiting .riseup-progress__fill {
+    animation: riseup-progress-wait 1.6s ease-in-out infinite;
+  }
+}
+
+/* --- tables -------------------------------------------------------------- */
+
+/* `st.dataframe` draws on a canvas the sheet cannot reach: its header wash and
+   rules come from `style.theme_options`. An HTML table (`st.table`, a
+   markdown table) is set as a journal sets one: a rule in the ink above and
+   under the header, hairlines between rows, no vertical lines, figures in
+   aligned digits. */
+.stApp table {
+  border-collapse: collapse;
+  border-top: 1px solid var(--riseup-ink);
+  border-bottom: 1px solid var(--riseup-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.stApp table th {
+  border: 0;
+  border-bottom: 1px solid var(--riseup-ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--riseup-muted);
+  background: transparent;
+}
+
+.stApp table td {
+  border: 0;
+  border-bottom: 1px solid var(--riseup-line);
+}
+
+[data-testid="stDataFrame"] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- footer: the colophon ------------------------------------------------ */
+
+/* The acknowledgement is set like a book's colophon, in the serif's italic and
+   in the ink rather than the quieter grey, so that "Funded by Wellcome" reads
+   as a statement at the foot of every page rather than as small print. */
+.riseup-footer {
+  margin-top: 2.8rem;
+  padding: 1.05rem 0 2.4rem;
+  border-top: 1px solid var(--riseup-ink);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.6rem;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--riseup-muted);
+}
+
+.riseup-footer__funders {
+  font-family: var(--riseup-serif);
+  font-size: 0.98rem;
+  font-style: italic;
+  color: var(--riseup-ink);
+}
+
+.riseup-footer a {
+  color: var(--riseup-ink);
+  font-style: normal;
+  font-weight: 700;
+  text-decoration: none;
+  border-bottom: 1px solid var(--riseup-rule);
+}
+
+.riseup-footer a:hover {
+  color: var(--riseup-link);
+  border-bottom-color: var(--riseup-accent);
+}
+
+.riseup-footer__note {
+  text-align: right;
+  flex: 1 1 260px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}

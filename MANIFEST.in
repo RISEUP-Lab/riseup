@@ -1,0 +1,3 @@
+# The sdist holds the package, its metadata and its licence files, nothing else.
+# setuptools adds tests/test*.py by default; the tests need the repository around them.
+prune tests

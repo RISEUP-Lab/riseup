@@ -1,0 +1,9 @@
+# Every text file is stored and checked out with LF line endings, on every operating system. Some
+# code reads files by their exact bytes (a fingerprint, a hash, a frozen configuration), so a
+# Windows checkout that rewrote line endings to CRLF would read as changed inputs. Git detects
+# binary files and leaves them alone.
+* text=auto eol=lf
+
+# The Windows launcher is the exception: cmd.exe misreads a batch file's labels without CRLF line
+# endings, so it is stored and checked out byte for byte, with the CRLF it is written with.
+launchers/*.bat -text

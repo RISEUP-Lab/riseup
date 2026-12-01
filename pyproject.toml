@@ -1,0 +1,335 @@
+[project]
+name = "riseup"
+# Static for the alpha. A change of version moves every canonical store's build fingerprint
+# (`riseup.preprocessing.build_settings.FINGERPRINTED_PACKAGES` names this package), so a store
+# built under one version is not resumed under another: bump it only when no build is in flight.
+version = "0.1.0a1"
+authors = [
+    { name="Filippo Corponi" },
+    { name="Bryan M. Li" },
+    { name="Giona Calcinari" },
+]
+# The shared mailbox, which reaches the team: the address the code of conduct and the
+# dashboard's Contact tab give too.
+maintainers = [
+    { name="RISE UP team", email="riseup-lab@googlegroups.com" },
+]
+description = "RISE UP: Rest-activity Insights for Scalable Early-intervention Using Pre-trained models. A one-stop platform for analysing wearable data in health research. Funded by Wellcome Mental Health Data Prize UK (2026), delivered by Social Finance."
+readme = "README.md"
+# PEP 639. The whole package is under CC-BY-4.0, the code adapted from the Pretrained Actigraphy
+# Transformer included (NOTICE says where it comes from).
+license = "CC-BY-4.0"
+license-files = ["LICENSE", "NOTICE"]
+# One minor release of Python, the one every pinned dependency ships wheels for: pandas 2.3 and
+# scikit-digital-health 0.17.15 publish none above 3.14, so on 3.15 both would build from source.
+requires-python = ">=3.14,<3.15"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+]
+keywords = [
+    "wearables",
+    "wearable foundation models",
+    "mental-health",
+    "mHealth",
+]
+# The core is what `riseup/preprocessing/` imports, and nothing else. Anything a
+# single subpackage needs is an extra below -- see `riseup[models]` in particular,
+# whose torch stack is ~2-3 GB and must not be the price of reading a table.
+# `pyarrow` is core deliberately: it is how every store addresses a bucket
+# (`pyarrow.fs`), never `gcsfs` or `gsutil`.
+dependencies = [
+    # NumPy 2.5 deprecated the generic `timedelta64` unit, and 2.7 may make it an error. With
+    # pandas 2.3 that error would stop every Axivity build inside skdh's day windowing, so the
+    # cap holds until pandas 3 is accepted (below) or skdh's day windowing no longer hits it.
+    "numpy<2.7",
+    # pandas 3 is the release nobody has checked: its default text dtype is `str`, which the
+    # gates (`schema.py`) do not accept, so an install that resolves afresh (`uv tool
+    # install`, `pip install`) and gets pandas 3 refuses every participants file. The lower
+    # bound is the minor release the lock holds; the upper bound is lifted only once the gates
+    # accept pandas 3's dtypes and the tests pass against it.
+    "pandas>=2.3,<3",
+    "pyarrow",
+    "scipy",
+    "tqdm",
+    # The packages the signal processing wraps are bounded to the releases the code was
+    # checked against: the lower bound is the audited release, the upper bound the next
+    # release, which nobody has checked. A new release can change stored values with no
+    # error, so a bound is widened only after the tests that pin their behaviour pass
+    # against the new release.
+    # scikit-digital-health is the tighter case: Webster's sleep rescoring reaches into
+    # skdh's internals, which no release promises to keep (during each `Sleep.predict` it
+    # replaces the function `skdh.sleep.sleep` calls to score sleep minute by minute). The
+    # build record (`wearables/_BUILD.json`) holds the versions that built each store.
+    "scikit-digital-health>=0.17.15,<0.17.16",
+    # Static figures for papers and notebooks, and the base of the `riseup[viz]` stack.
+    # Kept core because notebooks that read the canonical tables import them.
+    "matplotlib",
+    "seaborn",
+    # psutil reads the memory free now on every OS (riseup/preprocessing/io/processes.py,
+    # memory_free_bytes): a build on several cores fits how many it runs at once to it, and the
+    # Preprocess page says it. On Windows it also answers the process questions the run marker
+    # and the dashboard's jobs ask, where Windows has no signal 0, /proc or ps; POSIX keeps
+    # os.kill, /proc and ps for those.
+    "psutil",
+    # Windows only. tzdata is the IANA time zone database zoneinfo reads, which Windows does
+    # not ship (pandas requires it today; riseup names it itself).
+    "tzdata; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+# Per-cohort dependencies, deliberately optional. Nothing under riseup/ may import these at
+# module level -- they load lazily, inside the functions that need them, so
+# `import riseup.preprocessing.datasets` stays free for everyone without All of Us access.
+#
+# Also required, but not installable from PyPI: the `gsutil` and `wb` CLIs, both
+# provided by the Verily Workbench image.
+aou = [
+    "google-cloud-bigquery",
+    "google-cloud-bigquery-storage>=2.0.0",
+    "db-dtypes",
+    "duckdb",
+    "gcsfs",
+    "google-cloud-storage",
+    # Used by the All of Us pathway's own tooling. pgeocode downloads the
+    # GeoNames US table on first use (cache: PGEOCODE_DATA_DIR).
+    "comorbidipy>=0.8",
+    "pgeocode",
+]
+e4 = [
+    # Bounded like scikit-digital-health above, for the same reason.
+    "neurokit2>=0.2.13,<0.2.14",
+]
+eplus = [
+    "fastavro>=1.12.2",
+]
+# The visualisation library. Streamlit is deliberately NOT here: `viz/`
+# draws and the dashboard orchestrates, so a streamlit dependency in this
+# library would be the layering violation that `views/` must not import it is
+# there to prevent. Datashader is what makes a raw-signal pane honest -- one
+# night of 100 Hz triaxial is 8.6 M points, and decimating drops exactly the
+# brief non-wear and saturation excursions such a pane exists to show.
+viz = [
+    "datashader",
+    "plotly",
+]
+# The no-code dashboard. Pulls `riseup[viz]`, because the dashboard is the only
+# package that may depend on all the others.
+dashboard = [
+    "riseup[viz]",
+    "streamlit",
+]
+# Held out of the core because the torch stack is ~2-3 GB, which is not a
+# reasonable price for `import riseup.preprocessing` -- the same argument as the
+# per-cohort extras above, at a hundred times the byte count. It is also what makes
+# a bundled desktop build of `riseup[dashboard]` feasible at all.
+models = [
+    "torch>=2.13",
+    "torchvision",
+    "torchaudio",
+    "einops",
+    "h5py",
+    "pillow",
+    # The search file and each model's parameter domains (riseup/models/search.py,
+    # riseup/models/domains.py). Also reached through wandb, declared here because
+    # riseup imports it itself.
+    "pydantic>=2.13",
+    "ruamel.yaml",
+    "safetensors",
+    "schedulefree",
+    # 1.6: `HistGradientBoosting*.fit` takes `X_val`, the selection data early stopping reads
+    # (riseup/models/tabular/models.py), so it never holds out fit rows of its own.
+    "scikit-learn>=1.6",
+    # TensorBoard reads the local scalar record; `torch.utils.tensorboard` needs the
+    # package at runtime and torch does not declare it.
+    "tensorboard",
+    "torchinfo",
+    "wandb",
+    # A kept scikit-learn model's file format (riseup/models/io/artifacts.py):
+    # loaded with an explicit list of trusted types, never a pickle.
+    "skops>=0.16.0",
+]
+xgboost = [
+    "xgboost>=3.4.1",
+]
+# Frozen pre-trained time-series models used as embedders
+# (riseup/models/foundation/). Every package here is Apache-2.0 or MIT, and so is every
+# checkpoint but PAT's (CC-BY-4.0, which asks for attribution only; PAT runs on
+# `riseup[models]`, and its weights download through the `huggingface_hub` this extra
+# declares, which every checkpoint's download uses). Pulls `riseup[models]` (torch).
+# Chronos-2 adds `transformers` 5.x.
+#
+# MOMENT's library, `momentfm`, is not here: every PyPI release of it pins
+# `transformers==4.33.3`, which Chronos-2's `transformers>=4.41` excludes, so this extra
+# could not be installed with it; and PyPI refuses a dependency given as a git URL. It is
+# installed by hand from GitHub at a pinned commit (the `foundation-git` group below, and
+# the instruction MOMENT's refusal prints: `riseup.models.foundation.catalogue`).
+foundation = [
+    "riseup[models]",
+    "huggingface-hub>=1.33.0,<2",
+    "chronos-forecasting>=2.3.2,<3",
+    "mantis-tsfm>=1.1.0,<2",
+]
+# Hyperparameter search (riseup/models/search.py): Optuna's TPE sampler for the
+# `bayes` method, MIT. `grid` and `random` need only scikit-learn (`riseup[models]`), so a
+# search without Optuna is refused only when it asks for `bayes`, naming this extra.
+search = [
+    "optuna>=5.0.0",
+]
+# Explanations of a kept model (riseup/models/explain/). SHAP's TreeExplainer for the
+# tree models (MIT) and Captum's integrated gradients for the array networks
+# (BSD-3-Clause), both imported lazily inside the functions that need them: a missing
+# extra is a refusal naming it, never an import error at load. Permutation importance
+# needs only scikit-learn (`riseup[models]`).
+explain = [
+    "riseup[models]",
+    "shap>=0.54",
+    "captum>=0.9",
+]
+
+
+
+[dependency-groups]
+# The development environment carries every extra, so the whole test suite and the
+# acceptance checks run in it. A user installing `riseup` gets only the extras they ask
+# for, which is the point of the split.
+dev = [
+    "riseup[aou,e4,eplus,models,foundation,viz,dashboard,xgboost,search,explain]",
+    "black[jupyter]",
+    "isort",
+    "pre-commit",
+    "scipy-stubs",
+    "pandas-stubs",
+    "jupyter",
+    "nbclient",  # the notebook smoke tests run a notebook
+    "ipympl",
+    "pytest>=9.1.1",
+    { include-group = "docs" },
+    { include-group = "foundation-git" },
+]
+# MOMENT's library from GitHub at a pinned commit (`[tool.uv.sources]` below), for the
+# development environment: it cannot be a dependency of the published package (see
+# `foundation` above). A user installs it by hand.
+foundation-git = [
+    "momentfm",
+]
+# The documentation site, built with ProperDocs (`uv run properdocs build --strict`), the
+# community continuation of MkDocs 1.x. MkDocs 2.0 drops the plugin system and the theme
+# overrides every page here relies on, and Material for MkDocs is in maintenance mode, so
+# `mkdocs` stays pinned below 2: Material and mkdocstrings still import it. Zensical, the
+# Material team's successor, cannot build the API reference yet (no `mkdocs-gen-files`);
+# revisit it at the 1.0 release. A group of its own, so CI builds the site without the
+# package's heavy extras: mkdocstrings reads `riseup/` as source, but the page of foundation
+# model cards is written by importing `riseup.models.foundation`, so the docs job installs
+# this group, the package's core dependencies and, of the `models` extra, pydantic alone
+# (the model registry imports it); torch, the rest of that extra, is never imported.
+# Black formats the API reference's signatures.
+docs = [
+    "properdocs>=1.6.7",
+    "black",
+    "mkdocs>=1.6.1,<2",
+    "mkdocs-material>=9.7.7",
+    "mkdocstrings[python]>=1.0.6",
+    "mkdocstrings-python>=2.0.7",
+    "mkdocs-gen-files>=0.5",
+    "mkdocs-literate-nav>=0.6",
+    "mkdocs-section-index>=0.3",
+]
+
+[project.scripts]
+# The no-code entry point. `main(argv=None) -> int` matches the runner
+# convention of `riseup/run/`, so the same function serves this console script
+# and `python -m riseup.dashboard`.
+riseup-dashboard = "riseup.dashboard.cli:main"
+
+[build-system]
+# 77.0.3: the first release that reads PEP 639's `license` expression and `license-files`.
+requires = [
+    "setuptools>=77.0.3,<80",
+]
+build-backend = "setuptools.build_meta"
+
+# `py-modules = ["riseup"]` was here, which declares a single-file module `riseup.py`.
+# No such file exists, so setuptools shipped a wheel containing only its own
+# dist-info -- `pip install riseup` installed nothing at all. `riseup/` is a package
+# tree and must be discovered as one.
+#
+# Only `riseup*` ships: the repository's other folders (`scripts/`, `tests/`) are
+# repository furniture, not the distribution.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["riseup*"]
+namespaces = false
+
+# The dashboard's stylesheet and wordmark are read at runtime through
+# `importlib.resources`, so they have to be *in* the wheel -- `packages.find`
+# collects modules and would leave the app looking unstyled on an installed
+# copy while looking right in the repository.
+#
+# Named file by file rather than as `static/*`: the `*-source.*` files are the
+# artwork the packaged images are built from, kept in the repository as their
+# provenance and more than a megabyte that no installed app ever reads. The
+# workflow diagram is not packaged until it is redrawn (`style.figure`).
+[tool.setuptools.package-data]
+"riseup.dashboard" = [
+    "static/app.css",
+    "static/logo-on-light.svg",
+    "static/logo-on-dark.svg",
+]
+
+# On Linux, torch comes from PyTorch's CUDA 12.9 index rather than from PyPI.
+#
+# PyPI's default Linux wheel is built against CUDA 13 (`2.13.0+cu130`). CUDA's
+# minor-version compatibility holds *inside* a major version -- a cu129 build
+# runs on a 12.8 driver -- and does not cross 12 -> 13, which needs driver
+# >= 580. On a managed GPU image with an older driver (570 / CUDA 12.8), which
+# its user cannot upgrade, a CUDA 13 wheel sees no GPU.
+#
+# 🛑 **cu129, not cu128**: the cu128 index carries nothing above
+# `torch 2.11.0+cu128`, so `torch>=2.13` above is unsolvable against it -- the
+# resolver says so rather than failing later.
+#
+# 🛑 `explicit = true` is load-bearing: without it this index is searched for
+# every package, not only the three named below.
+#
+# The marker confines all of it to Linux. macOS resolves from PyPI exactly as
+# before -- there are no `+cuXXX` wheels for it, and pinning one would make the
+# lock unsolvable on the development machines.
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+# The commit `riseup.models.foundation.catalogue.MOMENT_INSTALL` names: change both together.
+momentfm = { git = "https://github.com/moment-timeseries-foundation-model/moment.git", rev = "38f7310ad594100747ca2a8357e9c7ca7d323e0e" }
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: exercises the real pipeline over a full recording (minutes, GBs of RAM). Deselect with -m 'not slow'.",
+    "weights: runs a downloaded foundation-model checkpoint. Never downloads: skips when the checkpoint is not in the local cache. Deselect with -m 'not weights'.",
+]
+
+[tool.black]
+target-version = ["py314"]
+
+[tool.isort]
+profile = "black"
+force_single_line = true
+py_version = "all"
+
+[project.urls]
+"Homepage" = "https://github.com/RISEUP-Lab/riseup"
+"Source" = "https://github.com/RISEUP-Lab/riseup"
+"Bug Tracker" = "https://github.com/RISEUP-Lab/riseup/issues"
+"Changelog" = "https://github.com/RISEUP-Lab/riseup/blob/main/CHANGELOG.md"
