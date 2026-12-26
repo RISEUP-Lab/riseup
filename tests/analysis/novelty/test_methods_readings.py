@@ -58,9 +58,9 @@ def _stream(spans: dict[str, list[tuple[int, int, str]]], alarms_at: dict[str, l
     return pd.concat(frames, ignore_index=True)
 
 
-def _detector(refractory: int = 56) -> readings.Detector:
+def _detector(quiet_period: int = 56) -> readings.Detector:
     return readings.Detector(configuration=Configuration(m=1, policy=ev.THRESHOLD), threshold=0.9,
-                             refractory=refractory, budget=1.0, grid=np.array([0.9]), secondary={})
+                             quiet_period=quiet_period, budget=1.0, grid=np.array([0.9]), secondary={})
 
 
 def _rows(table: pd.DataFrame, prefix: str) -> pd.DataFrame:
@@ -83,7 +83,7 @@ def test_the_rounds_rows_read_the_position_matched_floor_of_each_parts_own_peopl
     found = diagnostics.read_round({"task_fit+task_select": lay}, subsets_in, round_id="r", setting="{}",
                                    daily_outputs=["daily.m1"], feature_frames=None, feature_outputs=[],
                                    directions={}, configurations=[chosen], chosen=chosen,
-                                   selection_label="task_fit+task_select", refractory=det.refractory,
+                                   selection_label="task_fit+task_select", quiet_period=det.quiet_period,
                                    bootstrap_n=0, seed=0, alpha=0.05)
     rows = {r["task_set"]: r for r in found["rows"]["rounds"]}
     assert rows["task_fit"]["chance_position_matched"] == pytest.approx(56 / 306)
@@ -105,9 +105,9 @@ def test_the_replication_row_reads_the_same_floor_and_lift_on_test_select():
     lay = ev._burn_in_fixture("task_select")
     det = _detector()
     part = diagnostics.part_of(lay, "task_select", ("task_select",))
-    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, refractory=det.refractory,
+    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, quiet_period=det.quiet_period,
                                band=diagnostics.position_bands(lay))
-    read = diagnostics.read_alarms(lay, al, part, refractory=det.refractory,
+    read = diagnostics.read_alarms(lay, al, part, quiet_period=det.quiet_period,
                                    fractions=diagnostics.shift_fractions(lay, part, seed=0))
     chosen = types.SimpleNamespace(configuration=det.configuration, threshold=det.threshold, score=0.1,
                                    hit_rate=0.0, n_starts=1)
@@ -117,8 +117,8 @@ def test_the_replication_row_reads_the_same_floor_and_lift_on_test_select():
                                                     nan_ok=True)
     assert set(diagnostics.replication_row("overall", None)) == set(diagnostics.TABLE_COLUMNS["replication"])
     # Without the bands the floor is not read (NaN), never a number made of nothing.
-    bare = diagnostics.alarms_on(lay, det.configuration, det.threshold, refractory=det.refractory)
-    assert math.isnan(diagnostics.read_alarms(lay, bare, part, refractory=det.refractory,
+    bare = diagnostics.alarms_on(lay, det.configuration, det.threshold, quiet_period=det.quiet_period)
+    assert math.isnan(diagnostics.read_alarms(lay, bare, part, quiet_period=det.quiet_period,
                                               fractions=diagnostics.shift_fractions(lay, part, seed=0))
                       ["chance_position_matched"])
 
@@ -176,7 +176,7 @@ def test_the_false_alarms_by_days_since_a_bridged_gap_equal_a_hand_count():
 
     and g3's 300 cold days are all none (its gap ends on a frozen window). The bands add up to the headline rate."""
     lay = _gap_fixture()
-    table = readings.read(lay, _detector(refractory=1), subset="task_fit", bootstrap_n=0, seed=0, alpha=0.05,
+    table = readings.read(lay, _detector(quiet_period=1), subset="task_fit", bootstrap_n=0, seed=0, alpha=0.05,
                           surrogate=False, reset_after_days=365)
     rows = _rows(table, f"{readings.SINCE_GAP_STRATUM}=")
     expected = {"0-30": (2, 60), "30-90": (1, 120), "90-365": (1, 550), "365-plus": (1, 701), "none": (4, 820)}
@@ -190,14 +190,14 @@ def test_the_false_alarms_by_days_since_a_bridged_gap_equal_a_hand_count():
     headline = ev._get(table, "false_alarm_rate", population="controls", budget=1.0)["value"]
     assert headline == pytest.approx(9 / (2251 / YEAR))
     # Without the task's reset_after_days the rows are not read.
-    bare = readings.read(lay, _detector(refractory=1), subset="task_fit", bootstrap_n=0, seed=0, alpha=0.05,
+    bare = readings.read(lay, _detector(quiet_period=1), subset="task_fit", bootstrap_n=0, seed=0, alpha=0.05,
                          surrogate=False)
     assert _rows(bare, f"{readings.SINCE_GAP_STRATUM}=").empty
 
 
 def test_the_gap_bands_add_up_to_every_cold_day_and_every_false_alarm_person_by_person():
     lay = _gap_fixture()
-    alarm = readings._alarms(lay, _detector(refractory=1), 0.9)
+    alarm = readings._alarms(lay, _detector(quiet_period=1), 0.9)
     cold_n, false_n = readings._gap_bands(lay, alarm, reset_after_days=365)
     np.testing.assert_array_equal(cold_n.sum(axis=1), lay.cold_days)
     np.testing.assert_array_equal(false_n.sum(axis=1), (alarm & lay.cold).sum(axis=1))
@@ -241,9 +241,9 @@ def test_with_no_burn_in_both_readings_count_from_the_first_processed_window_and
     assert set(rows["note"]) == {f"{readings.GAP_NOTE}; {readings.NO_BURN_IN_NOTE}"}
     # The diagnostics' rounds row reads the same floor.
     part = diagnostics.part_of(lay, "task_fit", ("task_fit",))
-    al = diagnostics.alarms_on(lay, _detector().configuration, 0.9, refractory=56,
+    al = diagnostics.alarms_on(lay, _detector().configuration, 0.9, quiet_period=56,
                                band=diagnostics.position_bands(lay))
-    found = diagnostics.read_alarms(lay, al, part, refractory=56,
+    found = diagnostics.read_alarms(lay, al, part, quiet_period=56,
                                     fractions=diagnostics.shift_fractions(lay, part, seed=0))
     assert found["chance_position_matched"] == pytest.approx(56 * 2 / 306)
 
@@ -258,9 +258,9 @@ H_COLD = {"h1": (0, 300), "h2": (0, 400), "c3": (0, 599)}
 
 
 def _profile_fixture() -> layout.Layout:
-    """Three core people over 600 days, burn-in 0-9: h1 anchored on 400 (frozen 400-430, alarms at offsets -300, -30
-    and +5), h2 anchored on 500 (alarms at -30 and +90), c3 with no start (alarms on 50 and 250); cold days h1 0-300,
-    h2 0-400, c3 0-599."""
+    """Three core people over 600 days, burn-in 0-9: h1 anchored on 400 (dormant 400-430, a score of 0.95 stored at
+    offsets -300, -30 and +5, the last on a dormant day, which no alarm policy reads), h2 anchored on 500 (alarms at
+    -30 and +90), c3 with no start (alarms on 50 and 250); cold days h1 0-300, h2 0-400, c3 0-599."""
     spans = {"h1": [(0, 9, "burn"), (10, 399, "scored"), (400, 430, "frozen"), (431, 599, "scored")],
              "h2": [(0, 9, "burn"), (10, 599, "scored")], "c3": [(0, 9, "burn"), (10, 599, "scored")]}
     rows = [(p, "cold", _day(lo), _day(hi), None, "task_fit", True) for p, (lo, hi) in H_COLD.items()]
@@ -270,8 +270,9 @@ def _profile_fixture() -> layout.Layout:
 
 
 def _hand_profile():
-    """The alarm profile counted day by day: the band rates over every scored, non-frozen cold window, then per bin
-    each anchor's windows with a score (days 10-599), their alarms, frozen ones and their bands' rates."""
+    """The alarm profile counted day by day: the band rates over every scored cold window, then per bin each anchor's
+    windows with a score (days 10-599 less h1's dormant days, whose stored scores the layout withholds), their
+    alarms and their bands' rates. No window with a score is dormant, so the frozen count is 0."""
     edges = readings.POSITION_BANDS
     band_of = lambda day: max(k for k, e in enumerate(edges) if day - 10 >= e)  # noqa: E731
     windows, alarms_ = np.zeros(len(edges)), np.zeros(len(edges))
@@ -287,11 +288,10 @@ def _hand_profile():
         n = hits = frozen = chance = 0
         for person, anchor in H_ANCHOR.items():
             for day in range(anchor + a, anchor + a + 14):
-                if not 10 <= day <= 599:
+                if not 10 <= day <= 599 or (person == "h1" and H_FROZEN[0] <= day <= H_FROZEN[1]):
                     continue
                 n += 1
                 hits += day in H_ALARMS[person]
-                frozen += person == "h1" and H_FROZEN[0] <= day <= H_FROZEN[1]
                 chance += rates[band_of(day)]
         bins.append((a, a + 13, n, hits, frozen, chance))
     return bins, alarms_.sum() / windows.sum()
@@ -299,12 +299,13 @@ def _hand_profile():
 
 def test_the_alarm_profile_equals_a_hand_count_of_alarms_at_known_offsets():
     """Bin 4 ([-308, -295]) holds h1's alarm at -300 over both anchors' 28 windows; bin 23 ([-42, -29])
-    both alarms at -30; bin 26 ([0, 13]) h1's at +5, half its windows frozen; bin 32 ([84, 97]) h2's at +90; h2's record
-    ends at +99, so bin 33 holds 16 windows and the last five h1's 14 alone."""
+    both alarms at -30; bin 26 ([0, 13]) h2's 14 windows alone and no alarm: h1 is dormant on all of its 14, and the
+    0.95 stored at +5 raises none; bin 28 ([28, 41]) 25 windows, h1 dormant on three; bin 32 ([84, 97]) h2's at +90;
+    h2's record ends at +99, so bin 33 holds 16 windows and the last five h1's 14 alone."""
     lay = _profile_fixture()
-    det = _detector(refractory=7)
+    det = _detector(quiet_period=7)
     part = diagnostics.part_of(lay, "task_fit", ("task_fit",))
-    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, refractory=det.refractory,
+    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, quiet_period=det.quiet_period,
                                band=diagnostics.position_bands(lay), profile=True)
     rows = diagnostics.alarm_profile(lay, al, part, round_id="r", configuration="M1:threshold", bootstrap_n=200,
                                      seed=0, alpha=0.05)
@@ -317,7 +318,7 @@ def test_the_alarm_profile_equals_a_hand_count_of_alarms_at_known_offsets():
         assert row["frozen_share"] == pytest.approx(frozen / n)
         assert row["chance_position_matched"] == pytest.approx(chance / n)
         assert row["cold_rate"] == pytest.approx(cold_rate) == pytest.approx(3 / 1272)
-        assert row["n_starts"] == (2 if n > 14 else 1)
+        assert row["n_starts"] == (2 if n > 14 else 1)             # one start alone where h1 is dormant throughout
         if row["n_starts"] == 2:
             assert row["ci_low"] <= row["alarm_rate"] <= row["ci_high"]
         else:  # h1's start alone: no draw can differ from one holder, so no interval (bootstrap.can_vary)
@@ -325,27 +326,27 @@ def test_the_alarm_profile_equals_a_hand_count_of_alarms_at_known_offsets():
     by_start = frame.set_index("offset_start")
     assert by_start.loc[-308, "alarm_rate"] == pytest.approx(1 / 28)
     assert by_start.loc[-42, "alarm_rate"] == pytest.approx(2 / 28)
-    assert by_start.loc[0, "alarm_rate"] == pytest.approx(1 / 28) and by_start.loc[0, "frozen_share"] == 0.5
-    assert by_start.loc[28, "frozen_share"] == pytest.approx(3 / 28)
+    assert by_start.loc[0, "alarm_rate"] == 0 and by_start.loc[0, "n_windows"] == 14
+    assert by_start.loc[28, "n_windows"] == 25 and (frame["frozen_share"] == 0).all()
     assert by_start.loc[84, "alarm_rate"] == pytest.approx(1 / 28) and by_start.loc[98, "n_windows"] == 16
     # In a round's diagnostics, at its chosen configuration, beside its rounds row; none for a round with none.
     chosen = diagnostics.RoundConfiguration(det.configuration, det.threshold)
     found = diagnostics.read_round({"task_fit": lay}, [("task_fit", ("task_fit",))], round_id="r", setting="{}",
                                    daily_outputs=["daily.m1"], feature_frames=None, feature_outputs=[],
                                    directions={}, configurations=[chosen], chosen=chosen, selection_label="task_fit",
-                                   refractory=7, bootstrap_n=200, seed=0, alpha=0.05)
+                                   quiet_period=7, bootstrap_n=200, seed=0, alpha=0.05)
     pd.testing.assert_frame_equal(diagnostics.frame("alarm_profile", found["rows"]["alarm_profile"]), frame)
     failed = diagnostics.read_round({"task_fit": lay}, [("task_fit", ("task_fit",))], round_id="r", setting="{}",
                                     daily_outputs=["daily.m1"], feature_frames=None, feature_outputs=[],
                                     directions={}, configurations=[], chosen=None, selection_label="task_fit",
-                                    refractory=7, bootstrap_n=0, seed=0, alpha=0.05)
+                                    quiet_period=7, bootstrap_n=0, seed=0, alpha=0.05)
     assert failed["rows"]["alarm_profile"] == []
 
 
 def test_the_alarm_profile_needs_its_counts():
     lay = _profile_fixture()
     part = diagnostics.part_of(lay, "task_fit", ("task_fit",))
-    al = diagnostics.alarms_on(lay, _detector().configuration, 0.9, refractory=7)
+    al = diagnostics.alarms_on(lay, _detector().configuration, 0.9, quiet_period=7)
     with pytest.raises(ValueError, match="profile=True"):
         diagnostics.alarm_profile(lay, al, part, round_id="r", configuration="c", bootstrap_n=0, seed=0, alpha=0.05)
 
@@ -479,7 +480,7 @@ def test_a_reading_on_one_start_holder_has_no_interval_and_the_same_estimate():
     each stratum, so it has none either. With h1 and h2 both holders the sensitivity keeps its interval, and the core's
     three people theirs."""
     lay = _profile_fixture()
-    det = _detector(refractory=7)
+    det = _detector(quiet_period=7)
 
     def sensitivity_and_core(table):
         keep = ((table["metric"] == "sensitivity") & (table["reading"] == readings.PRIMARY)

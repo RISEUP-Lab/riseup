@@ -25,11 +25,13 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import riseup
+from riseup import docs_site
 from riseup.dashboard import cli
 from riseup.dashboard import style
 from riseup.dashboard.tabs import contact as contact_tab
 from riseup.dashboard.tabs import home as home_tab
 from riseup.viz import docs
+from riseup.viz.views import model as model_view
 from tests._requires import REPO
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -170,15 +172,25 @@ def test_the_notice_is_rendered_as_a_warning_rather_than_as_body_text():
     assert any("medical device" in _flat(w.value) for w in app.warning)
 
 
-def test_the_progress_section_stays_short():
+@pytest.mark.parametrize("switch", [None, "1"])
+def test_the_progress_section_stays_short(monkeypatch, switch):
     """A long progress note is a stale progress note.
 
     It is the only part of this page that dates, so it is kept to a few
     sentences at the level of a workstream -- not a changelog, and not counts
     that are wrong a week later.
     """
-    sentences = [s for s in home_tab.PROGRESS.split(".") if s.strip()]
+    if switch is not None:
+        monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, switch)
+    sentences = [s for s in home_tab.progress().split(".") if s.strip()]
     assert len(sentences) <= 5
+
+
+def test_home_names_the_explain_tab_only_where_the_app_shows_it(monkeypatch):
+    assert "explain" not in _text(_run()).lower()
+    assert "to check the experiment itself. It runs" in _flat(home_tab.progress())
+    monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, "1")
+    assert "on the Explain tab (new, and marked experimental) or from a terminal. It runs" in _flat(_text(_run()))
 
 
 def test_the_workflow_diagram_is_off_the_home_page_and_out_of_the_package():
@@ -194,11 +206,19 @@ def test_the_workflow_diagram_is_off_the_home_page_and_out_of_the_package():
 
 
 def test_getting_started_points_to_the_dataset_tab_and_the_guide(monkeypatch):
-    """No page the reader cannot open: the guide is a file in the repository, named in words."""
-    monkeypatch.setattr(docs, "DOCS_BASE_URL", None)
-    monkeypatch.delenv(docs.DOCS_URL_VARIABLE, raising=False)
+    """The guide to every tab is a link to the documentation site."""
+    monkeypatch.delenv(docs_site.DOCS_URL_VARIABLE, raising=False)
     text = _text(_run())
     assert "**Dataset** tab" in text
+    assert f"[the dashboard guide]({docs.docs_url(docs.GUIDE_PAGE)})" in text
+    assert "GUIDE.md" not in text
+
+
+def test_with_no_documentation_site_the_guide_is_named_in_words(monkeypatch):
+    """No page the reader cannot open: the guide is then the file in the repository."""
+    monkeypatch.setattr(docs_site, "DOCS_BASE_URL", None)
+    monkeypatch.delenv(docs_site.DOCS_URL_VARIABLE, raising=False)
+    text = _text(_run())
     assert "`GUIDE.md`" in text
     assert "in the RISE UP documentation" not in text and "Read more" not in text
     assert "docs/" not in text
@@ -208,7 +228,7 @@ def test_getting_started_points_to_the_dataset_tab_and_the_guide(monkeypatch):
 def test_home_says_nothing_of_online_detection():
     """Online novelty detection is not run from the dashboard, so Home does not offer it."""
     copy = _flat(" ".join([home_tab.MOTIVATION, home_tab.MISSION, home_tab.GETTING_STARTED,
-                           home_tab.PROGRESS])).lower()
+                           home_tab.progress()])).lower()
     assert "online" not in copy
 
 
@@ -221,7 +241,8 @@ def test_the_contact_page_opens_with_the_call_for_feedback_and_the_mailbox():
     first = next(i for i, text in enumerate(markdown) if text.startswith(contact_tab.FEEDBACK))
     assert markdown[first].endswith(f"[{contact_tab.ADDRESS}](mailto:{contact_tab.ADDRESS}).")
     assert markdown[first + 1] == contact_tab.LINKS_HEADING
-    assert markdown[first + 2].startswith(f"- {contact_tab.LINKS[0]}")
+    assert markdown[first + 2].startswith("- **Read more**: ")
+    assert [line.removeprefix("- ") for line in markdown[first + 2].splitlines()] == list(contact_tab.links())
 
 
 def test_the_questionnaire_shows_only_once_it_has_a_link():
@@ -247,15 +268,17 @@ def test_the_contact_page_writes_to_the_one_shared_mailbox_and_no_other():
     assert re.findall(r"mailto:([^)\s]+)", text) == [contact_tab.ADDRESS]
 
 
-def test_the_contact_links_are_the_package_metadata_s():
-    """One repository: the page's links are ``pyproject.toml``'s, and each is on the page."""
+def test_the_contact_links_are_the_package_metadata_s(monkeypatch):
+    """One repository and one documentation site: the page's links are ``pyproject.toml``'s, and each is on the page."""
+    monkeypatch.delenv(docs_site.DOCS_URL_VARIABLE, raising=False)
     with open(REPO / "pyproject.toml", "rb") as handle:
         urls = tomllib.load(handle)["project"]["urls"]
     assert contact_tab.REPOSITORY_URL == urls["Homepage"]
     assert contact_tab.ISSUES_URL == urls["Bug Tracker"]
+    assert docs.docs_url("index.md") == urls["Documentation"]
     text = "\n".join(element.value for element in _run("Contact").markdown)
-    for url in (contact_tab.REPOSITORY_URL, contact_tab.GUIDE_URL, contact_tab.ISSUES_URL,
-                contact_tab.PYPI_URL, contact_tab.CITATION_URL):
+    for url in (urls["Documentation"], docs.docs_url(docs.GUIDE_PAGE), contact_tab.REPOSITORY_URL,
+                contact_tab.ISSUES_URL, contact_tab.PYPI_URL, contact_tab.CITATION_URL):
         assert f"]({url})" in text
     assert "never include data about participants" in text
 

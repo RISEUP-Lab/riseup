@@ -16,7 +16,7 @@ import pytest
 # riseup.preprocessing before skdh, so that LightGBM's stand-in runs first where LightGBM cannot load.
 import riseup.preprocessing  # noqa: F401
 import skdh.sleep.sleep as skdh_sleep
-from skdh.preprocessing import AccelThresholdWearDetection
+from skdh.preprocessing import DETACH, AccelThresholdWearDetection
 from skdh.sleep.sleep_classification import compute_sleep_predictions
 from skdh.sleep.tso import compute_tso_threshold
 
@@ -127,6 +127,20 @@ def test_a_short_wear_run_between_long_non_wear_is_reclassified_as_non_wear():
     assert wear[13 * _HOUR:18 * _HOUR].all()
 
 
+# --- DETACH on a recording it finds never worn -------------------------------------------------
+
+
+@pytest.mark.parametrize("still_h, moving_h, temperature_c", [(1, 0, 20.0), (1, 5, 24.0)],
+                         ids=["never-worn", "still-then-moving-in-the-cool"])
+def test_detach_still_ends_in_an_error_when_it_finds_no_worn_stretch(still_h, moving_h, temperature_c):
+    # When this fails the library no longer raises: nonwear._detach_found_no_wear and the except beside it can go.
+    rng = np.random.default_rng(0)
+    accel = np.concatenate([_stretch("still", still_h, rng), _stretch("moving", moving_h, rng)])
+    time = 1_767_225_600 + np.arange(len(accel)) / _FS
+    with pytest.raises(IndexError, match="index -1 is out of bounds for axis 0 with size 0"):
+        DETACH().predict(time=time, accel=accel, temperature=np.full(len(accel), temperature_c), fs=_FS)
+
+
 # --- HDCZA's threshold clamp --------------------------------------------------------------------
 
 
@@ -193,3 +207,32 @@ def test_cole_kripkes_kernel_and_scale_put_the_cut_at_an_activity_index_of_0_044
     # = 0.04436: 0.044 sleeps, 0.045 does not (an interior minute, clear of the edges).
     assert compute_sleep_predictions(np.full(30, 0.044), rescore=False)[15] == 1
     assert compute_sleep_predictions(np.full(30, 0.045), rescore=False)[15] == 0
+
+
+# --- calibration: the private fit and rolling statistics the loop calls --------------------------
+
+
+def test_skdhs_calibration_internals_are_the_ones_the_loop_calls():
+    # `calibration.calibrate` runs skdh's fit inside its own loop, on skdh's rolling statistics.
+    # Neither is public: these are the names and the shapes it relies on.
+    import inspect
+
+    import skdh.preprocessing.calibrate as skdh_calibrate
+    from skdh.preprocessing import CalibrateAccelerometer
+
+    fit = CalibrateAccelerometer._do_iterative_closest_point_fit
+    assert list(inspect.signature(fit).parameters) == ["self", "store"]
+    assert {"acc_rsd", "acc_rm", "tmp_rm"} <= set(dir(skdh_calibrate.Store))
+    source = inspect.getsource(fit)
+    # The stillness rule `calibration.still_windows` restates, and the test a fit is accepted by.
+    assert "npall(store.acc_rsd < self.sd_crit, axis=1) & npall(" in source
+    assert "abs(store.acc_rm) < 2, axis=1" in source
+    assert "(cal_error_end < cal_error_start) and (cal_error_end < 0.01)" in source
+    # The rule for attempting a fit, which `calibration.calibrate` restates to say why one was rejected.
+    assert "acc_rm.min(axis=0) < -self.sphere_crit" in source and "acc_rm.max(axis=0) > self.sphere_crit" in source
+    defaults = CalibrateAccelerometer()
+    assert (defaults.sphere_crit, defaults.min_hours, defaults.sd_crit) == (0.3, 72, 0.013)
+    assert (defaults.max_iter, defaults.tol) == (1000, 1e-10)
+    # The loop: 10-second windows, and 12 hours added each time a fit is not accepted.
+    loop = inspect.getsource(CalibrateAccelerometer.predict)
+    assert "n10 = int(10 * fs)" in loop and "n12h = int(12 * 3600 * fs)" in loop

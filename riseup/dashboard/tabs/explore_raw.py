@@ -188,8 +188,8 @@ def _window(session: raw_view.RawSession, rec_first, rec_last) -> tuple[pd.Times
         began = 12 if session.start is None else int(session.start.hour)
         hour = st.slider("Starting at", 0, 23, began, format="%d:00",
                          key=_k("hour", session.session_id))
-    start = pd.Timestamp(day) + pd.Timedelta(hours=int(hour))
-    return start, start + pd.Timedelta(minutes=int(minutes))
+    start = pd.Timestamp(day) + pd.Timedelta(int(hour), "h")
+    return start, start + pd.Timedelta(int(minutes), "min")
 
 
 def _read(root: str, pathway: str, rec: recording_view.Recording, session: raw_view.RawSession):
@@ -202,12 +202,10 @@ def _read(root: str, pathway: str, rec: recording_view.Recording, session: raw_v
             min_block_s = None
             if pathway == "eplus":
                 # Read fresh, not cached: a rebuild may change it.
-                min_block_s = raw_view.recorded_min_block_s(root)
+                kept = raw_view.blocks_kept(root)
+                min_block_s = kept.value
                 if min_block_s is None:
-                    st.info("The original recordings can be shown once this dataset's canonical "
-                            "tables have been built on **Preprocess ▸ Canonical tables**: the "
-                            "shortest stretch of recording that was kept is a setting of that "
-                            "run, and it is needed to show the same samples here.")
+                    st.info(kept.words)
                     return None, start, end
             return cache.raw_window(root, pathway, participant_id, session.session_id,
                                     start, end, min_block_s), start, end

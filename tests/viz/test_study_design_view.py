@@ -287,6 +287,32 @@ def test_windows_set_by_hand_say_which_feature_sets_have_them():
     assert view.feature_set_match_words([]) == view.NO_SET_MATCHES_WORDS
 
 
+def test_a_feature_set_models_cant_read_is_marked_with_why_and_refused_once_chosen():
+    """The reasons are the library's (``compose.refused_feature_sets``), said again here because viz may not import
+    ``riseup.experiments``."""
+    from riseup.experiments import compose
+
+    assert set(view.REFUSED_SET_WORDS) == set(view.REFUSED_SET_STEPS) == {
+        compose.REFUSED_EARLIER_BUILD, compose.REFUSED_UNUSABLE_SIGNAL}
+    assert view.feature_set_option("E60_L1_S1_enmo", "Movement", refused=compose.REFUSED_EARLIER_BUILD) == (
+        "E60_L1_S1_enmo: Movement (can't be used: it was computed from an earlier build of the tables)")
+    assert view.refused_set_words(compose.REFUSED_EARLIER_BUILD) == (
+        "Models can't read this feature set: it was computed from an earlier build of the tables. Compute it "
+        "again from the current tables in Preprocess ▸ Features, or choose another.")
+    # Windows set by hand name a set that has them but models can't read, beside those they can.
+    old = {"E60_L1_S1_old": compose.REFUSED_EARLIER_BUILD}
+    assert view.feature_set_match_words(["E60_L1_S1_enmo"], old) == (
+        "The feature set `E60_L1_S1_enmo` has these windows: models can read it. The feature set `E60_L1_S1_old` "
+        "has these windows too, but models can't read it: it was computed from an earlier build of the tables.")
+    assert view.feature_set_match_words([], old) == (
+        "The feature set `E60_L1_S1_old` has these windows, but models can't read it: it was computed from an "
+        f"earlier build of the tables. {view.SIGNALS_READ_WORDS}.")
+    words = [*view.REFUSED_SET_WORDS.values(), *view.REFUSED_SET_STEPS.values(),
+             *(view.refused_set_words(r) for r in view.REFUSED_SET_WORDS)]
+    assert not [w for w in words if "—" in w]
+    assert not [b for b in _BANNED if b in " ".join(words).lower()]
+
+
 def test_the_facts_line_is_the_windows_in_a_sentence_then_what_they_give():
     unit = {"epoch_length_s": 60, "length": 1, "step_size": 1, "max_gap_days": 0}
     sentence = "A window per day, at 1-minute resolution; gaps are not bridged."
@@ -569,6 +595,30 @@ def test_a_sequence_model_counting_each_stretch_once_says_so():
     fixed = {**compose.FIXED_FIELDS["classes"], "level_aggregation": {"units": "mean_probability", "blocks": "mean"}}
     assert view.how_results_made(fixed, levels=_BOTH)[1].endswith(
         "a result combines its stretches, each stretch counting once.")
+
+
+@pytest.mark.parametrize("blocks, stretch", [("length_weighted", "a longer stretch counting for more."),
+                                             ("mean", "each stretch counting once.")])
+def test_a_vote_with_a_fixed_cut_off_says_how_windows_vote_and_how_a_sequence_models_stretches_count(blocks, stretch):
+    """A spec voting at a fixed cut-off (``level_aggregation.units: "majority_vote"``) is said, not left silent; a
+    sequence model's stretches reach the vote through their windows as they reach the mean, so the blocks line
+    follows it too."""
+    fixed = {**compose.FIXED_FIELDS["classes"], "level_aggregation": {"units": "majority_vote", "blocks": blocks}}
+    lines = view.how_results_made(fixed, levels=_BOTH)
+    assert lines[0] == ("A model gives each window a probability, and each window at or above a cut-off the experiment "
+                        "states votes for the group a high score points to; a result is that group when at least half "
+                        "its windows vote for it.")
+    assert lines[1].endswith(stretch) and lines[2] == view.WEIGHTING_WORDS["per_person"]
+    assert view.fixed_field_words(fixed, levels=_BOTH)["level_aggregation"] == f"{lines[0]} {lines[1]}"
+
+
+def test_every_aggregator_but_a_clusterings_has_its_line():
+    """A clustering's line depends on the levels offered (``CLUSTER_WORDS``); every other aggregator has its own."""
+    from riseup.analysis import aggregate
+    from riseup.models import schema
+
+    named = {name for name, a in aggregate.AGGREGATORS.items() if set(a.kinds) - {schema.CLUSTERING}}
+    assert named == set(view.UNITS_WORDS)
 
 
 def test_the_check_at_the_end_of_the_page_says_the_records_count_or_the_refusal():

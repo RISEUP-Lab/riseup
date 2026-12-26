@@ -134,13 +134,14 @@ def test_the_chance_baselines_answer_does_not_repeat_the_glossary_line_above_it(
     entry = model_view.GLOSSARY["trivial baseline"]
     assert "(a clustering's trivial baseline puts people in clusters at random)" in entry
     assert "a clustering's puts" not in entry
-    # It reads no wearable data, never "no data": dummy_prior, dummy_mean and dummy_median read the labels of the
-    # people they learned from.
+    # It reads no input (registry.NO_INPUT_MODELS: neither the wearable data nor any other table), never "no data":
+    # dummy_prior, dummy_mean and dummy_median read the labels of the people they learned from, which are what a model
+    # predicts, not an input.
     assert entry.startswith(
-        "A **trivial baseline** is a model that reads none of the wearable data. It guesses from the labels alone: the "
-        "frequency of each group (classification), or the mean or median of the label (regression), among the people "
-        "it learned from; or at random (a clustering's trivial baseline puts people in clusters at random). Including "
-        "one is standard practice in machine learning")
+        "A **trivial baseline** is a model that reads neither the wearable data nor any other table. It guesses from "
+        "the labels alone: the frequency of each group (classification), or the mean or median of the label "
+        "(regression), among the people it learned from; or at random (a clustering's trivial baseline puts people in "
+        "clusters at random). Including one is standard practice in machine learning")
     assert "no data" not in entry and "no data" not in view.NOTHING_READ_WORDS
 
 

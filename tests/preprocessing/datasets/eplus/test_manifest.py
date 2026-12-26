@@ -26,7 +26,7 @@ def test_a_manifest_agreeing_with_every_parameter_is_current(tmp_path):
     _write(tmp_path)
     status, reason = mf.classify(tmp_path, gap_hours=6, join_tolerance_days=7, participants_sha256="abc")
     assert status is mf.Status.CURRENT
-    assert "gap_hours=6.0" in reason
+    assert "--gap-hours 6 and --join-tolerance-days 7" in reason
 
 
 def test_none_means_do_not_check_not_expect_none(tmp_path):
@@ -49,7 +49,7 @@ def test_an_unknown_version_or_layout_or_column_set_is_stale(tmp_path):
     assert mf.classify(tmp_path)[0] is mf.Status.STALE
     _write(tmp_path, columns={"segments": SEGMENT_COLUMNS[:-1], "deployments": DEPLOYMENT_COLUMNS})
     status, reason = mf.classify(tmp_path)
-    assert status is mf.Status.STALE and "missing ['deployment_id']" in reason
+    assert status is mf.Status.STALE and "columns disagree: missing deployment_id, unexpected none" in reason
 
 
 def test_an_unreadable_marker_is_stale_not_absent(tmp_path):
@@ -72,4 +72,4 @@ def test_a_root_that_gained_or_lost_files_makes_the_index_stale(tmp_path):
     _write(tmp_path)
     assert mf.classify(tmp_path, n_files=5)[0] is mf.Status.CURRENT
     status, reason = mf.classify(tmp_path, n_files=6)
-    assert status is mf.Status.STALE and "root that has changed" in reason
+    assert status is mf.Status.STALE and "folder that has changed" in reason

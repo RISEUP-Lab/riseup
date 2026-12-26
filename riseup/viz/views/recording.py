@@ -334,10 +334,10 @@ def only_dates(rec: Recording, start: pd.Timestamp, n_days: int) -> Recording:
         No epoch falls in those days (they sit in a hole in the recording).
     """
     first = pd.Timestamp(start).normalize()
-    end = first + pd.Timedelta(days=int(n_days))
+    end = first + pd.Timedelta(int(n_days), "D")
     stamps = rec.epochs["timestamp"]
     epochs = rec.epochs[(stamps >= first) & (stamps < end)].reset_index(drop=True)
-    last = end - pd.Timedelta(days=1)
+    last = end - pd.Timedelta(1, "D")
     if epochs.empty:
         raise ValueError(f"{rec.participant_id} has no recording from {first:%Y-%m-%d} "
                          f"to {last:%Y-%m-%d}.")
@@ -657,8 +657,8 @@ def label_spans(
     origin = pd.Timestamp(row["origin_date"])
     out = pd.DataFrame(
         {
-            "start": [origin + pd.Timedelta(days=a) for a, _, _ in runs],
-            "end": [origin + pd.Timedelta(days=b) for _, b, _ in runs],
+            "start": [origin + pd.Timedelta(a, "D") for a, _, _ in runs],
+            "end": [origin + pd.Timedelta(b, "D") for _, b, _ in runs],
             "state": pd.array([s for _, _, s in runs], dtype="string"),
         }
     )

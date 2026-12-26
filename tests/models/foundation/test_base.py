@@ -86,6 +86,47 @@ def test_no_embeddable_window_loads_nothing_and_returns_nan():
     assert np.isnan(out).all() and embedder.device is None
 
 
+class _LoadsForReal(_fake.FakeEmbedder):
+    """The fake with :meth:`base.Embedder.load` itself, so the device it chooses is the interface's."""
+
+    load = base.Embedder.load
+
+    def _load(self, path, device):
+        return object()
+
+
+class _NotOnMps(_LoadsForReal):
+    MPS_PROBLEM = "a step computes in float64"
+
+
+@pytest.mark.parametrize("cls, auto, mps", [(_LoadsForReal, "mps", "mps"), (_NotOnMps, "cpu", None)])
+def test_auto_never_puts_a_model_on_mps_that_cannot_run_there_and_mps_is_refused_it(monkeypatch, cls, auto, mps):
+    """``MPS_PROBLEM``: on a machine whose best device is MPS, ``auto`` runs such a model on the CPU and records it,
+    and ``mps`` named outright is refused with the reason; any other model takes MPS."""
+    import pathlib
+
+    import torch
+
+    from riseup.models.train import device as devices
+
+    monkeypatch.setattr(devices, "resolve_device",
+                        lambda name="auto": torch.device("mps" if name in ("auto", "mps") else name))
+    monkeypatch.setattr(base.weights_io, "resolve", lambda key, **kwargs: pathlib.Path("."))
+    embedder = cls(n_channels=1, epochs_per_day=24, window_len=7, pooling="summary")
+    embedder.load(device="auto")
+    assert embedder.device == auto
+    named = cls(n_channels=1, epochs_per_day=24, window_len=7, pooling="summary")
+    if mps is None:
+        with pytest.raises(base.EmbedderError, match="cannot run on Apple's MPS: a step computes in float64"):
+            named.load(device="mps")
+        assert named.device is None
+    else:
+        named.load(device="mps")
+        assert named.device == mps
+    embedder.load(device="cpu")
+    assert embedder.device == "cpu"
+
+
 @pytest.mark.parametrize(
     "values_shape, mask_change, match",
     [
@@ -203,6 +244,70 @@ def test_embedder_class_refuses_an_adapter_that_does_not_declare_its_input(monke
     assert base.embedder_class(_fake.KEY) is _fake.FakeEmbedder
 
 
+@pytest.mark.parametrize("declared", ["median", "First_Observed", 1, ("first_observed",)])
+def test_embedder_class_refuses_a_shift_it_has_no_name_for(monkeypatch, declared):
+    """``SHIFTS_BY`` is ``None`` (the default) or a name of ``base.SHIFTS``, whose words the plan prints: any other
+    value is refused naming the ones there are."""
+    _fake.register(monkeypatch)
+    monkeypatch.setattr(_fake.FakeEmbedder, "SHIFTS_BY", declared)
+    with pytest.raises(TypeError) as refused:
+        base.embedder_class(_fake.KEY)
+    assert str(refused.value) == (f"{_fake.KEY}: FakeEmbedder declares SHIFTS_BY {declared!r}; it must be None or one "
+                                  f"of {sorted(base.SHIFTS)}")
+    monkeypatch.setattr(_fake.FakeEmbedder, "SHIFTS_BY", base.FIRST_OBSERVED)
+    assert base.embedder_class(_fake.KEY) is _fake.FakeEmbedder
+    monkeypatch.setattr(_fake.FakeEmbedder, "SHIFTS_BY", None)
+    assert base.embedder_class(_fake.KEY) is _fake.FakeEmbedder
+
+
+@pytest.mark.parametrize("takes_mask, edges, refused", [
+    (True, None, None),
+    (True, "held", "must declare GAP_EDGES None, since it takes a mask (got 'held')"),
+    (False, None, "must declare GAP_EDGES, one of ['held', 'start_left_out'], since it takes no mask (got None)"),
+    (False, "linear", "must declare GAP_EDGES, one of ['held', 'start_left_out'], since it takes no mask "
+                      "(got 'linear')"),
+    (False, "held", None),
+    (False, "start_left_out", None),
+])
+def test_embedder_class_holds_the_gap_edges_to_the_mask(monkeypatch, takes_mask, edges, refused):
+    """A model whose gaps its adapter fills names the rule at a window's edges, which the page words
+    (``GAP_EDGE_RULES``); a model told where values are missing names none."""
+    _fake.register(monkeypatch)
+    monkeypatch.setattr(_fake.FakeEmbedder, "TAKES_MASK", takes_mask)
+    monkeypatch.setattr(_fake.FakeEmbedder, "GAP_EDGES", edges)
+    if refused is None:
+        assert base.embedder_class(_fake.KEY) is _fake.FakeEmbedder
+        assert base.facts(_fake.KEY)["gap_edges"] == edges
+        return
+    with pytest.raises(TypeError) as error:
+        base.embedder_class(_fake.KEY)
+    assert str(error.value) == f"{_fake.KEY}: FakeEmbedder {refused}"
+
+
+@pytest.mark.parametrize("rescales, by, refused", [
+    (False, None, None),
+    (False, "series", "must declare RESCALES_BY None, since it does not rescale its input (got 'series')"),
+    (True, None, "must declare RESCALES_BY, one of ['series', 'running'], since it rescales its input (got None)"),
+    (True, "patch", "must declare RESCALES_BY, one of ['series', 'running'], since it rescales its input "
+                    "(got 'patch')"),
+    (True, "series", None),
+    (True, "running", None),
+])
+def test_embedder_class_holds_how_a_model_rescales_to_whether_it_does(monkeypatch, rescales, by, refused):
+    """A model that rescales its input itself names how (``RESCALINGS``), so the page never says "each series" of a
+    model that rescales patch by patch; a model that does not names nothing."""
+    _fake.register(monkeypatch)
+    monkeypatch.setattr(_fake.FakeEmbedder, "RESCALES_INPUT", rescales)
+    monkeypatch.setattr(_fake.FakeEmbedder, "RESCALES_BY", by)
+    if refused is None:
+        assert base.embedder_class(_fake.KEY) is _fake.FakeEmbedder
+        assert base.facts(_fake.KEY)["rescales_by"] == by
+        return
+    with pytest.raises(TypeError) as error:
+        base.embedder_class(_fake.KEY)
+    assert str(error.value) == f"{_fake.KEY}: FakeEmbedder {refused}"
+
+
 def test_an_embedder_with_no_fitted_step_refuses_statistics():
     model = _fake.FakeEmbedder(n_channels=1, epochs_per_day=24, window_len=1, pooling="summary")
     with pytest.raises(base.EmbedderError, match="needs no input statistics fitted on people"):
@@ -228,17 +333,22 @@ def test_every_embedder_refuses_a_window_too_long_for_it_in_the_one_wording():
 def test_facts_follow_the_class_never_a_restatement(monkeypatch):
     _fake.register(monkeypatch)
     assert base.facts(_fake.KEY) == {"width": 3, "max_series_length": 24 * 30, "resamples_to": None,
-                                     "gaps": "told", "channels": "one_at_a_time", "rescales": False,
-                                     "fitted_input": None, "reads": None, "epochs_per_day": None}
+                                     "shifts_by": None, "gaps": "told", "gap_edges": None, "channels": "one_at_a_time",
+                                     "rescales": False, "rescales_by": None, "fitted_input": None, "reads": None,
+                                     "epochs_per_day": None, "whole_blocks": False}
     monkeypatch.setattr(_fake.FakeEmbedder, "CHANNELS_TOGETHER", True)
     monkeypatch.setattr(_fake.FakeEmbedder, "TAKES_MASK", False)
+    monkeypatch.setattr(_fake.FakeEmbedder, "GAP_EDGES", "start_left_out")
     monkeypatch.setattr(_fake.FakeEmbedder, "RESAMPLES_TO", 64)
     monkeypatch.setattr(_fake.FakeEmbedder, "RESCALES_INPUT", True)
+    monkeypatch.setattr(_fake.FakeEmbedder, "RESCALES_BY", "running")
     monkeypatch.setattr(_fake.FakeEmbedder, "FITTED_INPUT", "per_position_zscore")
     monkeypatch.setattr(_fake.FakeEmbedder, "READS", ("enmo", "steps"))
     monkeypatch.setattr(_fake.FakeEmbedder, "EPOCHS_PER_DAY", 1440)
+    monkeypatch.setattr(_fake.FakeEmbedder, "SHIFTS_BY", base.FIRST_OBSERVED)
     facts = base.facts(_fake.KEY)
-    assert facts["epochs_per_day"] == 1440
+    assert facts["epochs_per_day"] == 1440 and facts["shifts_by"] == "first_observed"
+    assert (facts["gap_edges"], facts["rescales_by"]) == ("start_left_out", "running")
     assert (facts["channels"], facts["gaps"], facts["resamples_to"], facts["rescales"], facts["fitted_input"],
             facts["reads"]) == ("together", "filled", 64, True, "per_position_zscore", ["enmo", "steps"])
 
@@ -262,3 +372,15 @@ def test_a_model_reading_one_resolution_refuses_another_in_the_one_wording(monke
     model, _ = cache.build_embedder(_fake.KEY, {"pooling": "summary"}, channels=["steps"], transforms={"steps": "raw"},
                                     epoch_length_s=60, window_len=1)
     assert model.epochs_per_day == 1440
+
+
+def test_the_models_that_read_whole_blocks_are_the_ones_the_words_name():
+    """``facts(key)["whole_blocks"]`` is whether the adapter tightens ``Embedder.embeddable``; the words both runners
+    print for a window given no vector name exactly those models' families (MOMENT, PAT)."""
+    from riseup.models.foundation import catalogue
+
+    blocks = {key for key in catalogue.EMBEDDERS.keys() if base.facts(key)["whole_blocks"]}
+    families = {catalogue.card_for(key).name.split("-")[0].split(" ")[0] for key in blocks}
+    assert blocks and families == {"MOMENT", "PAT"}
+    assert "(MOMENT, PAT)" in base.NOT_EMBEDDABLE_WORDS and "a channel never recorded" in base.NOT_EMBEDDABLE_WORDS
+    assert not base.facts("chronos2")["whole_blocks"]

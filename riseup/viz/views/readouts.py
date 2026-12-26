@@ -16,7 +16,7 @@ never from a rung's name; the dashboard hands it here as plain data, one mapping
   in people, as the results tables count people (``analysis.experiment.N_UNSCORED``), by the set they were scored on
   in the page's words; said once for a model, never for each draw of its permutation control;
 - :func:`explain_words` -- why *What this model relies on* is not offered for it, said before the reader tries:
-  ``models.explanations`` refuses a model reading embeddings, whose numbers mean nothing one by one.
+  ``models.explain.explanations`` refuses a model reading embeddings, whose numbers mean nothing one by one.
 """
 
 from __future__ import annotations

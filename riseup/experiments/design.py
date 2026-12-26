@@ -10,6 +10,8 @@ Each is one call to the function that decides it:
   ``registry.UNAVAILABLE_REASONS``), or ``None`` where it can;
 - :func:`rung_role` -- what a rung in a spec being composed is (``pipeline.rung_role``, the one rule), so the
   page never re-derives it;
+- :func:`candidate_settings` -- how many candidate settings one round compares: each competing rung once per trial
+  of its search (``models.search.n_candidates``), so Models ① counts them as the experiment does;
 - :func:`settings` -- each parameter of a model's declared domain as the settings form shows it: its default, its
   domain in words, its kind and choices, whether it may be searched, and the choice that reads it
   (``models.domains.reads``: a setting read under one choice only, which the gate refuses when set under another);
@@ -30,8 +32,9 @@ from __future__ import annotations
 import dataclasses
 import typing as t
 
-__all__ = ["Setting", "circadian_families", "early_stopping_choices", "is_network", "label_source_columns", "protocols",
-           "respects_sessions", "rung_role", "settings", "source_parts", "unavailable"]
+__all__ = ["Setting", "candidate_settings", "circadian_families", "early_stopping_choices", "is_network",
+           "label_source_columns", "protocols", "respects_sessions", "rung_role", "settings", "source_parts",
+           "unavailable"]
 
 
 def circadian_families() -> tuple[str, ...]:
@@ -138,6 +141,43 @@ def rung_role(body: t.Mapping[str, t.Any]) -> str:
     from riseup.experiments import pipeline
 
     return pipeline.rung_role(str(body.get("model")), permuted=bool(body.get("permute_targets")))
+
+
+def candidate_settings(rungs: t.Mapping[str, t.Mapping[str, t.Any]]) -> int | None:
+    """How many candidate settings one round of an experiment holding ``rungs`` compares on the people it chooses on.
+
+    Each rung that competes in the overall choice (every one but a permutation control, :func:`rung_role`, as
+    ``pipeline.choice_rungs`` reads it) counts once per trial of its search: ``models.search.n_candidates``, as
+    ``models.experiment`` counts a job's trials, and one without a search.
+
+    Returns
+    -------
+    int or None
+        ``None`` while no rung is a learner (a trivial baseline alone: the models are still to choose).
+
+    Raises
+    ------
+    ValueError
+        Where a competing rung's search cannot be read as it stands, naming the rung: the models are chosen, but
+        their number of candidates is unknown until the experiment's check, which says why, passes.
+    """
+    from riseup.models import search as search_mod
+
+    roles = {name: rung_role(body) for name, body in rungs.items()}
+    if "learner" not in roles.values():
+        return None
+    total = 0
+    for name, body in rungs.items():
+        if roles[name] == "control":
+            continue
+        if body.get("search") is None:
+            total += 1
+            continue
+        try:
+            total += int(search_mod.n_candidates(body["search"]))
+        except (ValueError, TypeError, KeyError) as error:  # an unfinished or refused search
+            raise ValueError(f"model {name!r}'s search cannot be read as it stands: {error}") from error
+    return total
 
 
 @dataclasses.dataclass(frozen=True)

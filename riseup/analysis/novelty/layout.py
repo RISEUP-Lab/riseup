@@ -3,10 +3,12 @@
 The evaluation reads three things about each person, all on one grid of the person's own calendar days
 (:class:`alarms.DaySeries`, from their first stored window on):
 
-- **the scores** a stream round stored (``daily.m1`` … ``z.m2``), with the scorer's resets and the noon valid
+- **the scores** a stream round stored (``daily.m1`` … ``z.m2``), with the burn-in windows and the noon valid
   days (``burn_in``: a row on every eligible window, and only there, ``models.schema.BURN_IN_OUTPUT``; a score on a
-  day without one is refused) and the ``frozen`` and ``joined`` flags where asked, and, for a downstream grid holding
-  a per-domain
+  day without one is refused), less the scores of the **dormant days** (``frozen`` 1), which no alarm policy and no
+  reading may read as scored (``alarms.day_series`` withholds them, and refuses rows read without ``frozen``:
+  :func:`read_rows` and :func:`from_rows` always read it), and the ``frozen`` and ``joined`` flags where asked, and,
+  for a downstream grid holding a per-domain
   accumulator (``alarms.DOMAIN_POLICIES``), the round's ``domain.<d>`` outputs from its ``feature_scores``
   (:func:`outputs_for`, the domains its learner records, :func:`round_domains`);
 - **the cold days**, the days cold for the participant (a state task's ``cold`` units): a mask on the grid,
@@ -20,7 +22,9 @@ The evaluation reads three things about each person, all on one grid of the pers
 - **the pairs** (:class:`Pairs`, :meth:`Layout.with_pairs`), where the caller places them: each scored start
   with one of its matched controls, the control's pseudo-episode the start's hot days on the control's record
   (the chance reference); and from them the cases' **linked groups**
-  (:meth:`Layout.linked_groups`), the cases joined through a shared control, which the case draws resample as one.
+  (:meth:`Layout.linked_groups`), the cases joined through a shared control, which the case draws resample as one;
+- **the days learned**: the band of how long the detector had been learning when each day opens
+  (:mod:`.within_person`), from the valid days and the record dates it was run with.
 
 A :class:`Layout` holds them for one set of people (a task set, or the selection data), and
 :meth:`Layout.take` copies it narrowed to some of them (the calibration runs its controls with a cold
@@ -42,7 +46,7 @@ from scipy import sparse
 from scipy.sparse import csgraph
 
 from riseup.analysis.metrics import episodes
-from riseup.analysis.novelty import alarms
+from riseup.analysis.novelty import alarms, within_person
 from riseup.models import schema as models_schema
 from riseup.models.io import runs
 from riseup.preprocessing import schema
@@ -52,6 +56,7 @@ __all__ = [
     "DAILY_OUTPUTS",
     "FLAG_OUTPUTS",
     "PAIR_REFUSALS",
+    "STATE_ROWS",
     "HotDays",
     "Layout",
     "Pairs",
@@ -67,8 +72,11 @@ __all__ = [
 #: The daily scores a stream round stores, the alarm policies' inputs.
 DAILY_OUTPUTS: tuple[str, ...] = ("daily.m1", "daily.m2", "z.m1", "z.m2")
 #: The per-window flags the readings read beside them: the day joined the reference; the
-#: detector was frozen. ``burn_in`` is read always, as the scorer's resets.
+#: detector was dormant after a record (``frozen``).
 FLAG_OUTPUTS: tuple[str, ...] = ("frozen", "joined")
+#: The rows every layout reads whatever is asked: ``burn_in`` (the valid days and the burn-in windows) and ``frozen``
+#: (the dormant days, whose scores ``alarms.day_series`` withholds).
+STATE_ROWS: tuple[str, ...] = (models_schema.BURN_IN_OUTPUT, alarms.DORMANT_OUTPUT)
 
 _PID = schema.PARTICIPANT_ID_COLUMN
 _SUBSET = splits.TASK_SET_COLUMN
@@ -154,6 +162,8 @@ class Pairs:
         ``(K,)``: each pair left out, its start (a row of :attr:`Layout.starts`) and its reason (one of
         :data:`PAIR_REFUSALS`), so a narrowed layout keeps those of its own starts (``analysis.novelty.measures``'
         ``pairs_refused``: a start whose control was refused is left without one, and this says why).
+    refused_control : numpy.ndarray
+        ``(K,)`` int64: each of those pairs' control, its row on the layout, −1 where it is not one of its people.
     """
 
     start: np.ndarray
@@ -163,6 +173,7 @@ class Pairs:
     refused: pd.DataFrame
     refused_start: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, dtype="int64"))
     refused_reason: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, dtype=object))
+    refused_control: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, dtype="int64"))
 
     def __len__(self) -> int:
         return len(self.start)
@@ -204,10 +215,16 @@ class Layout:
         first column, last column), both in, columns on the person's grid; ``None`` for a layout that does not say
         (built by hand). Every other cold day off the grid lies before the person's first stored window. Read by the
         readings that place each cold day in time (``analysis.novelty.readings``).
+    cold_before : numpy.ndarray or None
+        The parts of the cold spans before the grid's first column, as :attr:`cold_beyond`'s, so their columns are
+        negative; ``None`` likewise.
     hot : HotDays or None
         Each start's hot days, in :attr:`starts`' order (``None`` only for a layout built by hand without them).
     pairs : Pairs or None
         The starts' pairs, where placed (:meth:`with_pairs`); ``None`` otherwise.
+    learned_band : numpy.ndarray or None
+        ``(P, T + 1)`` int8: the band of days learned each day falls in (``within_person.LEARNED_BANDS``), the last
+        column for every day past the grid; ``None`` only for a layout built by hand without it.
     """
 
     series: alarms.DaySeries
@@ -218,8 +235,10 @@ class Layout:
     subset: np.ndarray
     starts: pd.DataFrame
     cold_beyond: np.ndarray | None = None
+    cold_before: np.ndarray | None = None
     hot: HotDays | None = None
     pairs: Pairs | None = None
+    learned_band: np.ndarray | None = None
 
     @property
     def people(self) -> pd.Index:
@@ -288,14 +307,19 @@ class Layout:
         series = alarms.DaySeries(people=self.series.people[rows], first_day=self.series.first_day[rows],
                                   values={k: v[rows] for k, v in self.series.values.items()},
                                   restart=self.series.restart[rows],
-                                  valid=None if self.series.valid is None else self.series.valid[rows])
+                                  valid=None if self.series.valid is None else self.series.valid[rows],
+                                  dormant=None if self.series.dormant is None else self.series.dormant[rows])
         kept_starts = keep[self.starts["row"].to_numpy(dtype="int64")]
         starts = self.starts.loc[kept_starts].copy()
         starts["row"] = new_row[starts["row"].to_numpy(dtype="int64")]
-        beyond = self.cold_beyond
-        if beyond is not None:
-            beyond = beyond[keep[beyond[:, 0]]].copy()
-            beyond[:, 0] = new_row[beyond[:, 0]]
+
+        def spans_of(spans: np.ndarray | None) -> np.ndarray | None:
+            if spans is None:
+                return None
+            spans = spans[keep[spans[:, 0]]].copy()
+            spans[:, 0] = new_row[spans[:, 0]]
+            return spans
+
         hot = None if self.hot is None else self.hot.take(kept_starts)
         pairs = self.pairs
         if pairs is not None:
@@ -304,12 +328,17 @@ class Layout:
             both = kept_starts[pairs.start] & keep[pairs.control]
             held = kept_starts[pairs.refused_start]
             refused_start, refused_reason = new_start[pairs.refused_start[held]], pairs.refused_reason[held]
+            refused_control = pairs.refused_control[held]
+            refused_control = np.where(refused_control >= 0, new_row[refused_control], -1)
             pairs = pairs.take(both)
             pairs = dataclasses.replace(pairs, start=new_start[pairs.start], control=new_row[pairs.control],
-                                        refused_start=refused_start, refused_reason=refused_reason)
+                                        refused_start=refused_start, refused_reason=refused_reason,
+                                        refused_control=refused_control)
         return Layout(series=series, flags={k: v[rows] for k, v in self.flags.items()}, cold=self.cold[rows],
                       cold_days=self.cold_days[rows], controls=self.controls[rows], subset=self.subset[rows],
-                      starts=starts.reset_index(drop=True), cold_beyond=beyond, hot=hot, pairs=pairs)
+                      starts=starts.reset_index(drop=True), cold_beyond=spans_of(self.cold_beyond),
+                      cold_before=spans_of(self.cold_before), hot=hot, pairs=pairs,
+                      learned_band=None if self.learned_band is None else self.learned_band[rows])
 
     def with_starts(self, starts: pd.DataFrame, known: pd.DataFrame | None) -> Layout:
         """The same days with another set of starts (a reading's labelling): ``starts`` as
@@ -501,7 +530,8 @@ def _place_pairs(layout: Layout, matched, units: pd.DataFrame) -> Pairs:
                               dtype=object)
     return Pairs(start=start[keep], control=control[keep], set_id=set_ids[keep], match_rule=rule[keep],
                  refused=pd.DataFrame(refused, columns=["reason", "n_pairs", "n_people"]),
-                 refused_start=refused_start, refused_reason=refused_reason)
+                 refused_start=refused_start, refused_reason=refused_reason,
+                 refused_control=np.concatenate([control[outside], control[bad]]).astype("int64"))
 
 
 def _cold_throughout(hot: HotDays, items: np.ndarray, people: np.ndarray, units: pd.DataFrame) -> np.ndarray:
@@ -526,14 +556,15 @@ def _cold_throughout(hot: HotDays, items: np.ndarray, people: np.ndarray, units:
 
 def build(scores: pd.DataFrame, units: pd.DataFrame, known: pd.DataFrame | None, *,
           outputs: t.Sequence[str] = DAILY_OUTPUTS, flags: t.Sequence[str] = (),
-          people: t.Sequence[str] | None = None, keep: np.ndarray | None = None) -> Layout:
+          people: t.Sequence[str] | None = None, keep: np.ndarray | None = None,
+          records: pd.DataFrame | None = None) -> Layout:
     """A layout from a stream round's ``scores`` rows and a state task's units (module docstring).
 
     Parameters
     ----------
     scores : pandas.DataFrame
-        ``participant_id``, ``date``, ``output``, ``value``: every output in ``outputs`` and ``flags``, and
-        ``burn_in``, for the people wanted (rows of anyone else are ignored).
+        ``participant_id``, ``date``, ``output``, ``value``: every output in ``outputs`` and ``flags``, ``burn_in``
+        and ``frozen`` (:data:`STATE_ROWS`), for the people wanted (rows of anyone else are ignored).
     units : pandas.DataFrame
         The state task's units (``tasks.units.STATE_UNIT_COLUMNS``) of the people wanted.
     known : pandas.DataFrame or None
@@ -545,6 +576,10 @@ def build(scores: pd.DataFrame, units: pd.DataFrame, known: pd.DataFrame | None,
         The people, in order; everyone in ``units`` when ``None``.
     keep : numpy.ndarray, optional
         ``(len(scores),)`` bool: the rows read (``alarms.day_series``); every row when ``None``.
+    records : pandas.DataFrame, optional
+        The ``anchors`` rows **the round was scored with**, which the days learned start again from
+        (``within_person.days_learned``); ``known`` when ``None``. Given where ``known`` is another labelling's: a
+        reading's starts move, what the detector learned does not.
 
     Raises
     ------
@@ -554,7 +589,8 @@ def build(scores: pd.DataFrame, units: pd.DataFrame, known: pd.DataFrame | None,
         (:func:`read_rows`), and every per-domain statistic would read as no evidence. Or a value of an output or a
         flag on a day with no ``burn_in`` row: a stream round writes one on every window it scores
         (``models.schema.BURN_IN_OUTPUT``), so the rows break the round's guarantee (or were read without
-        ``burn_in``), and the valid days could not be told from them.
+        ``burn_in``), and the valid days could not be told from them. Or rows read without ``frozen``
+        (``alarms.day_series``).
     """
     if people is None:
         people = sorted(units[_PID].astype(str).unique())
@@ -587,18 +623,21 @@ def build(scores: pd.DataFrame, units: pd.DataFrame, known: pd.DataFrame | None,
     np.add.at(edges, (rows[here][keep], c_lo[keep]), 1)
     np.add.at(edges, (rows[here][keep], c_hi[keep]), -1)
     cold = np.cumsum(edges, axis=1)[:, :n_days] > 0
-    # The spans' parts past the grid's last column, kept as column ranges (no grid cell holds them).
-    last = hi[here] - series.first_day[rows[here]]
-    past = last >= n_days
-    first = np.maximum(lo[here] - series.first_day[rows[here]], n_days)
-    cold_beyond = np.column_stack([rows[here][past], first[past], last[past]]).astype("int64").reshape(-1, 3)
+    # The spans' parts off the grid, past its last column and before its first, kept as column ranges (no grid cell
+    # holds them).
+    first, last = lo[here] - series.first_day[rows[here]], hi[here] - series.first_day[rows[here]]
+    past, early = last >= n_days, first < 0
+    cold_beyond = np.column_stack([rows[here], np.maximum(first, n_days), last])[past].astype("int64").reshape(-1, 3)
+    cold_before = np.column_stack([rows[here], first, np.minimum(last, -1)])[early].astype("int64").reshape(-1, 3)
 
     person = units.assign(_pid=pid).drop_duplicates("_pid").set_index("_pid").reindex(index)
     controls = person["representative"].fillna(False).astype(bool).to_numpy()
     subset = person[_SUBSET].astype(object).where(person[_SUBSET].notna(), None).to_numpy()
     starts, hot = _place_starts(starts_frame(units), known, series)
     return Layout(series=series, flags=flag_grids, cold=cold, cold_days=cold_days, controls=controls, subset=subset,
-                  starts=starts, cold_beyond=cold_beyond, hot=hot)
+                  starts=starts, cold_beyond=cold_beyond, cold_before=cold_before, hot=hot,
+                  learned_band=within_person.band_of(
+                      within_person.days_learned(series, known if records is None else records)))
 
 
 def _check_burn_in(series: alarms.DaySeries) -> None:
@@ -618,16 +657,16 @@ def _check_burn_in(series: alarms.DaySeries) -> None:
 
 def from_rows(rows: pd.DataFrame, units: pd.DataFrame, known: pd.DataFrame | None, *,
               outputs: t.Sequence[str] = DAILY_OUTPUTS, flags: t.Sequence[str] = (),
-              people: t.Sequence[str] | None = None) -> Layout:
+              people: t.Sequence[str] | None = None, records: pd.DataFrame | None = None) -> Layout:
     """:func:`build` over a stream round's rows already read (:func:`read_rows`, at least these outputs and people):
-    the rows narrowed to ``outputs``, ``flags`` and ``burn_in`` of ``people``, the rows :func:`read_layout` reads, so
-    one read of a round serves every layout built from it. The narrowing is a mask over the rows (``build``'s
+    the rows narrowed to ``outputs``, ``flags``, ``burn_in`` and ``frozen`` of ``people``, the rows
+    :func:`read_layout` reads, so one read of a round serves every layout built from it. The narrowing is a mask over the rows (``build``'s
     ``keep``), never a copy of them."""
     if people is None:
         people = sorted(units[_PID].astype(str).unique())
-    keep = (rows["output"].isin([*outputs, *flags, models_schema.BURN_IN_OUTPUT]).to_numpy(dtype=bool)
+    keep = (rows["output"].isin([*outputs, *flags, *STATE_ROWS]).to_numpy(dtype=bool)
             & rows[_PID].isin([str(p) for p in people]).to_numpy(dtype=bool))
-    return build(rows, units, known, outputs=outputs, flags=flags, people=people, keep=keep)
+    return build(rows, units, known, outputs=outputs, flags=flags, people=people, keep=keep, records=records)
 
 
 def outputs_for(downstream, domains: t.Sequence[str]) -> tuple[str, ...]:
@@ -677,9 +716,11 @@ def read_rows(base, run_id: str, *, outputs: t.Sequence[str], people: t.Sequence
     ``participant_id``, ``date``, ``output``, ``value`` (``participant_id`` and ``output`` categorical): the outputs of
     its ``scores`` table (``models.schema.SCORE_OUTPUTS``) read from it, every other one (a ``domain.<d>``)
     from its ``feature_scores``, which is read only when one is asked for. Each table is narrowed to the outputs
-    and people inside the parquet read (``models.io.runs.read_round_scores``)."""
+    and people inside the parquet read (``models.io.runs.read_round_scores``). :data:`STATE_ROWS` (``burn_in`` and
+    ``frozen``) are always read beside them, asked for or not: a layout cannot be built without them."""
     from pandas.api.types import union_categoricals
 
+    outputs = [*outputs, *(o for o in STATE_ROWS if o not in outputs)]
     in_scores = [o for o in outputs if o in models_schema.SCORE_OUTPUTS]
     in_features = [o for o in outputs if o not in models_schema.SCORE_OUTPUTS]
     rows = runs.read_round_scores(base, run_id, "scores", outputs=in_scores, participants=people,
@@ -702,6 +743,6 @@ def read_layout(base, run_id: str, units: pd.DataFrame, known: pd.DataFrame | No
     asked."""
     if people is None:
         people = sorted(units[_PID].astype(str).unique())
-    scores = read_rows(base, run_id, outputs=[*outputs, *flags, models_schema.BURN_IN_OUTPUT], people=people,
+    scores = read_rows(base, run_id, outputs=[*outputs, *flags], people=people,
                        filesystem=filesystem)
     return from_rows(scores, units, known, outputs=outputs, flags=flags, people=people)

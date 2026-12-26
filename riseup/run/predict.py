@@ -57,7 +57,7 @@ from riseup.models import openmp
 openmp.load_torch_first()  # before riseup.preprocessing, which loads skdh
 # isort: on
 
-from riseup.preprocessing.io import budget, workbench
+from riseup.preprocessing.io import budget, run_marker, workbench
 from riseup.run import _entry
 
 resolve = workbench.resolve_data_root
@@ -68,8 +68,11 @@ def run(args: argparse.Namespace) -> int:
     try:
         root, filesystem = resolve(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
 
     from riseup.models import predict as verb
     from riseup.models import pretrain as pretrain_verb
@@ -97,7 +100,7 @@ def run(args: argparse.Namespace) -> int:
         return f"{n:,}"
 
     train_config = planned.source_manifest["train_config"]
-    print(f"store root       : {root}")
+    print(f"dataset folder   : {root}")
     print(f"reading          : {'local root' if filesystem is None else 'remote store'}")
     print(
         f"source run       : {args.run} -- {train_config['model']} {train_config['model_params']} "
@@ -152,16 +155,20 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        manifest = verb.predict(
-            planned,
-            batch_size=args.batch_size,
-            num_workers=args.num_workers,
-            device=args.device,
-            output_dir=args.output_dir,
-            overwrite_run=args.overwrite_run,
-            command=_entry.command_line("predict"),
-            byte_budget=budget.budget_in_force(args),
-        )
+        # Registered as reading the dataset for the whole run (io/run_marker): exit 4 while a run writes what it
+        # reads, and no such run starts meanwhile.
+        with run_marker.reading(root, command=_entry.command_line("predict"), run_directory=directory,
+                                reads=pretrain_verb.dataset_reads(planned.planned), filesystem=filesystem):
+            manifest = verb.predict(
+                planned,
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                device=args.device,
+                output_dir=args.output_dir,
+                overwrite_run=args.overwrite_run,
+                command=_entry.command_line("predict"),
+                byte_budget=budget.budget_in_force(args),
+            )
     except pretrain_verb.RunComplete as error:
         print(f"\n{error}", file=sys.stderr)
         return _entry.EXIT_ALREADY_COMPLETE
@@ -211,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     store = parser.add_argument_group("store")
     store.add_argument(
         "--data-root", required=True, type=_entry.dataset_root,
-        help="Canonical store root: a local path or a gs:// URI.",
+        help="The dataset folder: a local path or a gs:// URI.",
     )
     store.add_argument(
         "--output-dir", default=None,

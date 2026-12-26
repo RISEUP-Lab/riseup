@@ -16,7 +16,7 @@ import pytest
 
 from riseup.preprocessing.io import paths, processes, run_marker
 from riseup.run import _entry, status
-from tests._requires import needs_aou
+from tests._requires import ABSENT_RUNNERS, needs_aou
 
 
 def _ask_to_stop(proc: subprocess.Popen, stop_file: pathlib.Path) -> None:
@@ -72,27 +72,107 @@ def test_a_dry_run_is_not_refused_and_writes_no_marker(tmp_path):
     assert code == 0 and run_marker.read_marker(root) is None
 
 
-def test_sigterm_unwinds_and_removes_the_marker(tmp_path):
-    """The dashboard's Stop: a clean exit (143) and no marker left behind."""
-    script = textwrap.dedent(f"""
-        import sys, time
+def _holding_script(root: pathlib.Path, name: str, argv: list[str]) -> str:
+    """A stand-in runner ``name`` that holds ``root``'s marker until it is stopped, parsing ``--overwrite``.
+
+    SIGINT is given Python's own handler first: a process started in the background by a shell inherits SIGINT
+    ignored, and a Ctrl-C would then never arrive.
+    """
+    return textwrap.dedent(f"""
+        import argparse, signal, sys, time
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         from riseup.preprocessing.io import run_marker
         from riseup.run import _entry
+        def get_args(argv):
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--overwrite", action="store_true")
+            return parser.parse_args(argv)
         def run(args):
-            with run_marker.hold({str(tmp_path)!r}, command="test"):
+            with run_marker.hold({str(root)!r}, command="test"):
                 print("holding", flush=True)
                 time.sleep(60)
             return 0
-        sys.exit(_entry.run_main("test", run, lambda argv: None, []))
+        sys.exit(_entry.run_main({name!r}, run, get_args, {argv!r}))
     """)
+
+
+def _stopped(tmp_path: pathlib.Path, name: str, argv: list[str], stop) -> tuple[int, str]:
+    """Run the stand-in, stop it with ``stop(proc, stop_file)`` once it holds the marker; its exit code and stderr."""
     stop_file = tmp_path / "stop"
-    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
-                            env={**os.environ, processes.STOP_FILE_ENV: str(stop_file)}, encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, "-c", _holding_script(tmp_path, name, argv)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            env={**os.environ, processes.STOP_FILE_ENV: str(stop_file)})
     assert proc.stdout.readline().strip() == "holding"
     assert (tmp_path / run_marker.MARKER).exists()
-    _ask_to_stop(proc, stop_file)
-    assert proc.wait(timeout=30) == _entry.EXIT_STOPPED
+    stop(proc, stop_file)
+    _, err = proc.communicate(timeout=30)
+    return proc.returncode, err
+
+
+def test_sigterm_unwinds_removes_the_marker_and_says_so_in_one_line(tmp_path):
+    """The dashboard's Stop: a clean exit (143), no marker left behind, and one plain line saying what to do."""
+    code, err = _stopped(tmp_path, "e4", [], _ask_to_stop)
+    assert code == _entry.EXIT_STOPPED
     assert not (tmp_path / run_marker.MARKER).exists()
+    assert err.strip() == ("Stopped: asked to stop (the dashboard's Stop button, or a termination signal). What was "
+                           "written is kept: run the same command again and it continues where it stopped.")
+
+
+@pytest.mark.skipif(processes.STOP_BY_FILE, reason="Windows: a console's Ctrl-C cannot be sent to one process")
+def test_ctrl_c_unwinds_removes_the_marker_and_says_so_in_one_line_with_no_traceback(tmp_path):
+    """Ctrl-C: exit 130, the marker removed, and one plain line (no ``KeyboardInterrupt`` traceback); a run given
+    ``--overwrite`` is told to run again without it, since with it the build would start over."""
+    code, err = _stopped(tmp_path, "e4", ["--overwrite"], lambda proc, _: proc.send_signal(signal.SIGINT))
+    assert code == _entry.EXIT_INTERRUPTED == 130
+    assert not (tmp_path / run_marker.MARKER).exists()
+    assert err.strip() == ("Stopped: interrupted (Ctrl-C). What was written is kept: run the same command again "
+                           "without --overwrite and it continues where it stopped.")
+    assert "Traceback" not in err and "KeyboardInterrupt" not in err
+
+
+def test_a_stopped_run_that_does_not_resume_says_only_that_it_stopped(capsys):
+    def interrupted(args):
+        raise KeyboardInterrupt
+
+    assert _entry.run_main("check_tables", interrupted, lambda argv: None, []) == _entry.EXIT_INTERRUPTED
+    assert capsys.readouterr().err.strip() == "Stopped: interrupted (Ctrl-C)."
+    assert _entry.run_main("demo", interrupted, lambda argv: None, [], stopped="Delete the folder.") == 130
+    assert capsys.readouterr().err.strip() == "Stopped: interrupted (Ctrl-C). Delete the folder."
+
+
+def test_ctrl_c_from_python_says_the_line_and_stays_a_keyboard_interrupt(tmp_path, capsys):
+    """From Python (``_entry.call``) an interrupt is the caller's: it is raised as itself, after the same line, so a
+    loop over folders that catches ``CommandError`` stops too."""
+    import argparse
+
+    def build_parser():
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--data-root")
+        return parser
+
+    def interrupted(args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _entry.call("e4", interrupted, lambda argv: build_parser().parse_args(argv), build_parser,
+                    {"data_root": str(tmp_path)})
+    assert "Stopped: interrupted (Ctrl-C). What was written is kept" in capsys.readouterr().err
+
+
+def test_every_resuming_runner_is_a_runner():
+    """``_entry.RESUMING_RUNNERS`` names runners that exist, so no stop line is promised for a name that is not one."""
+    runners = {path.stem for path in pathlib.Path(_entry.__file__).parent.glob("*.py") if not path.stem.startswith("_")}
+    assert _entry.RESUMING_RUNNERS - ABSENT_RUNNERS <= runners
+
+
+def test_a_stopped_explanation_is_told_the_same_command_continues_it():
+    """``riseup.run.explain`` keeps each round's rows as it completes and resumes at the first not finished
+    (``models.explain.explanations.run``), so its stop line says so, and names no option but ``--overwrite``."""
+    import argparse
+
+    assert "explain" in _entry.RESUMING_RUNNERS
+    said = _entry.stopped_words(_entry.EXIT_STOPPED, argparse.Namespace(overwrite=True), name="explain")
+    assert "it continues where it stopped" in said and "without --overwrite" in said
 
 
 def test_the_command_line_is_recorded_as_a_user_would_type_it():
@@ -304,8 +384,89 @@ def test_status_finds_a_runner_process_with_no_marker(tmp_path):
         proc.wait()
 
 
+def test_status_reports_a_model_run_reading_the_dataset(tmp_path):
+    with run_marker.reading(tmp_path, command="python -m riseup.run.experiment --data-root d --experiment e.json"):
+        found = status.running_on(tmp_path)
+    assert found.busy
+    (reader,) = [run for run in found.runs if run.source == "reader"]
+    assert reader.pid == os.getpid() and reader.command.startswith("python -m riseup.run.experiment")
+    assert not status.running_on(tmp_path).busy
+
+
 def test_a_stale_marker_does_not_block_a_launch(tmp_path):
     (tmp_path / run_marker.MARKER).write_text(json.dumps({
         "host": socket.gethostname(), "pid": 999_999_9, "command": "x"}), encoding="utf-8", newline="\n")
     found = status.running_on(tmp_path)
     assert found.runs and not found.busy
+
+
+# --- --help: the description as written, each option's default after its help ------------------------------------
+
+
+def _help_of(formatter) -> str:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="x", formatter_class=formatter,
+                                     description="First line.\n\n    python -m x --a 1   # kept as typed\n")
+    parser.add_argument("--a", type=int, default=60, help="A number.")
+    parser.add_argument("--b", nargs=2, type=float, default=[0.5, 1.5], help="A range.")
+    parser.add_argument("--c", default=None, help="Worked out at run time.")
+    parser.add_argument("--d", action="store_true", help="A flag.")
+    parser.add_argument("--e", action="store_false", help="Another flag.")
+    parser.add_argument("--f", required=True, help="Required.")
+    parser.add_argument("--g", default="", help="Nothing.")
+    parser.add_argument("--h-pct", default="50%", help="A share.")
+    parser.add_argument("--i", action="append", default=[], help="Repeated.")
+    return " ".join(parser.format_help().split())
+
+
+@pytest.mark.parametrize("formatter", ["CommandHelpFormatter", "ExamplesHelpFormatter"])
+def test_help_shows_each_default_the_command_line_takes_and_nothing_where_there_is_none(formatter):
+    words = _help_of(getattr(_entry, formatter))
+    assert "A number. (default: 60)" in words and "A range. (default: 0.5 1.5)" in words
+    assert "A share. (default: 50%)" in words
+    for bare in ("Worked out at run time.", "A flag.", "Another flag.", "Required.", "Nothing.", "Repeated."):
+        assert f"{bare} (default" not in words, bare
+
+
+def test_the_command_formatter_prints_the_description_as_written():
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="x", formatter_class=_entry.CommandHelpFormatter,
+                                     description="A line that is long enough to be refilled by argparse if it "
+                                                 "were not kept.\nA second line.")
+    assert "were not kept.\nA second line." in parser.format_help()
+
+
+def test_every_public_runner_shows_its_defaults():
+    """No runner but the All of Us ones (which keep theirs) prints its description raw with no default."""
+    import argparse
+    import importlib
+
+    for path in sorted(pathlib.Path(_entry.__file__).parent.glob("*.py")):
+        name = path.stem
+        if name.startswith("_") or name in {"aou", "aou_materialize", "status"}:
+            continue
+        module = importlib.import_module(f"riseup.run.{name}")
+        parser = module.build_parser() if hasattr(module, "build_parser") else None
+        if parser is None:
+            continue
+        assert parser.formatter_class in (_entry.CommandHelpFormatter, _entry.ExamplesHelpFormatter), name
+        assert parser.formatter_class is not argparse.RawDescriptionHelpFormatter
+
+
+@pytest.mark.parametrize("said, printed", [
+    ("labels/z.parquet exists: pass overwrite=True to replace it",
+     "REFUSED: labels/z.parquet exists: pass --overwrite to replace it"),
+    ("error: this run would read about 4 GiB.\n  raise byte_budget or add force_full_read=True.",
+     "error: this run would read about 4 GiB.\n  raise --byte-budget-gib or add --force-full-read."),
+    ("splits/s.parquet is 4 GiB, above the byte budget of 3 GiB",
+     "REFUSED: splits/s.parquet is 4 GiB, above the byte budget of 3 GiB"),
+])
+def test_a_librarys_refusal_is_printed_with_one_prefix_and_the_commands_options(said, printed):
+    assert _entry.refusal_words(ValueError(said)) == printed
+
+
+def test_a_refusals_lead_follows_its_prefix():
+    assert _entry.refusal_words("no such file", lead="the participants file cannot be read: ") == (
+        "REFUSED: the participants file cannot be read: no such file")

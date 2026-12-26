@@ -24,6 +24,16 @@ not serve, over a lost connection, a server error or a refusal) is refused as
 a failed download, with the same hint. Anything else is raised as
 ``huggingface_hub`` raised it.
 
+**A folder given by hand is recorded as unverified.** ``weights_dir`` is
+taken as given: :func:`resolve` checks only that it holds a configuration and
+a ``.safetensors`` file, never which commit they came from. So an embedding
+run records where its checkpoint came from (:func:`provenance`, the manifest's
+``weights``), outside its identity: ``verified`` is true where the files were
+found by ``huggingface_hub`` under the pinned commit (the Hugging Face cache
+keeps a repository's files by commit), false for a folder given by hand.
+Nothing is hashed against the Hub, which a machine given a folder by hand
+cannot reach.
+
 ``huggingface_hub`` is imported inside the functions: it arrives with the
 ``riseup[foundation]`` extra, and this module must import without it.
 """
@@ -35,9 +45,22 @@ import pathlib
 from riseup.models.foundation import catalogue
 
 
+def _human(n_bytes: float) -> str:
+    """A checkpoint's size as every size RISE UP prints it (``preprocessing.io.budget.human``: GiB from one GiB,
+    MiB below). Not imported from there: this module loads no preprocessing, which brings skdh, before torch."""
+    if n_bytes >= 1024**3:
+        return f"{n_bytes / 1024**3:,.2f} GiB"
+    return f"{n_bytes / 1024**2:,.1f} MiB"
+
+
 class WeightsUnavailable(RuntimeError):
     """The pinned checkpoint is not on this machine, and downloading it was not asked for, or the repository holding
     it cannot be read from this machine's Hugging Face account."""
+
+
+class WeightsNotCached(WeightsUnavailable):
+    """The pinned checkpoint is not in the local cache, and downloading it was not asked for. Its message names the
+    Python call that fetches it; a command names its own option instead (``riseup.run.embed``)."""
 
 
 #: The HTTP statuses the Hub answers a repository this account may not read with, when not raised as
@@ -68,14 +91,16 @@ def resolve(
         A directory that *is* the checkpoint (``config.json`` and
         ``model.safetensors``), copied in by hand -- the route for a machine
         with no access to the Hub. Taken as given: the caller vouches that it
-        holds the pinned commit.
+        holds the pinned commit, and a run records it as unverified
+        (:func:`provenance`).
     download : bool
         Fetch the checkpoint when it is not cached. Default ``False``.
 
     Raises
     ------
     WeightsUnavailable
-        Not cached and ``download`` is False; ``weights_dir`` holds no
+        Not cached and ``download`` is False (:class:`WeightsNotCached`, a
+        subclass); ``weights_dir`` holds no
         checkpoint; or, downloading, the repository is private, gated or not
         found for this machine's Hugging Face account.
     """
@@ -106,7 +131,7 @@ def resolve(
         )
     except LocalEntryNotFoundError as exc:
         checkpoint = (f"the {key!r} checkpoint ({weights.repo_id} at {weights.revision[:12]}, "
-                      f"{weights.size_bytes / 1e6:,.0f} MB)")
+                      f"{_human(weights.size_bytes)})")
         if download:
             # Asked to download and still not here: huggingface_hub says so when a file could not be fetched (a lost
             # connection, a server error, a file this account may not read), so the advice is not to download.
@@ -117,7 +142,7 @@ def resolve(
                 f"connection and try again; if the repository is private or gated, {_ACCESS_HINT}. The Hub's "
                 f"answer: {said}"
             ) from exc
-        raise WeightsUnavailable(
+        raise WeightsNotCached(
             f"{checkpoint} is not in the local cache. Download it with "
             f"riseup.models.foundation.weights.download({key!r}), or pass download=True."
         ) from exc
@@ -134,6 +159,36 @@ def resolve(
         ) from exc
 
 
+#: Where an embedding run's checkpoint came from, as its manifest says it (``weights.from``): found under the pinned
+#: commit in the Hugging Face cache (downloaded into it, where asked), or a folder given by hand.
+FROM_CACHE: str = "the Hugging Face cache, at the pinned commit"
+FROM_FOLDER: str = "a folder given by hand"
+
+
+def provenance(key: str, *, weights_dir: str | pathlib.Path | None) -> dict:
+    """What a run records of the checkpoint it loaded: the pinned repository and commit, where the files came from,
+    and whether they were found at that commit (module docstring).
+
+    Parameters
+    ----------
+    key : str
+        A key of ``catalogue.EMBEDDERS``.
+    weights_dir : path or None
+        The folder given by hand (:func:`resolve`), or ``None`` for the Hugging Face cache.
+
+    Returns
+    -------
+    dict
+        ``{"repo_id", "revision", "verified", "from"}``: ``verified`` false and ``from`` :data:`FROM_FOLDER` for a
+        folder given by hand, whose commit nothing checked; true and :data:`FROM_CACHE` otherwise. Recorded, never
+        hashed: the run's identity names the pinned commit either way.
+    """
+    weights = catalogue.weights_for(key)
+    by_hand = weights_dir is not None
+    return {"repo_id": weights.repo_id, "revision": weights.revision, "verified": not by_hand,
+            "from": FROM_FOLDER if by_hand else FROM_CACHE}
+
+
 def weights_available(key: str, *, cache_dir: str | pathlib.Path | None = None) -> bool:
     """Whether the pinned checkpoint is already on this machine. Downloads nothing."""
     try:
@@ -148,4 +203,5 @@ def download(key: str, *, cache_dir: str | pathlib.Path | None = None) -> pathli
     return resolve(key, cache_dir=cache_dir, download=True)
 
 
-__all__ = ["WeightsUnavailable", "download", "resolve", "weights_available"]
+__all__ = ["FROM_CACHE", "FROM_FOLDER", "WeightsNotCached", "WeightsUnavailable", "download", "provenance", "resolve",
+           "weights_available"]

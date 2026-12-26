@@ -1,69 +1,86 @@
-"""Compute an experiment's embedding sets: a frozen foundation model reads every window of the task, once.
+"""Let a foundation model read each window of an experiment's question.
 
-    python -m riseup.run.embed --data-root data/my_study --experiment specs/experiments/chronos.json
+A foundation model is a network trained beforehand on a great deal of other
+data. It reads every window of the experiment's question and gives one vector
+for each; the experiment then trains a small model on the vectors. The
+experiment's spec says which foundation models to use and what each reads, as
+embedding sets.
 
-An experiment spec may declare **embedding sets** (``embedding_sets``,
-``models.experiment.EmbeddingSet``): a frozen pre-trained network
-(``models/foundation/catalogue``) with its settings, the channels it reads and
-their transforms. A rung reads one as ``embeddings:<set>``, a small model (the
-*readout*) trained on the vectors the network gives each window. The vectors are
-computed here, before the experiment runs, by the same resolution the
-experiment uses (``models.experiment.embedding_plans``): each set becomes one
-run, ``runs/predict-<h16>/``, whose id hashes the embedder, its weights, the
-channels and transforms, the task's windows and the canonical build. A set whose
-embedder standardises its input with statistics fitted on people (PAT) becomes
-one run per job of the experiment instead, each fitted on that job's fit people
-(``models/foundation/standardise.py``), computed one after another. The
-experiment then reads the runs; it refuses to fit while one is not complete,
-and names this command.
+Run this before python -m riseup.run.experiment whenever the spec declares an
+embedding set: the experiment does not train until each set it reads is
+computed. The vectors are saved under runs/. A stopped run resumes when the
+same command is run again, without --overwrite.
 
-Examples
---------
-
-    # What would be computed, read and written; reads no epoch, loads no weights.
-    python -m riseup.run.embed --data-root data/my_study --experiment chronos.json --dry-run
-
-    # One set of several, downloading its weights the first time.
-    python -m riseup.run.embed --data-root data/my_study --experiment chronos.json --sets chronos2 --download-weights
-
-What it reads and writes
-------------------------
-
-It reads the spec, the task's coverage, labels and split (``tasks.support.build_task``,
-priced), and each set's epochs (``models.data.arrays.assemble``, part by part,
-inside ``models/foundation/cache.compute``). It writes only each set's run
-directory, through ``models/foundation/cache`` and ``models/io/runs``, holding the
-run marker on that directory while it writes. Two sets of the same content under two
-names resolve to one run, computed once and reported under both names. Every read is priced first: the
-table each set writes and the epochs it reads (an estimate: a shard on a part's
-boundary may be read twice; a run fitted on people reads its fit people's epochs once more, for its statistics,
-priced as a second pass); both are refused above the byte budget
-(``--byte-budget-gib``) unless ``--force-full-read``.
-
-**Nothing downloads unless asked**: an embedder whose weights are not on this
-machine is refused (exit 1) naming ``--download-weights`` and the size. On a
-bucket (``gs://``) root, whether a model's weights may be fetched there is the
-data owner's decision. ``--device`` (``auto``: CUDA, then MPS, then the CPU),
-``--batch-size`` and ``--part-units`` change how fast it runs, never a value;
-the device is recorded in the run's manifest and hashed into nothing.
-
-Exit codes: 0 done (a dry run included; with several sets, the missing ones
-computed and the complete ones left as they are); 1 the task cannot run here, a
-channel the root cannot give, the embedder's library or weights absent, a set
-fitted on people on a split without the task sets or parts it reads, or the
-computation failed; 2 bad arguments, a spec the loader refuses (a set fitted on
-people under ``inner: "cv"``, or read with a ``bayes`` search under
-``nested_cv``, among them), or a read over the budget; 3 (``_entry.EXIT_ALREADY_COMPLETE``) every named set already
-complete, without ``--overwrite``; 4 another run is writing the same run
-directory; 6 (``_entry.EXIT_OUT_OF_MEMORY``) the computer ran out of memory
-computing a set, said plainly and recorded as ``"out_of_memory": true`` in the
-outcome; 143 stopped. An interrupted run resumes at the part it stopped on;
-``--overwrite`` computes the named sets again from the start.
+Nothing is downloaded unless you add --download-weights. Start with --dry-run:
+it says what would be computed, read and written.
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Compute an experiment's embedding sets: a frozen foundation model reads every window of the task, once.
+#
+#     python -m riseup.run.embed --data-root data/my_study --experiment specs/experiments/chronos.json
+#
+# An experiment spec may declare **embedding sets** (``embedding_sets``,
+# ``models.experiment.EmbeddingSet``): a frozen pre-trained network
+# (``models/foundation/catalogue``) with its settings, the channels it reads and
+# their transforms. A rung reads one as ``embeddings:<set>``, a small model (the
+# *readout*) trained on the vectors the network gives each window. The vectors are
+# computed here, before the experiment runs, by the same resolution the
+# experiment uses (``models.experiment.embedding_plans``): each set becomes one
+# run, ``runs/predict-<h16>/``, whose id hashes the embedder, its weights, the
+# channels and transforms, the task's windows and the canonical build. A set whose
+# embedder standardises its input with statistics fitted on people (PAT) becomes
+# one run per job of the experiment instead, each fitted on that job's fit people
+# (``models/foundation/standardise.py``), computed one after another. The
+# experiment then reads the runs; it refuses to fit while one is not complete,
+# and names this command.
+#
+# What it reads and writes
+# ------------------------
+#
+# It reads the spec, the task's coverage, labels and split (``tasks.support.build_task``,
+# priced), and each set's epochs (``models.data.arrays.assemble``, part by part,
+# inside ``models/foundation/cache.compute``). It writes only each set's run
+# directory, through ``models/foundation/cache`` and ``models/io/runs``, holding the
+# run marker on that directory while it writes. Two sets of the same content under two
+# names resolve to one run, computed once and reported under both names. Every read is priced first: the
+# table each set writes and the epochs it reads (an estimate: a shard on a part's
+# boundary may be read twice; a run fitted on people reads its fit people's epochs once more, for its statistics,
+# priced as a second pass); both are refused above the byte budget
+# (``--byte-budget-gib``) unless ``--force-full-read``.
+#
+# **Nothing downloads unless asked**: an embedder whose weights are not on this
+# machine is refused (exit 1) naming ``--download-weights`` and the size. On a
+# bucket (``gs://``) root, whether a model's weights may be fetched there is the
+# data owner's decision. ``--device`` (``auto``: CUDA, then MPS, then the CPU;
+# the CPU in place of MPS for a model whose code cannot run there, for which
+# ``--device mps`` is refused before anything is read), ``--batch-size`` and
+# ``--part-units`` change how fast it runs, never a value; the device is
+# recorded in the run's manifest and hashed into nothing.
+#
+# Exit codes: 0 done (a dry run included; with several sets, the missing ones
+# computed and the complete ones left as they are); 1 the task cannot run here, a
+# channel the root cannot give, the embedder's library or weights absent, a set
+# fitted on people on a split without the task sets or parts it reads, or the
+# computation failed; 2 bad arguments, a spec the loader refuses (a set fitted on
+# people under ``inner: "cv"``, or read with a ``bayes`` search under
+# ``nested_cv``, among them), or a read over the budget; 3 (``_entry.EXIT_ALREADY_COMPLETE``) every named set already
+# complete, without ``--overwrite``; 4 another run is writing what it reads in the
+# dataset folder, or the same run directory, or, where ``--overwrite`` replaces a
+# complete set, an experiment is reading that set or another command is writing
+# the folder; 6 (``_entry.EXIT_OUT_OF_MEMORY``) the computer ran out of memory
+# computing a set, said plainly and recorded as ``"out_of_memory": true`` in the
+# outcome; 143 stopped. An interrupted run resumes at the part it stopped on;
+# ``--overwrite`` computes the named sets again from the start. While it replaces
+# a set that was complete, the folder is marked as being written, naming the set:
+# no experiment starts reading that set, and no other command writes the folder,
+# until it ends.
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import sys
 import typing as t
@@ -100,14 +117,19 @@ def _weights_problem(key: str, args: argparse.Namespace, *, remote: bool) -> str
 
     if args.download_weights:
         return None
+    pinned = catalogue.weights_for(key)
+    where = ("This root is a bucket: whether a model's weights may be fetched here is the data owner's decision. "
+             if remote else "")
+    fetch = f"{where}Pass --download-weights to fetch them, or --weights-dir with a copy made by hand."
     try:
         weights.resolve(key, cache_dir=args.hf_cache_dir, weights_dir=args.weights_dir, download=False)
+    except weights.WeightsNotCached:
+        # Not the function's own advice, which names a Python call: the command's option fetches them.
+        return (f"{key}'s weights ({human(pinned.size_bytes)}, on Hugging Face as {pinned.repo_id} at "
+                f"{pinned.revision[:12]}) are not on this machine. {fetch}")
     except weights.WeightsUnavailable as error:
-        size = catalogue.weights_for(key).size_bytes
-        where = ("This root is a bucket: whether a model's weights may be fetched here is the data owner's decision. "
-                 if remote else "")
-        return (f"{key}'s weights ({human(size)}, on Hugging Face) are not on this machine ({error}). {where}Pass "
-                "--download-weights to fetch them, or --weights-dir with a copy made by hand.")
+        return (f"{key}'s weights ({human(pinned.size_bytes)}, on Hugging Face) are not on this machine ({error}). "
+                f"{fetch}")
     return None
 
 
@@ -118,14 +140,17 @@ def run(args: argparse.Namespace) -> int:
     try:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
 
     from riseup.models import experiment as ex
-    from riseup.models.foundation import cache, catalogue
+    from riseup.models.foundation import base, catalogue
     from riseup.models.io import runs
     from riseup.models.tasks import support
-    from riseup.preprocessing.io import paths, processes, run_marker
+    from riseup.preprocessing.io import paths, run_marker
 
     try:
         spec = ex.load_experiment(args.experiment, overrides=args.set)
@@ -196,12 +221,12 @@ def run(args: argparse.Namespace) -> int:
 
     unit = spec.task.unit
     some = next(iter(plans[names[0]].values()))
-    print(f"store root       : {root}")
+    print(f"dataset folder   : {root}")
     print(f"experiment       : {args.experiment}" + (f"  (--set {', '.join(args.set)})" if args.set else ""))
     print(f"windows          : {len(some.grid):,} ({unit.length}-day windows at {unit.epoch_length_s} s, "
           f"{int(task.units['participant_id'].nunique()):,} participants)")
     remote = paths.is_remote(root)
-    blockers: dict[str, str] = {}  # set -> why computing it would be refused here (its library, its weights)
+    blockers: dict[str, str] = {}  # set -> why computing it would be refused here (its library, its weights, MPS)
     machine: dict[str, dict] = {}
     for name in names:
         model = next(iter(plans[name].values())).embedder
@@ -211,12 +236,18 @@ def run(args: argparse.Namespace) -> int:
             blockers[name] = f"{catalogue.unavailable_words(model.key, why)}; then run this again"
         elif name in computing and problem is not None:
             blockers[name] = problem
+        elif name in computing and args.device == "mps" and model.MPS_PROBLEM is not None:
+            blockers[name] = base.mps_problem(model.key, model.MPS_PROBLEM)
         machine[name] = {"library": available, "weights": None if not available else problem is None}
         resampled = getattr(model, "RESAMPLES_TO", None)
+        shift = getattr(model, "SHIFTS_BY", None)
         some = next(iter(plans[name].values()))
         print(f"\nset {name}")
         print(f"  embedder       : {model.key} {model.params()}" + (f", each series resampled to {resampled}"
                                                                     if resampled is not None else ""))
+        if shift is not None:
+            # The step the run's spec records as `shift` (foundation/cache.py), in words.
+            print(f"  shift          : {base.SHIFTS[shift]}")
         print("  channels       : " + ", ".join(f"{c} ({some.transforms[c]})" for c in some.channels))
         if None in plans[name]:
             plan = plans[name][None]
@@ -275,10 +306,11 @@ def run(args: argparse.Namespace) -> int:
     print(f"epochs read      : {'unpriced' if epochs is None else '~' + human(epochs)} ({passes} pass(es): one per "
           "run, and one more per run fitted on people; an estimate)")
     print(f"tables written   : ~{human(table)}")
-    for priced, what in ((epochs, "the epochs these sets read"), (table, "the tables these sets write")):
+    for priced, what, writes in ((epochs, "the epochs these sets read", False),
+                                 (table, "the tables these sets write", True)):
         message = budget.refusal(priced, force=args.force_full_read, budget=byte_budget,
                                  hint=f"compute fewer sets (--sets), or fewer channels; {what} are priced here",
-                                 root=root)
+                                 root=root, writes=writes)
         if message is not None:
             print(f"\n{message}", file=sys.stderr)
             return 2
@@ -300,6 +332,43 @@ def run(args: argparse.Namespace) -> int:
         for name, why in blockers.items():
             print(f"\nREFUSED: set {name}: {why}", file=sys.stderr)
         return 1
+
+    # --overwrite of a complete run replaces a set an experiment may be reading, so the dataset's marker is held for
+    # the whole run, saying it writes those runs (io/run_marker): it refuses while an experiment reads one of them,
+    # and refuses an experiment starting to meanwhile. A resume or a set not yet computed holds nothing, since no
+    # experiment reads an unfinished set. As every holder of the marker, it also keeps any other writer off the
+    # dataset until it ends.
+    replaced = [plan.run_id for _, _, plan in to_compute if states[plan.run_id] == "complete"]
+    # Registered as reading the dataset for the whole run, every set and round of it (io/run_marker): exit 4 while a
+    # run writes what it reads (the tables, the task's label files and split), and no such run starts meanwhile.
+    reads = ex.dataset_reads(spec.task)
+    with contextlib.ExitStack() as held:
+        if replaced:
+            try:
+                held.enter_context(run_marker.hold(root, command=_entry.command_line("embed"),
+                                                   writes=run_marker.parts(embeddings=replaced),
+                                                   filesystem=filesystem))
+            except OSError as error:  # a folder this account cannot write: the set cannot be replaced safely
+                print(f"\nREFUSED: --overwrite cannot replace a complete set here: the dataset folder {root} cannot "
+                      f"be marked as being written ({error.strerror or error}), so an experiment could start reading "
+                      "the set while it is replaced. Run it with write access to the dataset folder.", file=sys.stderr)
+                return 1
+        held.enter_context(run_marker.reading(root, command=_entry.command_line("embed"),
+                                              run_directory=paths.join(root, paths.RUNS_DIRNAME), reads=reads,
+                                              filesystem=filesystem))
+        by_run, code = _compute(to_compute, args, byte_budget)
+    # Every name, each with its runs' outcome: a run left complete says so; one not reached keeps its state.
+    _entry.report(sets={name: reported(name, lambda plan: by_run.get(plan.run_id, {"status": states[plan.run_id]}))
+                        for name in names})
+    return code
+
+
+def _compute(to_compute: list, args: argparse.Namespace, byte_budget: int | None) -> tuple[dict[str, dict], int]:
+    """Compute each ``(set, round, plan)`` in turn, printing each outcome: what each run gave, by run id, and the exit
+    code. The first failure stops the rest; the parts written are kept."""
+    from riseup.models.foundation import base, cache
+    from riseup.preprocessing.io import budget, processes, run_marker
+    from riseup.run import _entry
 
     by_run: dict[str, dict] = {}  # run id -> what computing it gave
     code = 0
@@ -338,22 +407,19 @@ def run(args: argparse.Namespace) -> int:
         by_run[plan.run_id] = {"status": manifest["status"], "n_windows": manifest["n_windows"],
                                "n_embedded": manifest["n_embedded"], "n_not_embeddable": manifest["n_not_embeddable"]}
         print(f"  {manifest['status']}: {manifest['n_embedded']:,} of {manifest['n_windows']:,} windows embedded"
-              + (f"; {manifest['n_not_embeddable']:,} with a channel never recorded, given no vector and counted"
+              + (f"; {manifest['n_not_embeddable']:,} given no vector and counted: {base.NOT_EMBEDDABLE_WORDS}"
                  if manifest["n_not_embeddable"] else "")
               + f" ({manifest['run_dir']})")
-    # Every name, each with its runs' outcome: a run left complete says so; one not reached keeps its state.
-    _entry.report(sets={name: reported(name, lambda plan: by_run.get(plan.run_id, {"status": states[plan.run_id]}))
-                        for name in names})
-    return code
+    return by_run, code
 
 
 #: What ``--help`` ends with: usage examples, printed line for line (``_entry.ExamplesHelpFormatter``).
 HELP_EXAMPLES: str = """examples:
   # What would be computed, read and written; reads no epoch, loads no weights.
-  python -m riseup.run.embed --data-root data/my_study --experiment chronos.json --dry-run
+  python -m riseup.run.embed --data-root my-study --experiment chronos.json --dry-run
 
   # One set of several, downloading its weights the first time.
-  python -m riseup.run.embed --data-root data/my_study --experiment chronos.json --sets chronos2 --download-weights"""
+  python -m riseup.run.embed --data-root my-study --experiment chronos.json --sets chronos2 --download-weights"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -363,40 +429,48 @@ def build_parser() -> argparse.ArgumentParser:
     from riseup.run import _entry
 
     parser = argparse.ArgumentParser(
-        description=__doc__.splitlines()[0],
+        description=_entry.help_description(__doc__, "embed"),
         epilog=HELP_EXAMPLES,
         formatter_class=_entry.ExamplesHelpFormatter,
     )
-    store = parser.add_argument_group("store")
+    store = parser.add_argument_group("the dataset folder")
     store.add_argument("--data-root", required=True, type=_entry.dataset_root,
-                       help="Canonical store root: a local path or a gs:// URI.")
+                       help="The dataset folder: a local path or a gs:// address.")
 
-    spec = parser.add_argument_group("experiment")
+    spec = parser.add_argument_group("the experiment")
     spec.add_argument("--experiment", required=True, metavar="SPEC",
-                      help="The experiment spec (JSON) declaring the embedding sets.")
+                      help="The experiment's spec, a JSON file that declares the embedding sets.")
     spec.add_argument("--sets", default=None, metavar="NAME,NAME",
-                      help="Compute only these sets (default: every set a rung reads).")
+                      help="Compute only these sets, by name (default: every set a model of the experiment reads).")
     spec.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
-                      help="Override a field of the spec, as riseup.run.experiment does (repeatable).")
+                      help="Change one field of the spec for this run, as python -m riseup.run.experiment does; give "
+                           "it again for more. Give the experiment the same changes, so that it finds these vectors.")
 
-    machine = parser.add_argument_group("machine (speed only: never a value)")
-    machine.add_argument("--device", choices=list(train_config.DEVICES), default="auto")
-    machine.add_argument("--batch-size", type=int, default=64, help="Windows per forward pass.")
-    machine.add_argument("--part-units", type=int, default=cache.PART_UNITS,
-                         help="Windows per written part; fixed for the life of a run.")
+    machine = parser.add_argument_group("the computer", "These change how fast the command runs, never a value.")
+    machine.add_argument("--device", choices=list(train_config.DEVICES), default="auto",
+                         help="Where the model runs: cuda (an NVIDIA GPU), mps (an Apple GPU) or cpu; auto takes the "
+                              "first of these that this computer has and the model can use.")
+    machine.add_argument("--batch-size", type=int, default=64, metavar="N",
+                         help="How many windows the model reads at once. Lower it if the computer runs out of memory.")
+    machine.add_argument("--part-units", type=int, default=cache.PART_UNITS, metavar="N",
+                         help="How many windows each saved part holds. A stopped run must be resumed with the same "
+                              "number.")
 
-    weights = parser.add_argument_group("weights")
+    weights = parser.add_argument_group("the model's weights")
     weights.add_argument("--download-weights", action="store_true",
-                         help="Fetch a model's weights from Hugging Face when they are not on this machine.")
-    weights.add_argument("--weights-dir", default=None,
-                         help="A directory holding one embedder's checkpoint, copied in by hand.")
-    weights.add_argument("--hf-cache-dir", default=None, help="A Hugging Face cache other than the default.")
+                         help="Fetch a model's weights from Hugging Face when they are not on this computer.")
+    weights.add_argument("--weights-dir", default=None, metavar="DIR",
+                         help="Read the weights from this folder, a copy made by hand of one model's config.json and "
+                              ".safetensors file.")
+    weights.add_argument("--hf-cache-dir", default=None, metavar="DIR",
+                         help="The Hugging Face cache to look in and download into, in place of Hugging Face's own.")
 
-    run_group = parser.add_argument_group("run")
+    run_group = parser.add_argument_group("running")
     run_group.add_argument("--overwrite", action="store_true",
-                           help="Compute the named sets again from the start, complete or not.")
+                           help="Compute the named sets again from the start, complete or not. Refused while an "
+                                "experiment reads a complete one.")
     run_group.add_argument("--dry-run", action="store_true",
-                           help="Plan and price; read no epoch, load no weights, write nothing.")
+                           help="Print the plan and stop: read no epoch, load no weights, write nothing.")
     budget.add_budget_arguments(run_group)
     return parser
 

@@ -98,7 +98,7 @@ def test_floor_a_averages_each_starts_own_chance_over_its_stretch():
         episodes.chance_analytic(np.array([]), 0.1)
 
 
-def test_floor_a_applies_only_where_no_stretch_is_longer_than_the_refractory_period():
+def test_floor_a_applies_only_where_no_stretch_is_longer_than_the_quiet_period():
     # R = 56: stretches of 56 and 39 calendar days hold at most one alarm each; one of 112 can
     # hold two (alarms on its days 0 and 56), so the form is not exact and the note names floor (b).
     assert episodes.analytic_floor_applies(np.array([56, 39, 0]), 56)
@@ -106,16 +106,16 @@ def test_floor_a_applies_only_where_no_stretch_is_longer_than_the_refractory_per
     assert not episodes.analytic_floor_applies(np.array([56, 112]), 56)
     assert episodes.analytic_floor_note(np.array([56, 39]), 56) is None
     assert episodes.analytic_floor_note(np.array([56, 112, 80]), 56) == (
-        "not applicable: a stretch longer than the refractory period (R = 56 < 112 days) can hold two alarms; "
+        "not applicable: a stretch longer than the quiet period (R = 56 < 112 days) can hold two alarms; "
         "read chance_time_shift (floor b)")
     assert episodes.analytic_floor_note(np.array([56]), 7).startswith(episodes.NOT_APPLICABLE)
     # An emptied stretch (0 days: a record emptied it, or a lead left nothing of it) decides nothing.
     assert episodes.analytic_floor_applies(np.array([0, 0]), 7)
     assert episodes.analytic_floor_note(np.array([0, 14, 3]), 7).startswith(
-        "not applicable: a stretch longer than the refractory period (R = 7 < 14 days)")
+        "not applicable: a stretch longer than the quiet period (R = 7 < 14 days)")
 
 
-def test_a_budget_above_one_alarm_every_refractory_period_is_unreachable_by_construction():
+def test_a_budget_above_one_alarm_every_quiet_period_is_unreachable_by_construction():
     # At R = 56 a detector raises at most 365.25 / 56 = 6.52 alarms a person-year: a budget of 12 is met by every
     # candidate, so its rows read the smallest one, and say so; 4 is within reach. At R = 7 the ceiling is 52.18.
     assert episodes.budget_note(4.0, 56) is None and episodes.budget_note(12.0, 7) is None

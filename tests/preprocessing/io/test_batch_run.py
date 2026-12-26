@@ -7,19 +7,25 @@ leaves its whole batch unwritten and the store pending; a retry without
 run left before it writes.
 """
 
+import concurrent.futures
+import contextlib
 import dataclasses
+import functools
 import json
 import multiprocessing
 import os
 import pathlib
 import time
+import warnings
 
 import pandas as pd
 import pytest
 
+from riseup.preprocessing.build_settings import BuildSettings, BuildSettingsMismatch
 from riseup.preprocessing.io import batch_run, canonical
 from riseup.preprocessing.io import features as features_io
 from riseup.preprocessing.provenance import ParticipantRefused
+from riseup.preprocessing.tables import epochs as epoch_table
 
 from .test_canonical import _all_tables, _epochs, _store
 
@@ -32,7 +38,8 @@ def _provenance() -> dict:
         "dataset": "axivity", "qc": {}, "time_axis": "recorded", "fs": 100.0,
         "wear_method": "accel_threshold", "timezone": "Europe/London",
         "single_timezone_assumed": True, "resampling": None, "n_sessions": 1,
-        "n_sessions_calibrated": 1, "n_sessions_without_night": 0, "sessions": [],
+        "n_sessions_calibrated": 1, "n_sessions_calibrated_above_target": 0, "n_sessions_without_night": 0,
+        "sessions": [],
     }
 
 
@@ -111,6 +118,89 @@ def test_a_clean_run_finishes_and_coalesces(tmp_path):
     assert all(canonical.qc_path(root, pid).exists() for pid in PIDS)
 
 
+# --- the recordings over the clipped limit, named at a build's end -------------------------------------
+
+
+class _Clipped(_Process):
+    """A ``process`` whose participants' sessions hold the clipped shares given; everyone else's hold 0."""
+
+    def __init__(self, shares, **kwargs):
+        super().__init__(**kwargs)
+        self.shares = shares
+
+    def __call__(self, participant):
+        subject = super().__call__(participant)
+        subject["provenance"]["sessions"] = [
+            {"session_id": f"ses-{i + 1:02d}", "qc": {"frac_accel_axis_saturated": share,
+                                                     "accel_rails_g": None if share is None else [-2.0, 1.984375]}}
+            for i, share in enumerate(self.shares.get(participant, [0.0]))]
+        return subject
+
+
+def test_a_build_names_the_recordings_over_the_clipped_limit_and_removes_none(tmp_path, capsys):
+    root = _store(tmp_path)
+    _, result = _run(root, _Clipped({"sub-002": [0.0, 0.612], "sub-004": [None]}))
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(result, root)
+    said = capsys.readouterr().out
+    assert "1 of 4 recording(s) checked have more than 1 % of samples" in said
+    assert "sub-002 ses-02: 61.2 %" in said and "sub-001" not in said
+    assert "Nothing was removed. To leave one out, " in said and "participants file" in said
+    # Only what a source supports: no protocol is said to leave such a recording out.
+    assert "UK Biobank" not in said and "protocol" not in said
+    assert "1 recording(s) could not be checked" in said
+    assert _stored(root) == set(PIDS)
+
+
+def test_a_resumed_build_counts_the_recordings_written_before_it_stopped(tmp_path, capsys):
+    root = _store(tmp_path)
+    _run(root, _Clipped({"sub-001": [0.2]}, crash={"sub-003"}))
+    _, result = _run(root, _Clipped({}))
+    assert result.complete and result.n_written == 2
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(result, root)
+    assert "sub-001 ses-01: 20 %" in capsys.readouterr().out
+
+
+def test_the_recordings_over_the_clipped_limit_are_listed_in_order(tmp_path, capsys, monkeypatch):
+    root = _store(tmp_path)
+    _, result = _run(root, _Clipped({"sub-001": [0.2, 0.3], "sub-003": [0.4]}))
+    listed = sorted(canonical.qc_records(root), reverse=True)  # a listing comes in any order
+    monkeypatch.setattr(canonical, "qc_records", lambda root: listed)
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(result, root)
+    named = [line.split(":")[0].strip() for line in capsys.readouterr().out.splitlines() if line.startswith("  sub-")]
+    assert named == ["sub-001 ses-01", "sub-001 ses-02", "sub-003 ses-01"]
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", "{}", '{"participant_id": "sub-002", "sessions": 3}',
+                                  '{"participant_id": "sub-002", "sessions": [{"qc": {"accel_rails_g": [-2, 2], '
+                                  '"frac_accel_axis_saturated": "much"}}]}'])
+def test_a_qc_record_that_cannot_be_read_never_fails_a_finished_build(tmp_path, capsys, text):
+    root = _store(tmp_path)
+    _, result = _run(root, _Clipped({"sub-001": [0.2]}))
+    pathlib.Path(canonical.qc_path(root, "sub-002")).write_text(text, encoding="utf-8", newline="\n")
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(result, root)
+    said = capsys.readouterr().out
+    assert "sub-001 ses-01: 20 %" in said
+    assert "1 quality record(s) could not be read" in said and "sub-002" in said
+
+
+def test_a_build_with_none_over_the_clipped_limit_says_so_and_an_unfinished_one_says_nothing(tmp_path, capsys):
+    root = _store(tmp_path)
+    _, unfinished = _run(root, _Clipped({"sub-001": [0.2]}, crash={"sub-003"}))
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(unfinished, root)
+    assert capsys.readouterr().out == ""
+    _, finished = _run(root, _Clipped({"sub-002": [None]}), overwrite=True)
+    capsys.readouterr()
+    batch_run.report_clipped_recordings(finished, root)
+    said = capsys.readouterr().out
+    assert "0 of 3 recording(s) checked have more than 1 % of samples" in said
+    assert "1 recording(s) could not be checked" in said and "To leave one out" not in said
+
+
 class _Stopped(Exception):
     """Raised by a spy to stop a run once it has seen what it needs."""
 
@@ -141,6 +231,319 @@ def test_a_refusal_is_recorded_and_does_not_block_completion(tmp_path, capsys):
     assert "sub-002: REFUSED" in capsys.readouterr().out
 
 
+def _refused(root):
+    """The build record's refusals, as ``(participant_id, reason)``."""
+    return [(item["participant_id"], item["reason"]) for item in canonical.recorded_refusals(root)]
+
+
+def test_the_build_record_keeps_a_refusal_and_an_empty_list_when_there_is_none(tmp_path):
+    root = _store(_folder(tmp_path, "refused"))
+    _run(root, _Process(refuse={"sub-002"}))
+    assert canonical.read_build_record(root)["participants_refused"] == [
+        {"participant_id": "sub-002", "reason": "sub-002 declined by design"}]
+    other = _store(_folder(tmp_path, "none"))
+    _run(other, _Process())
+    assert canonical.read_build_record(other)["participants_refused"] == []
+    # A result, never a setting: the fingerprint does not move.
+    assert "participants_refused" not in (canonical.read_build_record(root).get("settings") or {})
+
+
+def test_a_refusal_and_a_failure_then_a_resume_end_with_the_refusal_in_the_build_record(tmp_path):
+    """The refused participant's batch is written in the first run, never met again; the failed one's is redone."""
+    root = _store(tmp_path)
+    _, first = _run(root, _Process(refuse={"sub-001"}, crash={"sub-003"}))
+    assert not first.complete and _refused(root) == [("sub-001", "sub-001 declined by design")]
+    _, resumed = _run(root, _Process())
+    assert resumed.complete and resumed.refused == ()  # this run's alone
+    assert _refused(root) == [("sub-001", "sub-001 declined by design")]
+    assert canonical.read_build_record(root)["complete"] is True
+
+
+def test_a_refusal_in_a_crashed_batch_reaches_the_build_record_when_a_resume_writes_the_batch(tmp_path):
+    root = _store(tmp_path)
+    _, first = _run(root, _Process(refuse={"sub-003"}, crash={"sub-004"}))
+    assert first.refused == (("sub-003", "sub-003 declined by design"),) and _refused(root) == []
+    assert batch_run.build_refusals(root, first) == [
+        {"participant_id": "sub-003", "reason": "sub-003 declined by design"}]
+    _run(root, _Process(refuse={"sub-003"}))
+    assert _refused(root) == [("sub-003", "sub-003 declined by design")]
+
+
+def _stop_at_sub_003(subject, features):
+    """A ``describe`` that stops the run at sub-003, the second batch's first member: the first batch is written."""
+    if subject["participant_id"] == "sub-003":
+        raise _Stop
+    return []
+
+
+def test_a_refusal_in_a_written_batch_survives_a_run_stopped_before_its_end_and_a_resume(tmp_path):
+    root = _store(tmp_path)
+    with pytest.raises(_Stop):
+        _run(root, _Process(refuse={"sub-002"}), describe=_stop_at_sub_003)
+    record = canonical.read_build_record(root)
+    assert record["complete"] is False and _refused(root) == [("sub-002", "sub-002 declined by design")]
+    _, resumed = _run(root, _Process())
+    assert resumed.complete and resumed.n_batches_already_done == 1
+    assert _refused(root) == [("sub-002", "sub-002 declined by design")]
+    assert canonical.read_build_record(root)["build_id"] == record["build_id"]
+
+
+def test_a_build_record_written_before_refusals_were_kept_resumes(tmp_path):
+    """A record with no ``participants_refused`` is an empty list: the resume is not refused, and the key is added."""
+    root = _store(tmp_path)
+    _run(root, _Process(crash={"sub-003"}))
+    path = canonical.build_record_path(root)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    del record["participants_refused"]
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+    _, resumed = _run(root, _Process(refuse={"sub-004"}))
+    assert resumed.complete
+    finished = canonical.read_build_record(root)
+    assert finished["build_id"] == record["build_id"]
+    assert _refused(root) == [("sub-004", "sub-004 declined by design")]
+
+
+def test_overwrite_starts_the_build_records_refusals_empty(tmp_path):
+    root = _store(tmp_path)
+    _run(root, _Process(refuse={"sub-002"}))
+    _run(root, _Process(), overwrite=True)
+    assert _refused(root) == []
+
+
+def test_the_summary_says_where_the_refusals_are_kept(tmp_path, capsys):
+    root = _store(tmp_path)
+    _, result = _run(root, _Process(refuse={"sub-002"}))
+    batch_run.print_result(result, root)
+    assert f"kept in the build record ({canonical.build_record_path(root)}):" in capsys.readouterr().out
+
+
+class _Averaging(_Process):
+    """A process that averages its epochs to hours as ``extract_canonical_tables`` does, ``mad`` computed or not."""
+
+    def __init__(self, mad=0.02):
+        super().__init__()
+        self.mad = mad
+
+    def __call__(self, participant):
+        subject = super().__call__(participant)
+        subject["epochs"]["mad"] = self.mad
+        subject["epochs_aggregated"] = epoch_table.aggregate_epochs(
+            subject["epochs"], target_epoch_length_s=3600, worn_only_means=epoch_table.WORN_MEAN_CHANNELS,
+            min_valid_fraction=0.5)
+        return subject
+
+
+def _aggregate_and_report(root, process, capfd, workers=1):
+    plan = canonical.plan_shards(PIDS, persons_per_shard=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = batch_run.run_batches(root, plan, process=process, epoch_length_s=60, aggregate_to=3600,
+                                       overwrite=False, workers=workers)
+    batch_run.print_result(result, root)
+    assert result.complete
+    return capfd.readouterr()  # what the worker processes print too
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_mad_left_out_of_the_hourly_table_is_said_once_a_run_as_a_note(tmp_path, capfd, workers):
+    """The default settings compute it and write an hourly table: four participants, one note, and no warning."""
+    said = _aggregate_and_report(_store(tmp_path), _Averaging(), capfd, workers)
+    assert said.out.count("note: mad is not carried to the 3600 s epochs") == 1
+    assert "dropping a populated" not in said.out + said.err
+
+
+def test_a_build_with_no_mad_to_leave_out_says_nothing_of_it(tmp_path, capfd):
+    said = _aggregate_and_report(_store(tmp_path), _Averaging(mad=float("nan")), capfd)
+    assert "note:" not in said.out
+
+
+def _lacking_eda(subject):
+    """A quality record's skin conductance summary: sub-002 has none in its one session, sub-003 in one of two."""
+    participant = subject["participant_id"]
+    n_sessions = 2 if participant == "sub-003" else 1
+    n_skipped = 1 if participant in ("sub-002", "sub-003") else 0
+    return {"modalities": {"eda": {"n_sessions": n_sessions, "n_sessions_skipped": n_skipped}}}
+
+
+LACKING_EDA = {"eda": {"every_session": ["sub-002"], "some_sessions": ["sub-003"]}}
+
+
+def test_the_build_record_keeps_the_participants_built_without_a_sensor_and_an_empty_map_when_there_is_none(tmp_path):
+    root = _store(_folder(tmp_path, "lacking"))
+    _run(root, _Process(), qc_extra=_lacking_eda)
+    assert canonical.read_build_record(root)[canonical.PARTICIPANTS_WITHOUT_SENSORS] == LACKING_EDA
+    other = _store(_folder(tmp_path, "none"))
+    _run(other, _Process())
+    assert canonical.read_build_record(other)[canonical.PARTICIPANTS_WITHOUT_SENSORS] == {}
+    # A result, never a setting: the fingerprint does not move.
+    assert canonical.PARTICIPANTS_WITHOUT_SENSORS not in (canonical.read_build_record(root).get("settings") or {})
+
+
+def test_the_participants_built_without_a_sensor_are_kept_across_a_failure_and_a_resume(tmp_path):
+    """sub-002's batch is written in the first run and never met again; sub-003's fails with sub-004 and is redone."""
+    root = _store(tmp_path)
+    _, first = _run(root, _Process(crash={"sub-004"}), qc_extra=_lacking_eda)
+    assert not first.complete
+    assert canonical.recorded_without_sensors(root) == {"eda": {"every_session": ["sub-002"], "some_sessions": []}}
+    _, resumed = _run(root, _Process(), qc_extra=_lacking_eda)
+    assert resumed.complete and canonical.recorded_without_sensors(root) == LACKING_EDA
+
+
+def test_a_build_record_written_before_the_participants_without_a_sensor_were_kept_resumes(tmp_path):
+    root = _store(tmp_path)
+    _run(root, _Process(crash={"sub-004"}), qc_extra=_lacking_eda)
+    path = canonical.build_record_path(root)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    del record[canonical.PARTICIPANTS_WITHOUT_SENSORS]
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+    assert canonical.recorded_without_sensors(root) == {}
+    _, resumed = _run(root, _Process(), qc_extra=_lacking_eda)
+    assert resumed.complete
+    # The earlier run's sub-002 is not met again, so it is not listed: the record keeps what it was told.
+    assert canonical.recorded_without_sensors(root) == {"eda": {"every_session": [], "some_sessions": ["sub-003"]}}
+
+
+def test_overwrite_starts_the_participants_built_without_a_sensor_empty(tmp_path):
+    root = _store(tmp_path)
+    _run(root, _Process(), qc_extra=_lacking_eda)
+    _run(root, _Process(), overwrite=True)
+    assert canonical.recorded_without_sensors(root) == {}
+
+
+def test_a_participant_met_again_is_listed_as_this_run_made_them():
+    recorded = {"eda": {"every_session": ["sub-001", "sub-002"], "some_sessions": []}}
+    assert canonical._without_sensors(recorded, {"sub-001"}, [("sub-001", {"bvp": "some_sessions"})]) == {
+        "bvp": {"every_session": [], "some_sessions": ["sub-001"]},
+        "eda": {"every_session": ["sub-002"], "some_sessions": []},
+    }
+    with pytest.raises(ValueError, match="not one of"):
+        canonical._without_sensors({}, set(), [("sub-001", {"eda": "half"})])
+
+
+def test_a_store_with_no_build_record_is_told_nothing(tmp_path):
+    root = _store(tmp_path)
+    assert canonical.record_without_sensors(root, [("sub-001", {"eda": "every_session"})]) == {
+        "eda": {"every_session": ["sub-001"], "some_sessions": []}}
+    assert not canonical.build_record_path(root).exists()
+
+
+def test_the_summary_names_the_participants_built_without_a_sensor_per_sensor(tmp_path, capsys):
+    root = _store(tmp_path)
+    _, result = _run(root, _Process(), qc_extra=_lacking_eda)
+    capsys.readouterr()
+    batch_run.print_result(result, root)
+    out = capsys.readouterr().out
+    assert (f"2 participant(s) built without a sensor in some or all of their sessions, kept in the build record "
+            f"({canonical.build_record_path(root)})") in out
+    assert "  eda in every session: 1 (sub-002)\n  eda in some sessions: 1 (sub-003)" in out
+    other = _store(_folder(tmp_path, "none"))
+    _, result = _run(other, _Process())
+    capsys.readouterr()
+    batch_run.print_result(result, other)
+    assert "built without a sensor" not in capsys.readouterr().out
+
+
+class _Killed(BaseException):
+    """A kill between the build record's refusals and the batch's shards (a ``BaseException``, as an interrupt is)."""
+
+
+def test_a_participant_refused_in_a_batch_that_never_landed_and_built_on_the_resume_leaves_the_refusals(
+        tmp_path, monkeypatch):
+    """The refusals are recorded before the batch's shards: a kill between the two leaves sub-001 recorded and its
+    batch pending. Its input fixed, the resume builds sub-001, and the record no longer lists it."""
+    root = _store(tmp_path)
+    real = canonical.write_canonical_shard
+
+    def killed(*args, **kwargs):
+        raise _Killed
+
+    monkeypatch.setattr(canonical, "write_canonical_shard", killed)
+    with pytest.raises(_Killed):
+        _run(root, _Process(refuse={"sub-001"}))
+    assert _refused(root) == [("sub-001", "sub-001 declined by design")]
+    monkeypatch.setattr(canonical, "write_canonical_shard", real)
+    _, resumed = _run(root, _Process())
+    assert resumed.complete and _stored(root) == set(PIDS)
+    assert _refused(root) == [] and batch_run.build_refusals(root, resumed) == []
+
+
+def test_a_participant_listed_without_a_sensor_in_a_batch_that_never_landed_and_refused_on_the_resume_leaves_it(
+        tmp_path, monkeypatch):
+    """Who was built without a sensor is recorded before the batch's shards: a kill between the two leaves sub-002
+    listed and its batch pending. The resume refuses sub-002, whose entry is set anew with its batch: it leaves the
+    list of those built without a sensor and joins the refusals, since it has no tables."""
+    root = _store(tmp_path)
+    real = canonical.write_canonical_shard
+
+    def killed(*args, **kwargs):
+        raise _Killed
+
+    monkeypatch.setattr(canonical, "write_canonical_shard", killed)
+    with pytest.raises(_Killed):
+        _run(root, _Process(), qc_extra=_lacking_eda)
+    assert canonical.recorded_without_sensors(root) == {"eda": {"every_session": ["sub-002"], "some_sessions": []}}
+    monkeypatch.setattr(canonical, "write_canonical_shard", real)
+    _, resumed = _run(root, _Process(refuse={"sub-002"}), qc_extra=_lacking_eda)
+    assert resumed.complete and _stored(root) == set(PIDS) - {"sub-002"}
+    assert canonical.recorded_without_sensors(root) == {"eda": {"every_session": [], "some_sessions": ["sub-003"]}}
+    assert _refused(root) == [("sub-002", "sub-002 declined by design")]
+
+
+def test_a_build_recorded_without_the_batch_loop_has_no_participants_without_sensors(tmp_path):
+    """A command that opens and finishes its build record itself, without ``io/batch_run``, writes neither list:
+    only the batch loop keeps them."""
+    root = _store(tmp_path)
+    build_id = canonical.start_build(root, command="a command", overwrite=True)
+    canonical.finish_build(root, build_id)
+    record = canonical.read_build_record(root)
+    assert record["complete"] is True
+    assert canonical.PARTICIPANTS_WITHOUT_SENSORS not in record and canonical.PARTICIPANTS_REFUSED not in record
+
+
+def test_the_build_records_refusals_are_written_whole_and_only_when_they_change(tmp_path, monkeypatch):
+    """Renamed into place, so a write that fails leaves the record as it was, never torn (a torn record reads as no
+    record, and the resume would start a new build over the old shards); and written only when the list changes."""
+    root = _store(tmp_path)
+    record_path = pathlib.Path(canonical.build_record_path(root))
+    real_write_bytes = canonical.paths.write_bytes
+    writes = []
+
+    def counted(path, data, filesystem):
+        if pathlib.Path(path) == record_path:
+            record = json.loads(data)
+            writes.append((record.get("participants_refused"), record.get(canonical.PARTICIPANTS_WITHOUT_SENSORS),
+                           record["complete"]))
+        return real_write_bytes(path, data, filesystem)
+
+    monkeypatch.setattr(canonical.paths, "write_bytes", counted)
+    _run(root, _Process(refuse={"sub-001"}, crash={"sub-003"}))
+    # The build opened (every write of the record is renamed into place, its opening too), the two keys set empty,
+    # then the refusal; nobody was made without a sensor.
+    refusal = [{"participant_id": "sub-001", "reason": "sub-001 declined by design"}]
+    assert writes == [(None, None, False), ([], None, False), ([], {}, False), (refusal, {}, False)]
+    writes.clear()
+    # The resume: the record has the key, and the second batch adds and drops nothing, so the writes are the resume's
+    # own entry (canonical.start_build) and the end's.
+    _run(root, _Process())
+    assert writes == [(refusal, {}, False), (refusal, {}, True)]
+    assert len(canonical.read_build_record(root)[canonical.RESUMED]) == 1
+
+    before = record_path.read_bytes()
+
+    def half_then_full_disk(self, data, *args, **kwargs):
+        """The disk fills half-way through the write."""
+        with open(self, "wb") as handle:
+            handle.write(data[: len(data) // 2] if isinstance(data, bytes) else data[: len(data) // 2].encode())
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(pathlib.Path, "write_bytes", half_then_full_disk)
+    monkeypatch.setattr(pathlib.Path, "write_text", half_then_full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        canonical.record_refusals(root, [("sub-004", "declined")], members=["sub-004"])
+    monkeypatch.undo()
+    assert record_path.read_bytes() == before and canonical.read_build_record(root) is not None
+
+
 def test_a_crash_leaves_its_whole_batch_unwritten_and_the_store_pending(tmp_path, capsys):
     root = _store(tmp_path)
     plan, result = _run(root, _Process(crash={"sub-003"}))
@@ -156,7 +559,81 @@ def test_a_crash_leaves_its_whole_batch_unwritten_and_the_store_pending(tmp_path
     assert not (
         canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60) / canonical.COMPLETE_MARKER
     ).exists()
-    assert "PENDING" in capsys.readouterr().err
+    assert "The build is left unfinished" in capsys.readouterr().err
+
+
+class _OutOfMemory(_Process):
+    """A participant whose processing the computer has not the memory for, as NumPy says it (``sub-003`` unless
+    another is named)."""
+
+    def __init__(self, runs_out: str = "sub-003", **kwargs):
+        super().__init__(**kwargs)
+        self.runs_out = runs_out
+
+    def __call__(self, participant):
+        if participant == self.runs_out:
+            import numpy as np
+
+            np.empty(2**52, dtype=np.uint8)  # 4 PiB: refused at once, before anything is allocated
+        return super().__call__(participant)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_running_out_of_memory_in_a_participant_ends_the_run_with_its_batch_unwritten_and_resumable(tmp_path,
+                                                                                                    workers):
+    """Not that participant's failure: the run ends at once, as running out of memory does anywhere (exit 6 at the
+    runner), the batch before it kept, its own unwritten, and the same run resumes there; with workers alike."""
+    root = _store(tmp_path)
+    process = _OutOfMemory()
+    with pytest.raises(batch_run.ParticipantOutOfMemory, match="while sub-003 was processed: Unable to allocate") \
+            as raised:
+        _run(root, process, workers=workers)
+    assert isinstance(raised.value, MemoryError) and raised.value.participant == "sub-003"
+    if workers == 1:
+        assert process.calls == ["sub-001", "sub-002"]  # and sub-003, which ran out: sub-004 is never started
+    assert multiprocessing.active_children() == []
+    assert canonical.qc_path(root, "sub-002").exists() and not canonical.qc_path(root, "sub-003").exists()
+    assert not canonical.epochs_in_one_file(root, 60)
+    assert canonical.read_build_record(root)["complete"] is False
+    retry = _Process()
+    _, result = _run(root, retry)
+    assert retry.calls == ["sub-003", "sub-004"]
+    assert result.complete and _stored(root) == set(PIDS)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_running_out_of_memory_in_a_participant_not_first_in_its_batch_leaves_the_whole_batch_unwritten(tmp_path,
+                                                                                                         workers):
+    """sub-004, second in its batch, runs out after sub-003 was processed: the batch is written whole or not at all,
+    so sub-003's tables and quality record are not written either, and the resume processes both again."""
+    root = _store(tmp_path)
+    process = _OutOfMemory("sub-004")
+    with pytest.raises(batch_run.ParticipantOutOfMemory, match="while sub-004 was processed") as raised:
+        _run(root, process, workers=workers)
+    assert raised.value.participant == "sub-004"
+    if workers == 1:
+        assert process.calls == ["sub-001", "sub-002", "sub-003"]  # and sub-004, which ran out
+    assert multiprocessing.active_children() == []
+    assert canonical.qc_path(root, "sub-002").exists()
+    assert not canonical.qc_path(root, "sub-003").exists() and not canonical.qc_path(root, "sub-004").exists()
+    assert _stored(root) == {"sub-001", "sub-002"}
+    assert canonical.read_build_record(root)["complete"] is False
+    retry = _Process()
+    _, result = _run(root, retry)
+    assert retry.calls == ["sub-003", "sub-004"] and result.n_batches_already_done == 1
+    assert result.complete and _stored(root) == set(PIDS)
+
+
+def test_a_participant_over_a_memory_ceiling_the_run_was_given_is_that_participants_failure(tmp_path):
+    """``processes.MemoryCeiling`` is a refusal of a size, not the computer running out: a crash, as before."""
+    from riseup.preprocessing.io import processes
+
+    def over(participant):
+        raise processes.MemoryCeiling(f"{participant}: over the ceiling")
+
+    root = _store(tmp_path)
+    _, result = _run(root, over)
+    assert not result.complete and [p for p, _ in result.failed] == PIDS
 
 
 def test_a_retry_without_overwrite_redoes_only_the_crashed_batch(tmp_path):
@@ -254,17 +731,50 @@ def test_a_run_in_which_everyone_is_refused_is_not_finalized(tmp_path):
     assert not canonical.canonical_path(root, "epochs", epoch_length_s=60).exists()
 
 
-def test_a_resumed_run_in_which_everyone_was_refused_is_still_not_finalized(tmp_path):
-    """Every batch's (empty) shard is written, so the re-run processes nobody; the
-    store still holds nobody and must not be finalized by the second asking."""
+def test_a_rerun_after_everyone_was_refused_is_still_not_finalized(tmp_path, capsys):
+    """Every batch's (empty) shard is written, so the store holds nobody: the re-run starts a new build, processes
+    everyone again, and a store that still holds nobody is not finalized by the second asking. The summary says
+    that the next run starts afresh."""
     root = _store(tmp_path)
     _run(root, _Process(refuse=set(PIDS)))
+    assert "the next run starts a new build" in capsys.readouterr().err
     again = _Process(refuse=set(PIDS))
     _, result = _run(root, again)
-    assert again.calls == [] and result.n_batches_already_done == 2
+    assert again.calls == PIDS and result.n_batches_already_done == 0
     assert not result.complete and result.exit_code == 1
     assert not canonical.canonical_path(root, "epochs", epoch_length_s=60).exists()
     assert not (canonical.read_build_record(root) or {}).get("complete")
+
+
+def test_a_run_after_everyone_was_refused_starts_afresh_with_its_own_settings_and_participants(tmp_path, capsys):
+    """Every participant refused: each batch was written, empty, and no QC record. A run with other settings, another
+    batch size and other participants has nothing to be mixed with, so it is neither refused for its settings nor
+    for its plan: the empty batches are removed, it starts a new build, and it finishes."""
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(refuse=set(PIDS)), batch_size=2).complete
+    assert canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60).is_dir()
+    started = canonical.read_build_record(root)
+    capsys.readouterr()
+    retry = _Process()
+    result = _run_plan(root, retry, PIDS[:3], batch_size=1, source="demo")
+    assert retry.calls == PIDS[:3] and result.n_batches_already_done == 0
+    assert result.complete and _stored(root) == set(PIDS[:3])
+    record = canonical.read_build_record(root)
+    assert record["build_id"] != started["build_id"] and record["settings"]["source"] == "demo"
+    assert "Starting a new build: the unfinished build in this dataset folder holds no participant" in (
+        capsys.readouterr().out)
+
+
+def test_a_build_whose_written_batch_was_refused_whole_and_whose_other_crashed_holds_nobody(tmp_path):
+    """One batch refused whole (written, empty) and the other crashed (unwritten): no QC record, so the store holds
+    nobody, and a retry with another setting starts afresh and processes both batches. One QC record is enough to
+    hold someone (``test_an_unfinished_build_that_left_nothing_starts_afresh_with_other_settings``)."""
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(refuse={"sub-001", "sub-002"}, crash={"sub-003"}), batch_size=2).complete
+    assert batch_run.holds_nobody(root, [60])
+    retry = _Process()
+    assert _run_plan(root, retry, batch_size=2, source="demo").complete
+    assert retry.calls == PIDS and _stored(root) == set(PIDS)
 
 
 def test_a_resume_whose_batches_are_all_refused_completes_over_those_written_before(tmp_path):
@@ -295,7 +805,7 @@ def test_a_run_killed_while_coalescing_resumes_without_reprocessing(tmp_path, mo
     assert calls[0] == "epochs"
     assert canonical.canonical_path(root, "epochs", epoch_length_s=60).exists()
     assert not canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60).is_dir()
-    assert batch_run.store_is_partial(root, [60])
+    assert canonical.shards_present(root, [60])
 
     plan = canonical.plan_shards(PIDS, persons_per_shard=2)
     assert batch_run.pending_batches(root, plan, [60]) == set()
@@ -330,7 +840,7 @@ def test_format_provenance_names_the_axis_the_grid_and_calibration():
         "n_sessions": 3, "n_sessions_calibrated": 2,
     }
     assert batch_run.format_provenance(provenance) == (
-        "time_axis=reconstructed, resampled 1,000 -> 998 samples onto a 64 Hz grid, 2/3 calibrated"
+        "time axis reconstructed, resampled 1,000 -> 998 samples onto a 64 Hz grid, 2/3 calibrated"
     )
 
 
@@ -346,7 +856,7 @@ def test_format_provenance_names_each_grid_when_sessions_ran_at_different_rates(
         "n_sessions": 2, "n_sessions_calibrated": 2,
     }
     assert batch_run.format_provenance(provenance) == (
-        "time_axis=recorded, resampled 2,000 -> 1,990 samples onto per-session grids "
+        "time axis recorded, resampled 2,000 -> 1,990 samples onto per-session grids "
         "(100, 12.5 Hz), 2/2 calibrated"
     )
 
@@ -362,8 +872,14 @@ def test_a_resume_with_a_changed_configuration_is_refused(tmp_path):
     assert _stored_config(root, first["feature_slug"])["min_valid_days_per_window"] == 5
 
     changed = _sweep_kwargs(min_valid_days_per_window=7, cosinor_transform="raw")
-    with pytest.raises(ValueError, match="config"):
-        _run(root, _Process(), **changed)
+    process, record = _Process(), canonical.read_build_record(root)
+    with pytest.raises(BuildSettingsMismatch) as refused:
+        _run(root, process, **changed)
+    said = str(refused.value)
+    assert "min_valid_days_per_window: started with 5, now 7" in said
+    assert "cosinor_transform: started with log_mg_plus_1, now raw" in said
+    # Refused before a participant is processed, and with nothing written: a cohort's hours were lost to it before.
+    assert process.calls == [] and canonical.read_build_record(root) == record
     stored = _stored_config(root, first["feature_slug"])
     assert stored["min_valid_days_per_window"] == 5
     assert stored["cosinor_transform"] == "log_mg_plus_1"
@@ -373,6 +889,24 @@ def test_a_resume_with_a_changed_configuration_is_refused(tmp_path):
     _, result = _run(root, _Process(), overwrite=True, **changed)
     assert result.complete and result.feature_store_complete is True
     assert _stored_config(root, first["feature_slug"])["min_valid_days_per_window"] == 7
+
+
+def test_a_resume_refused_over_its_feature_settings_names_the_options(tmp_path):
+    """Where the build's own settings agree (or none were recorded) and the feature set's do not: named as the
+    command's options. Where the build's differ too, its refusal, which names them all, is the one given."""
+    root = _store(tmp_path)
+
+    def settings(**values):
+        return BuildSettings(runner="axivity", settings=values, software={}, commit=None,
+                             names={"max_gap_days": "--max-gap-days", "resample_hz": "--resample-hz"})
+
+    _run(root, _Process(crash={"sub-003"}), build_settings=settings(resample_hz=50.0), **_sweep_kwargs())
+    process = _Process()
+    with pytest.raises(BuildSettingsMismatch, match="--max-gap-days: started with 0, now 2"):
+        _run(root, process, build_settings=settings(resample_hz=50.0), **_sweep_kwargs(max_gap_days=2))
+    with pytest.raises(BuildSettingsMismatch, match="--resample-hz: started with 50, now 100"):
+        _run(root, process, build_settings=settings(resample_hz=100.0), **_sweep_kwargs(max_gap_days=2))
+    assert process.calls == []
 
 
 def test_overwrite_removes_the_previous_qc_records_and_keeps_the_rest(tmp_path):
@@ -544,7 +1078,7 @@ def test_two_workers_record_refusals_and_crashes_as_one_does(tmp_path, capsys):
 
 def _stored_or_none(root):
     """The participants of a finished store, ``None`` while it is pending."""
-    return _stored(root) if batch_run.store_is_complete(root, 60) else None
+    return _stored(root) if canonical.epochs_in_one_file(root, 60) else None
 
 
 class _Slow(_Process):
@@ -586,16 +1120,93 @@ class _Dies(_Process):
 
 def test_a_worker_that_dies_ends_the_run_and_keeps_what_was_written(tmp_path):
     root = _store(tmp_path)
-    with pytest.raises(batch_run.WorkerDied, match="fewer workers"):
+    with pytest.raises(batch_run.WorkerDied, match="ran out of memory"):
         _run(root, _Dies(), workers=2)
     assert multiprocessing.active_children() == []
     _, result = _run(root, _Process())
     assert result.complete and _stored(root) == set(PIDS)
 
 
+class _KillAnIdleWorker:
+    """A ``describe`` that, at the first answer, ends a worker holding no participant, as the system may end any
+    process for want of memory, and waits until the pool has seen it go."""
+
+    def __init__(self):
+        self.done = False
+
+    def __call__(self, subject, features):
+        if not self.done:
+            self.done = True
+            time.sleep(2)  # every participant handed out so far has answered: both workers are idle
+            worker = multiprocessing.active_children()[0]
+            worker.kill()
+            worker.join()
+            time.sleep(2)  # the pool notices; the next participant is handed to a broken pool
+        return []
+
+
+def test_a_worker_that_dies_idle_ends_the_run_as_one_that_dies_computing(tmp_path):
+    """The pool breaks between two participants: handing it the next one raises, and that is the same end."""
+    root = _store(tmp_path)
+    pids = [f"sub-{i:03d}" for i in range(1, 11)]
+    plan = canonical.plan_shards(pids, persons_per_shard=2)
+    with pytest.raises(batch_run.WorkerDied, match="ran out of memory"):
+        batch_run.run_batches(root, plan, process=_Process(), epoch_length_s=60, aggregate_to=None,
+                              overwrite=False, workers=2, describe=_KillAnIdleWorker())
+    assert multiprocessing.active_children() == []
+    result = batch_run.run_batches(root, plan, process=_Process(), epoch_length_s=60, aggregate_to=None,
+                                   overwrite=False)
+    assert result.complete and _stored(root) == set(pids)
+
+
 def test_workers_must_be_at_least_one(tmp_path):
     with pytest.raises(ValueError, match="at least 1"):
         _run(_store(tmp_path), _Process(), workers=0)
+
+
+class _HeldPool:
+    """A pool that starts no process: each participant's answer is a future the test finishes, so the order in which
+    participants finish is the test's, not a race's."""
+
+    def __init__(self, futures):
+        self.futures = futures
+
+    def __call__(self, *args, **kwargs):  # stands in for the ProcessPoolExecutor class
+        return self
+
+    def submit(self, task, participant):
+        return self.futures[participant]
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        pass
+
+
+def test_a_participant_that_finishes_while_the_caller_holds_an_answer_does_not_end_the_run(monkeypatch):
+    """While the caller writes a batch with one answer, the next participant finishes; it is handed on in its turn
+    and the run goes on (it stopped with a ``KeyError`` when that participant was still counted as running)."""
+    futures = {participant: concurrent.futures.Future() for participant in PIDS}
+
+    def finish(*participants):
+        for participant in participants:
+            futures[participant].set_result(("refused", participant))
+
+    # Each wait of the generator finishes the next group, in this order: what finishes while it waits.
+    finished_while_waiting = [["sub-001"], ["sub-003", "sub-004"]]
+
+    def wait(pending, timeout=None, return_when=None):
+        assert finished_while_waiting, "the generator waited more often than the test planned"
+        finish(*finished_while_waiting.pop(0))
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _HeldPool(futures))
+    monkeypatch.setattr(concurrent.futures, "wait", wait)
+    answers = batch_run._pool_outcomes(PIDS, process=_Process(), sweep=None, optional_tables=(), workers=2)
+    with contextlib.closing(answers):
+        got = [next(answers)]  # sub-001, the head, finished during the first wait
+        finish("sub-002")  # while the caller holds sub-001's answer
+        got.append(next(answers))
+        got += list(answers)  # sub-003 and sub-004 finish during the next wait
+    assert got == [("refused", participant) for participant in PIDS]
+    assert finished_while_waiting == []
 
 
 class _Timed(_Process):
@@ -646,3 +1257,141 @@ def test_a_participant_larger_than_the_memory_still_runs_alone(tmp_path):
     assert result.complete and _stored(root) == set(PIDS)
     ran = _ran(times)
     assert ran["sub-001"][1] <= ran["sub-002"][0]  # nobody beside it
+
+
+# --- a resume brings the plan its build started with -----------------------------------------------------------
+
+
+def _settings(batch_size: int, workers: int = 1, **settings) -> BuildSettings:
+    """What a runner records: the batch size and the workers among the settings, both outside the fingerprint."""
+    return BuildSettings(runner="e4", settings={"epoch_length_s": 60, "batch_size": batch_size, "workers": workers,
+                                                **settings},
+                         unhashed=("batch_size", "workers"), software={"riseup": "0"}, commit=None)
+
+
+def _run_plan(root, process, participants=PIDS, *, batch_size, settings=True, **kwargs):
+    plan = canonical.plan_shards(participants, persons_per_shard=batch_size)
+    return batch_run.run_batches(root, plan, process=process, epoch_length_s=60, aggregate_to=None, overwrite=False,
+                                 build_settings=_settings(batch_size, **kwargs) if settings else None)
+
+
+WAY_OUT = "Resume with the --batch-size and the participants it was started with, or rebuild with --overwrite."
+
+
+@pytest.mark.parametrize("settings, says", [
+    (True, "--batch-size: started with 1, now 5"),
+    (False, "--batch-size: started with 1, now 4 or more"),
+])
+def test_a_resume_with_another_batch_size_is_refused_before_any_participant_is_processed(tmp_path, settings, says):
+    """One participant per batch and the third fails: three batches written, one pending. Resumed at five per batch,
+    the plan's one batch reads as written already, and the store would finish without the participant who failed.
+    Refused instead, before anyone is processed and before anything is written; without a recorded batch size, a
+    plan of one batch says only that its batch size was at least its size."""
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(crash={"sub-003"}), batch_size=1, settings=settings).complete
+    record = canonical.read_build_record(root)
+    resumed = _Process()
+    with pytest.raises(BuildSettingsMismatch) as refused:
+        _run_plan(root, resumed, batch_size=5, settings=settings)
+    assert resumed.calls == []
+    assert says in str(refused.value) and WAY_OUT in str(refused.value)
+    assert canonical.read_build_record(root) == record
+    assert not canonical.epochs_in_one_file(root, 60)
+    # The same plan resumes, and redoes only the batch that failed.
+    retried = _Process()
+    assert _run_plan(root, retried, batch_size=1, settings=settings).complete
+    assert retried.calls == ["sub-003"] and _stored(root) == set(PIDS)
+
+
+def test_a_resume_with_other_participants_is_refused_naming_a_few_of_them(tmp_path):
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(crash={"sub-003"}), batch_size=2).complete
+    others = ["sub-001", "sub-002", "sub-005", "sub-006", "sub-007", "sub-008", "sub-009"]
+    with pytest.raises(BuildSettingsMismatch) as refused:
+        _run_plan(root, _Process(), others, batch_size=2)
+    said = str(refused.value)
+    assert "participants: 5 added (sub-005, sub-006, sub-007, and 2 more); 2 removed (sub-003, sub-004)" in said
+    assert "- batch size:" not in said
+
+
+def test_a_store_whose_build_recorded_nothing_is_compared_with_its_shard_indexes(tmp_path):
+    """A store begun before build records, or before this check: its shard indexes hold the plan all the same."""
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(crash={"sub-003"}), batch_size=1).complete
+    canonical.build_record_path(root).unlink()
+    with pytest.raises(BuildSettingsMismatch, match="--batch-size: started with 1, now 2"):
+        _run_plan(root, _Process(), batch_size=2)
+    assert canonical.read_build_record(root) is None
+
+
+def test_a_resume_may_use_other_workers(tmp_path):
+    root = _store(tmp_path)
+    assert not _run_plan(root, _Process(crash={"sub-003"}), batch_size=2).complete
+    assert _run_plan(root, _Process(), batch_size=2, workers=4).complete
+    assert _stored(root) == set(PIDS)
+
+
+def test_plans_cut_the_same_way_agree_whatever_batch_size_cut_them():
+    """Four participants at five or at ten per batch make one batch of four: nothing to refuse. Without the batch
+    size, a plan of one batch is known only to be cut at its size or more."""
+    four = canonical.plan_shards(PIDS, persons_per_shard=5)
+    assert batch_run.plan_differences(four, canonical.plan_shards(PIDS, persons_per_shard=10), batch_size=10) == []
+    assert batch_run.plan_differences(four, canonical.plan_shards(PIDS, persons_per_shard=2)) == [
+        "--batch-size: started with 4 or more, now 2"]
+    assert batch_run.plan_differences(four, canonical.plan_shards(PIDS[:3], persons_per_shard=5)) == [
+        "participants: 1 removed (sub-004)"]
+
+
+@pytest.mark.parametrize("wrote", [False, True])
+def test_an_unfinished_build_that_left_nothing_starts_afresh_with_other_settings(tmp_path, wrote):
+    """Every participant of the only batch failed, so the build left no shard, table or QC record: the retry
+    with a source starts a new build with its own settings. One that wrote a batch is still refused."""
+    root = _store(tmp_path)
+    first = _Process(crash=set(PIDS) if not wrote else {"sub-003"})
+    assert not _run_plan(root, first, batch_size=2 if wrote else 5).complete
+    started = canonical.read_build_record(root)
+    retry = functools.partial(_run_plan, root, _Process(), batch_size=2 if wrote else 5)
+    if wrote:
+        with pytest.raises(BuildSettingsMismatch, match="started with different settings"):
+            retry(source="demo")
+        return
+    assert retry(source="demo").complete and _stored(root) == set(PIDS)
+    record = canonical.read_build_record(root)
+    assert record["build_id"] != started["build_id"] and record["settings"]["source"] == "demo"
+    assert record["complete"] is True
+
+
+@pytest.mark.parametrize("left", ["a coalesced daily table", "a quality record"])
+def test_an_unfinished_build_that_left_one_file_is_resumed_strictly_not_started_afresh(tmp_path, left):
+    """The strict fresh start: an unfinished build whose folder holds only one participant's file, a table already
+    folded into one file or a quality record, holds someone, so a retry with other settings is refused and nothing
+    is removed; only a folder that holds nobody starts afresh (``holds_nobody``)."""
+    root = _store(tmp_path)
+    canonical.start_build(root, command="x", overwrite=False, settings=_settings(2))
+    if left == "a quality record":
+        path = canonical.qc_path(root, "sub-001")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8", newline="\n")
+    else:
+        canonical.write_canonical_tables({"daily": _all_tables(pid="sub-001")["daily"]}, root)
+        path = canonical.canonical_path(root, "daily")
+    assert path.is_file() and not batch_run.holds_nobody(root, [60])
+    retry = _Process()
+    with pytest.raises(BuildSettingsMismatch, match="started with different settings"):
+        _run_plan(root, retry, batch_size=2, source="demo")
+    assert retry.calls == [] and path.is_file()
+
+
+def test_a_folder_holds_a_build_with_a_record_or_an_epochs_table(tmp_path):
+    """--reconcile-only writes its file only into a folder that holds no build, whose file it would replace."""
+    assert not batch_run.holds_a_build(tmp_path)
+    epochs = pathlib.Path(canonical.table_dir(tmp_path, "epochs"))
+    epochs.mkdir(parents=True)
+    assert not batch_run.holds_a_build(tmp_path)  # an empty folder holds nothing
+    (epochs / "epochs_60s.parquet").write_bytes(b"")  # a store built before build records existed
+    assert batch_run.holds_a_build(tmp_path)
+    (epochs / "epochs_60s.parquet").unlink()
+    canonical.start_build(tmp_path, command="x", overwrite=False)
+    assert batch_run.holds_a_build(tmp_path)
+    words = batch_run.kept_reconciliation(tmp_path, tmp_path / "r.json")
+    assert "was left as it is" in words and "made at" not in words  # a record without settings names none

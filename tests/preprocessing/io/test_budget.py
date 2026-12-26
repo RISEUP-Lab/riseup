@@ -16,6 +16,7 @@ import pytest
 
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import budget, canonical
+from tests._requires import symlink_or_skip
 
 
 def _epochs(pid: str, n_hours: int = 48) -> pd.DataFrame:
@@ -138,6 +139,11 @@ def test_refusal_treats_an_unpriced_read_as_over_budget():
     assert message is not None and "could not be priced" in message
 
 
+def test_a_refusal_with_no_smaller_read_to_name_proposes_none():
+    message = budget.refusal(budget.BYTE_BUDGET_WARN + 1, force=False, hint="")
+    assert "smaller read" not in message and "raise --byte-budget-gib or add --force-full-read" in message
+
+
 def test_force_lifts_the_refusal():
     assert budget.refusal(None, force=True, hint="x") is None
     assert budget.refusal(10**12, force=True, hint="x") is None
@@ -148,6 +154,21 @@ def test_an_explicit_budget_replaces_the_default_and_the_message_names_both_flag
     message = budget.refusal(2 * 1024**3, force=False, hint="x", budget=1024**3)
     assert message is not None and "1.00 GiB" in message
     assert "--byte-budget-gib" in message and "--force-full-read" in message
+
+
+@pytest.mark.parametrize("root", [None, "gs://bucket/root", pathlib.Path("local-root")], ids=["unknown", "gcs",
+                                                                                              "local"])
+def test_a_write_over_the_budget_is_refused_in_words_that_say_write(root):
+    """The same budget prices what a run would write; the refusal says "write" wherever it said "read"."""
+    message = budget.refusal(2 * 1024**3, force=False, hint="x", budget=1024**3, root=root, writes=True)
+    assert message is not None and "would write about 2.00 GiB" in message
+    assert "A smaller write answers the same question" in message and "If you really want this write" in message
+    assert " read" not in message
+    unpriced = budget.refusal(None, force=False, hint="x", root=root, writes=True)
+    assert unpriced is not None and "could not be priced" in unpriced and " read" not in unpriced
+    # A read keeps its words.
+    assert "would read about 2.00 GiB" in budget.refusal(2 * 1024**3, force=False, hint="x", budget=1024**3,
+                                                          root=root)
 
 
 def _parse(*argv):
@@ -204,7 +225,7 @@ def test_table_bytes_prices_a_single_file_daily_table(tmp_path):
         json.dumps({"TabularFileFormat": "parquet"}), encoding="utf-8", newline="\n"
     )
     epochs = _epochs("sub-001")
-    daily = daily_table.build_daily_table(epochs, signal_column="steps")
+    daily = daily_table.build_daily_table(epochs)
     canonical.write_canonical_tables({"epochs": epochs, "daily": daily}, tmp_path)
 
     assert (tmp_path / "wearables" / "daily.parquet").is_file()
@@ -224,7 +245,7 @@ def test_a_store_shared_by_a_directory_link_is_priced(root, tmp_path_factory):
     every read."""
     other = tmp_path_factory.mktemp("second-study")
     (other / "dataset_description.json").write_text(json.dumps({"TabularFileFormat": "parquet"}), encoding="utf-8", newline="\n")
-    (other / "wearables").symlink_to(root / "wearables", target_is_directory=True)
+    symlink_or_skip(other / "wearables", root / "wearables", target_is_directory=True)
 
     assert budget.table_bytes(other, table="epochs") == budget.table_bytes(root, table="epochs")
     assert budget.table_bytes(other) == budget.table_bytes(root)
@@ -350,7 +371,7 @@ def _layouts(tmp_path):
             if with_daily:
                 people = frame["participant_id"].unique()
                 tables["daily"] = pd.concat([daily_table.build_daily_table(
-                    frame.loc[frame["participant_id"] == p], signal_column="steps") for p in people], ignore_index=True)
+                    frame.loc[frame["participant_id"] == p]) for p in people], ignore_index=True)
             canonical.write_canonical_tables(tables, root, **kwargs)
         (root / "runs").mkdir()
         (root / "runs" / "big.bin").write_bytes(b"x" * 4096)  # beside the store: never part of a price

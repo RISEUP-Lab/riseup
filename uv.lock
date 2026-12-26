@@ -488,20 +488,21 @@ wheels = [
 
 [[package]]
 name = "chronos-forecasting"
-version = "2.3.2"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "accelerate" },
     { name = "einops" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "torch", version = "2.13.0+cu129", source = { registry = "https://download.pytorch.org/whl/cu129" }, marker = "sys_platform == 'linux'" },
     { name = "transformers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/79/0e/f205d4a1841e3740045c40e9e8caeff584937eb561831144ca7b93a29d49/chronos_forecasting-2.3.2.tar.gz", hash = "sha256:910b0891310b74598a937bb9fe8447ea16393bcc2e1ad8d328c1f8099f909201", size = 727068, upload-time = "2026-09-08T14:07:21.477Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/07/f2/72733d041ea3551531bf4519d333305e988c5566bde71fb9da982fe7b307/chronos_forecasting-3.0.0.tar.gz", hash = "sha256:0a2c3b164c4bbd8484d4669e6fa2ae138292a00178091deff47f0974021e0a8e", size = 1280640, upload-time = "2026-12-04T21:26:29.935Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/c9/c9e1363d55ac569e9b09b98d66b342ada5530a26624f45ea7e2f9e4131a9/chronos_forecasting-2.3.2-py3-none-any.whl", hash = "sha256:0f0d9a1972f252d6cf584b9fa749bd1b389b3c1cf05a889c4130cb10652c2117", size = 80769, upload-time = "2026-09-08T14:07:20.138Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/83/8907d104e2e80751ce04283b1775a6d2d1a0b8967de6ba51cebd46ae1f92/chronos_forecasting-3.0.0-py3-none-any.whl", hash = "sha256:8d0fada954b4823477ecfe5d06672183083bb6081751541cdc0184afe3894119", size = 179610, upload-time = "2026-12-04T21:26:28.636Z" },
 ]
 
 [[package]]
@@ -858,6 +859,21 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a1/43/3a5e81d1728f4d234c79bfe385808ee7c04834f7c37a4b5c257459c25614/duckdb-1.5.5-cp314-cp314-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fbf0f2d48b43c6c304d00463b463c27ead6c4b01c3c1816b750f728decf71afe", size = 21513851, upload-time = "2026-07-22T10:55:07.864Z" },
     { url = "https://files.pythonhosted.org/packages/91/41/fc7c829172c60ca22485251eab285f4f1a0d87b486a024c726f21471d86e/duckdb-1.5.5-cp314-cp314-win_amd64.whl", hash = "sha256:9dc826c4b50e64f6c4e4d07a3a9cb075ef70ba3899dc43ec5493dc3d7b04b353", size = 13691858, upload-time = "2026-07-22T10:55:11.181Z" },
     { url = "https://files.pythonhosted.org/packages/e1/2c/95d9216b79e9273689d7ebce125a54503ed0c9bd7da931f0265888e99779/duckdb-1.5.5-cp314-cp314-win_arm64.whl", hash = "sha256:63e48d4b74b15aeacd688976432a7225163df8c226eddeb8536bba2d4d4ff433", size = 14470180, upload-time = "2026-07-22T10:55:14.445Z" },
+]
+
+[[package]]
+name = "effector"
+version = "0.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cc/a4/d8b95aa9f3fa5ad48525f6876664a827630d337ddc9802b6cf8c99190dfa/effector-0.6.0.tar.gz", hash = "sha256:3008dcc2ae344da2e4afd7aa048bcb2783fa7b0fda9c3798c94577605435cb97", size = 167496, upload-time = "2026-10-06T11:30:20.35Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/86/5c/f9f26e4e00744b2acc50c1151a74a812b6e76ef31e2a1af417e47fce4198/effector-0.6.0-py3-none-any.whl", hash = "sha256:0e23c0976a29ef5ecec154b88a7688c29bf148c498b8515c002a18b372f95ad3", size = 177333, upload-time = "2026-10-06T11:30:18.71Z" },
 ]
 
 [[package]]
@@ -3636,7 +3652,7 @@ wheels = [
 
 [[package]]
 name = "riseup"
-version = "0.1.0a2"
+version = "0.1.0a3"
 source = { editable = "." }
 dependencies = [
     { name = "matplotlib" },
@@ -3716,6 +3732,7 @@ foundation = [
     { name = "torchinfo" },
     { name = "torchvision", version = "0.28.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "torchvision", version = "0.28.0+cu129", source = { registry = "https://download.pytorch.org/whl/cu129" }, marker = "sys_platform == 'linux'" },
+    { name = "transformers" },
     { name = "wandb" },
 ]
 models = [
@@ -3752,6 +3769,7 @@ xgboost = [
 [package.dev-dependencies]
 dev = [
     { name = "black", extra = ["jupyter"] },
+    { name = "effector" },
     { name = "ipympl" },
     { name = "isort" },
     { name = "jupyter" },
@@ -3789,7 +3807,7 @@ foundation-git = [
 [package.metadata]
 requires-dist = [
     { name = "captum", marker = "extra == 'explain'", specifier = ">=0.9" },
-    { name = "chronos-forecasting", marker = "extra == 'foundation'", specifier = ">=2.3.2,<3" },
+    { name = "chronos-forecasting", marker = "extra == 'foundation'", specifier = ">=3.0.0,<4" },
     { name = "comorbidipy", marker = "extra == 'aou'", specifier = ">=0.8" },
     { name = "datashader", marker = "extra == 'viz'" },
     { name = "db-dtypes", marker = "extra == 'aou'" },
@@ -3821,7 +3839,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'models'" },
     { name = "schedulefree", marker = "extra == 'models'" },
     { name = "scikit-digital-health", specifier = ">=0.17.15,<0.17.16" },
-    { name = "scikit-learn", marker = "extra == 'models'", specifier = ">=1.6" },
+    { name = "scikit-learn", marker = "extra == 'models'", specifier = ">=1.7" },
     { name = "scipy" },
     { name = "seaborn" },
     { name = "shap", marker = "extra == 'explain'", specifier = ">=0.54" },
@@ -3836,6 +3854,7 @@ requires-dist = [
     { name = "torchvision", marker = "sys_platform == 'linux' and extra == 'models'", index = "https://download.pytorch.org/whl/cu129" },
     { name = "torchvision", marker = "sys_platform != 'linux' and extra == 'models'" },
     { name = "tqdm" },
+    { name = "transformers", marker = "extra == 'foundation'", specifier = ">=5.19.0,<6" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "wandb", marker = "extra == 'models'" },
     { name = "xgboost", marker = "extra == 'xgboost'", specifier = ">=3.4.1" },
@@ -3846,6 +3865,7 @@ provides-extras = ["aou", "e4", "eplus", "viz", "dashboard", "models", "xgboost"
 dev = [
     { name = "black" },
     { name = "black", extras = ["jupyter"] },
+    { name = "effector", specifier = "==0.6.0" },
     { name = "ipympl" },
     { name = "isort" },
     { name = "jupyter" },

@@ -31,6 +31,10 @@ each day against the peers' same date in the person's cell (``models.novelty.pop
 reference, burn-in or gate, so no window, gate or search. Its one setting is the planner's ``direction``; its table's
 settings are the experiment's ``population_reference`` field, which its configuration
 (:meth:`PopulationReferenceModel.config`) reads beside the rung's domains and features.
+
+``recent_change`` is a per-person detector with no forecast: it compares one feature's recent days, taken together, with
+the person's usual ones (``models.novelty.recent_change``). Its setting says which days are recent and which usual, and
+how the two are compared; it has no window or gate, and its configuration is a ``recent_change.Config``.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ __all__ = [
     "DirectionalContrastModel",
     "MEMBER_FORECASTERS",
     "PopulationReferenceModel",
+    "RecentChangeModel",
     "STREAM_MODELS",
     "StreamModel",
     "directional_contrast",
@@ -51,22 +56,27 @@ __all__ = [
     "median_forecaster",
     "median_weekend_forecaster",
     "population_reference",
+    "recent_change",
     "resolved_setting",
 ]
 
 #: Each single-forecaster stream model's forecaster (``models.novelty.forecasters.FORECASTERS``).
 MEMBER_FORECASTERS: dict[str, str] = {"median_forecaster": "median", "median_weekend_forecaster": "median_weekend"}
 
-#: The stream models, by registry key: the per-person detectors, the directional contrast and the population
-#: comparator.
+#: The stream models, by registry key: the per-person detectors, the directional contrast, the population comparator and
+#: the recent change.
 STREAM_MODELS: tuple[str, ...] = (*MEMBER_FORECASTERS, "forecaster_ensemble", "directional_contrast",
-                                  "population_reference")
+                                  "population_reference", "recent_change")
 
 #: Which parameter each setting reads: a parameter read by none of its values is dropped from the resolved setting.
 _READ_BY: dict[str, t.Callable[[t.Mapping[str, t.Any]], bool]] = {
     "window_days": lambda s: s.get("window") in ("sliding", "lagged"),
     "lag_days": lambda s: s.get("window") == "lagged",
     "q_update": lambda s: s.get("gate") == "vote",
+    # A comparator given no recent days judges one day at a time, and is the round it was before it could be given any.
+    # A recent change always has them.
+    "recent_days": lambda s: s.get("recent_days") is not None,
+    "min_recent": lambda s: s.get("recent_days") is not None,
 }
 
 
@@ -239,12 +249,16 @@ class PopulationReferenceModel:
 
     key: str = "population_reference"
     direction: t.Mapping[str, str] | None = None
+    recent_days: int | None = None
+    min_recent: int | None = None
     output_kind: str = "novelty"
     fits_across_people: bool = False
 
     def setting(self) -> dict[str, t.Any]:
-        """The parameters its builder takes, as a weightless kept model records them (``artifacts.save_model``)."""
-        return {"direction": dict(self.direction or {})}
+        """The parameters its builder takes, as a weightless kept model records them (``artifacts.save_model``): the
+        recent form's two only where given, so a comparator without them keeps its record."""
+        recent = {} if self.recent_days is None else {"recent_days": self.recent_days, "min_recent": self.min_recent}
+        return {**recent, "direction": dict(self.direction or {})}
 
     def config(self, *, domains: t.Mapping[str, t.Sequence[str]], features: t.Sequence[str], min_history_days: int,
                reset_after_days: int, field: t.Mapping[str, t.Any] | None = None,
@@ -264,10 +278,93 @@ class PopulationReferenceModel:
         if field is None or reference_id is None:
             raise ValueError("the population comparator is configured with the experiment's population_reference field "
                              "and its table's id")
+        recent = None if self.recent_days is None else reference_mod.Recent(self.recent_days, self.min_recent)
         return reference_mod.configure(field, reference_id=reference_id, domains=domains, features=features,
-                                       direction=self.direction)
+                                       direction=self.direction, recent=recent)
 
 
-def population_reference(*, direction: dict | None = None) -> PopulationReferenceModel:
-    """The comparator (module docstring): no window, gate or search; ``direction`` the planner's."""
-    return PopulationReferenceModel(direction=direction)
+def population_reference(*, recent_days: int | None = None, min_recent: int | None = None,
+                         direction: dict | None = None) -> PopulationReferenceModel:
+    """The comparator (module docstring): no window, gate or search; ``direction`` the planner's. With ``recent_days``
+    and ``min_recent``, a person's last days taken together (``population_reference.Recent``); without them, one day at a
+    time.
+
+    Raises
+    ------
+    ValueError
+        One of the two without the other, or days that cannot hold the valid days asked of them.
+    """
+    from riseup.models.novelty import population_reference as reference_mod
+
+    if (recent_days is None) != (min_recent is None):
+        raise ValueError("population_reference: recent_days and min_recent are given together, or neither is, got "
+                         f"recent_days {recent_days!r} and min_recent {min_recent!r}")
+    if recent_days is not None:
+        reference_mod.Recent(recent_days, min_recent)
+    return PopulationReferenceModel(direction=direction, recent_days=recent_days, min_recent=min_recent)
+
+
+@dataclasses.dataclass(frozen=True)
+class RecentChangeModel:
+    """The recent change at one setting (module docstring). ``output_kind`` is ``novelty``: how far the recent days sit
+    from the usual ones, in the feature's declared direction."""
+
+    recent_days: int
+    usual_ends: int
+    usual_days: int | None
+    min_recent: int
+    min_usual: int
+    compare: str
+    direction: t.Mapping[str, str] | None = None
+    key: str = "recent_change"
+    output_kind: str = "novelty"
+    fits_across_people: bool = False
+
+    def setting(self) -> dict[str, t.Any]:
+        """The parameters its builder takes, as a weightless kept model records them (``artifacts.save_model``)."""
+        return {"recent_days": self.recent_days, "usual_ends": self.usual_ends, "usual_days": self.usual_days,
+                "min_recent": self.min_recent, "min_usual": self.min_usual, "compare": self.compare,
+                "direction": dict(self.direction or {})}
+
+    def config(self, *, domains: t.Mapping[str, t.Sequence[str]], features: t.Sequence[str], min_history_days: int,
+               reset_after_days: int):
+        """The detector's configuration (``recent_change.Config``): this setting, the rung's one feature and the task's
+        states. ``features`` is the rung's whole list, which every stream model is given; one of them is read.
+
+        Raises
+        ------
+        ValueError
+            Other than one domain of one feature with a direction (``recent_change.check_rung``).
+        """
+        from riseup.models.novelty import change
+        from riseup.models.novelty import recent_change as recent_mod
+
+        direction = dict(self.direction or {})
+        recent_mod.check_rung(self.key, list(domains.items()), direction)
+        ((domain, (feature,)),) = domains.items()
+        return recent_mod.Config(
+            spans=change.Spans(recent_days=self.recent_days, usual_ends=self.usual_ends, usual_days=self.usual_days,
+                               min_recent=self.min_recent, min_usual=self.min_usual),
+            compare=self.compare, domain=str(domain), feature=str(feature), direction=direction[feature],
+            min_history_days=int(min_history_days), reset_after_days=int(reset_after_days))
+
+
+def recent_change(*, recent_days: int, usual_ends: int, usual_days: int | None, min_recent: int, min_usual: int,
+                  compare: str, direction: dict | None = None) -> RecentChangeModel:
+    """The recent change (module docstring): which days are recent and which usual (``change.Spans``), and how the two
+    are compared (``recent_change.COMPARISONS``).
+
+    Raises
+    ------
+    ValueError
+        Stretches that overlap or cannot hold the days asked of them; an unknown comparison.
+    """
+    from riseup.models.novelty import change
+    from riseup.models.novelty import recent_change as recent_mod
+
+    change.Spans(recent_days=recent_days, usual_ends=usual_ends, usual_days=usual_days, min_recent=min_recent,
+                 min_usual=min_usual)
+    if compare not in recent_mod.COMPARISONS:
+        raise ValueError(f"recent_change: compare is one of {list(recent_mod.COMPARISONS)}, got {compare!r}")
+    return RecentChangeModel(recent_days=recent_days, usual_ends=usual_ends, usual_days=usual_days,
+                             min_recent=min_recent, min_usual=min_usual, compare=compare, direction=direction)

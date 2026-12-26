@@ -135,15 +135,17 @@ def test_a_root_whose_only_participant_has_no_session_fails_with_no_session_fold
 
 
 def test_the_vendor_layouts_report_reads_as_it_did(tmp_path):
-    # The printed report of a vendor root is the one it always was: the
-    # generic layout's checks never appear there.
+    # The printed report of a vendor root is the one it always was, after the
+    # description check every adapter runs first: the generic layout's checks
+    # never appear there.
     root = fx.write_root(tmp_path / "E4")
     lines = compliance.check_root(root).format().splitlines()
     assert [line.split(":")[0].strip() for line in lines[1:]] == [
+        "[ok  ] dataset_description.json",
         "[ok  ] session streams",
         "[ok  ] participants file",
         "[ok  ] participants columns",
         "[ok  ] timezones",
         "[ok  ] sessions to process",
     ]
-    assert lines[1].endswith("2 folder(s), each with ACC.csv.")
+    assert lines[2].endswith("2 folder(s), each with ACC.csv.")

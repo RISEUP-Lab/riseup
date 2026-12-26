@@ -79,9 +79,11 @@ def test_each_answer_says_what_it_costs_and_what_it_takes_for_labels_and_for_clu
                    "③ cannot choose the cut-off (the score that separates the two groups) on the model-selection "
                    "set.")
     assert cv == ("Every combination of hyperparameters is tried on each remaining fold in turn, so the choice rests "
-                  "on more people: on a small dataset, the more reliable of the two. Slower: each combination is "
-                  "trained once per remaining fold (the plan in ⑤ counts every model trained). Deep-learning models "
-                  "are not available with it: they need the first answer, on the next fold.")
+                  "on more people and is steadier. Slower: each combination is trained once per remaining fold (the "
+                  "plan in ⑤ counts every model trained). Deep-learning models are not available with it: they need "
+                  "the first answer, on the next fold.")
+    # "steadier", as the advice above the question says it (``INNER_ADVICE``), and no more
+    assert "steadier" in view.INNER_ADVICE and not [w for w in ("reliable", "better") if w in cv]
     nxt, cv_again = view.inner_captions(clustering=False, tuned_cutoff_refused=False)
     assert "cut-off" not in nxt and cv_again == cv
     nxt, cv = view.inner_captions(clustering=True, tuned_cutoff_refused=False)
@@ -156,10 +158,102 @@ def test_each_rounds_model_selection_is_worded_as_the_library_runs_and_loads_it(
     assert networks and not networks & set(compose.clustering_models("nested_cv"))
 
 
+def _units(rows: list[tuple[str, int | None, str]]) -> pd.DataFrame:
+    """A study's units as the plan builds them, one row per window: ``(participant_id, outer_fold, target)``."""
+    return pd.DataFrame({"participant_id": pd.array([r[0] for r in rows], dtype="string"),
+                         "outer_fold": pd.array([r[1] for r in rows], dtype="Int64"),
+                         "target": pd.array([r[2] for r in rows], dtype="string")})
+
+
+def test_one_folds_sizes_count_each_groups_people_from_the_studys_units():
+    """People, never windows: a person with three windows counts once; a person with windows in two groups counts in
+    both, as the plan counts the people per part; every group is a column in ②'s order, 0 where a fold holds nobody of
+    it; a unit with no fold is nobody's; without groups, one column of people; ``None`` where no unit has a fold."""
+    units = _units([("p1", 0, "cases"), ("p1", 0, "cases"), ("p1", 0, "cases"), ("p2", 0, "controls"),
+                    ("p3", 1, "cases"), ("p3", 1, "controls"), ("p4", 1, "controls"),
+                    ("p5", 2, "controls"), ("p6", None, "cases")])
+    table = view.fold_sizes(units, groups=["cases", "controls"])
+    assert table.index.name == "fold" and list(table.index) == [0, 1, 2]
+    assert table.to_dict(orient="index") == {0: {"cases": 1, "controls": 1}, 1: {"cases": 1, "controls": 2},
+                                             2: {"cases": 0, "controls": 1}}
+    assert list(view.fold_sizes(units, groups=["controls", "cases"]).columns) == ["controls", "cases"]
+    people = view.fold_sizes(units, groups=None)
+    assert list(people.columns) == [view.FOLD_PEOPLE] and people[view.FOLD_PEOPLE].tolist() == [2, 2, 1]
+    assert view.fold_sizes(units.assign(outer_fold=pd.array([None] * len(units), dtype="Int64")), groups=None) is None
+    assert view.fold_sizes(units.drop(columns="outer_fold"), groups=["cases", "controls"]) is None
+
+
+def test_the_sizes_sentence_gives_each_group_by_name_and_a_range_where_the_folds_differ():
+    same = pd.DataFrame({"patients": [8, 8, 8], "controls": [7, 7, 7]})
+    assert view.fold_sizes_words(same) == "Here, one fold holds 8 *patients* and 7 *controls*."
+    differ = pd.DataFrame({"patients": [7, 8, 8], "controls": [7, 7, 7], "unsure": [1, 1, 1]})
+    assert view.fold_sizes_words(differ) == "Here, one fold holds 7 to 8 *patients*, 7 *controls* and 1 *unsure*."
+    assert view.fold_sizes_words(pd.DataFrame({view.FOLD_PEOPLE: [15, 15]})) == "Here, one fold holds 15 people."
+    assert view.fold_sizes_words(pd.DataFrame({view.FOLD_PEOPLE: [1, 1]})) == "Here, one fold holds 1 person."
+    assert view.fold_sizes_words(pd.DataFrame({view.FOLD_PEOPLE: [1, 2]})) == "Here, one fold holds 1 to 2 people."
+    assert view.fold_sizes_words(None) is None
+
+
+def test_the_advice_is_one_fixed_line_with_the_studys_own_sizes_and_no_answer_marked_as_recommended():
+    """The line is the same for every study of labels or values, its last sentence the study's own numbers; without
+    them, the line alone. A clustering is given its sizes only: the line speaks of groups and of deep-learning
+    models, and no clustering model is a network. Nothing says *recommended*."""
+    assert view.INNER_ADVICE == (
+        "Each round chooses its model on people it was not trained on. Choosing on a single fold is quicker, but with "
+        "few people in it the choice depends heavily on who happens to be there. Averaging over the remaining folds is "
+        "steadier and is the usual choice when groups are small; it takes longer and is not yet available for "
+        "deep-learning models.")
+    sizes = pd.DataFrame({"patients": [8, 8], "controls": [7, 7]})
+    assert view.inner_advice_words(sizes, clustering=False) == (
+        f"{view.INNER_ADVICE} Here, one fold holds 8 *patients* and 7 *controls*.")
+    assert view.inner_advice_words(None, clustering=False) == view.INNER_ADVICE
+    people = pd.DataFrame({view.FOLD_PEOPLE: [15, 16]})
+    assert view.inner_advice_words(people, clustering=True) == "Here, one fold holds 15 to 16 people."
+    assert view.inner_advice_words(None, clustering=True) is None
+    said = " ".join([view.INNER_ADVICE, view.CANDIDATES_LATER, view.candidates_words(7),
+                     *view.inner_captions(clustering=False, tuned_cutoff_refused=True)]).lower()
+    assert "recommend" not in said
+
+
+def test_the_candidate_settings_are_counted_once_the_models_are_chosen():
+    assert view.candidates_words(None) == view.CANDIDATES_LATER == (
+        "How many candidate settings each round compares is known once the models are chosen in ②.")
+    assert view.candidates_words(7) == ("Each round compares 7 candidate settings: each model chosen in ②, once for "
+                                        "each combination of hyperparameters it tries.")
+    assert view.candidates_words(1).startswith("Each round compares 1 candidate setting:")
+
+
+def test_the_advices_last_clause_is_the_loaders_refusal_of_a_network_under_cross_validation():
+    """*Not yet available for deep-learning models*: a model of the kind the page calls deep learning (an array model,
+    a network) is refused under ``inner: "cv"`` and accepted under ``"holdout"``."""
+    from riseup.experiments import compose
+    from riseup.models import experiment
+
+    assert "not yet available for deep-learning models" in view.INNER_ADVICE
+    networks = [key for key, d in compose.models_for("binary").items() if d.get("input_kind") == "array"]
+    assert networks and view.KIND_WORDS["array"] == "Deep learning"
+    assert all(view.model_kind(compose.models_for("binary")[key]) == "array" for key in networks)
+    task = copy.deepcopy(_TASK)
+    for key in networks:
+        rungs = {key: compose.rung_body(key, channels=["enmo"], params={"max_epochs": 2})}
+        for inner, refused in (("holdout", False), ("cv", True)):
+            spec = compose.experiment_dict(target_kind="classes", protocol="nested_cv", inner=inner, seed=0,
+                                           metric="auroc", rungs=rungs, task=task)
+            spec["task"] = task
+            try:
+                experiment.load_experiment(spec)
+                said = None
+            except ValueError as error:
+                said = str(error)
+            refused_here = said is not None and "inner rounds under inner \"cv\" are not built" in said
+            assert refused_here == refused, (key, inner)
+
+
 def test_the_model_selection_words_hold_no_em_dash_and_none_of_the_words_the_page_avoids():
     words = [view.HOLD_OUT_SELECTION_WORDS, view.DESCRIBE_SELECTION_WORDS, view.INNER_QUESTION,
              *view.INNER_WORDS.values(), *view.inner_captions(clustering=False, tuned_cutoff_refused=True),
-             *view.inner_captions(clustering=True, tuned_cutoff_refused=False)]
+             *view.inner_captions(clustering=True, tuned_cutoff_refused=False),
+             view.INNER_ADVICE, view.CANDIDATES_LATER, view.candidates_words(7)]
     assert not [w for w in words if "\u2014" in w]
     found = [w for w in words if re.search(r"\b(outcomes?|targets?|class|classes|states?|predict\w*)\b", w,
                                            flags=re.I)]
@@ -319,9 +413,11 @@ def test_a_model_reads_in_one_line_by_its_plain_name_with_its_role_from_the_one_
     assert line("hgb", body) == ("**Gradient boosting** (`hgb`): reads the feature set `S` (descriptive) (fixed "
                                  "max_depth=3; a grid search over learning_rate in [0.1, 0.3])")
     assert line("dummy_prior", {"model": "dummy_prior", "sources": []}) == (
-        "**Frequency of each group** (`dummy_prior`), a trivial baseline: reads no wearable data")
+        "**Frequency of each group** (`dummy_prior`), a trivial baseline: reads neither the wearable data nor any "
+        "other table")
     assert line("floor", {"model": "dummy_prior", "sources": []}) == (
-        "**Frequency of each group** (`dummy_prior`), a trivial baseline named `floor`: reads no wearable data")
+        "**Frequency of each group** (`dummy_prior`), a trivial baseline named `floor`: reads neither the wearable "
+        "data nor any other table")
     control = {"model": "logreg", "sources": ["demographics[age=alter,sex=geschlecht]"],
                "permute_targets": "persons", "seeds": [0, 1]}
     assert line("logreg_permuted", control, permuted=True) == (
@@ -1277,3 +1373,40 @@ def test_the_picker_names_each_experiment_and_adds_the_id_only_to_tell_two_apart
     options = view.results_view.recorded_options({r["analysis_id"]: r for r in (one, two, three)})
     assert options["ex-0000000000000003"] == "find-activity-patterns"
     assert options["ex-0000000000000001"] == "tell-cases-from-controls (ex-0000000000000001)"
+
+
+# --- the options an experiment is planned and launched with ------------------------------------------------------
+
+
+@pytest.mark.parametrize("question, protocol, keeps", [
+    (None, "nested_cv", True), ("prediction", "single_split", True), ("prediction", "descriptive", False),
+    ("clustering", "nested_cv", False), ("novelty", "single_split", False)])
+def test_each_rounds_model_is_kept_where_the_question_has_a_label_and_people_are_held_out(
+        monkeypatch, question, protocol, keeps):
+    monkeypatch.setenv(view.model_view.EXPLAIN_TAB_VARIABLE, "1")
+    task = {} if question is None else {"question": question}
+    assert view.keeps_scoring_models(task, {"protocol": protocol}) is keeps
+    flags = view.launch_flags(task, {"protocol": protocol})
+    assert ("--keep-scoring-models" in flags) is keeps
+    assert flags[-2:] == ["--weights-budget-gib", "5"] and view.LAUNCH_WEIGHTS_BUDGET_GIB == 5
+    assert view.KEEPS_SCORING_WORDS == ("Each round's trained model is kept, so the model can be explained on the "
+                                        "people each round held out.")
+
+
+def test_no_rounds_model_is_kept_for_an_explain_tab_the_app_does_not_show(monkeypatch):
+    """Kept for that tab alone, so without it an experiment is planned and launched without them."""
+    for shown in (None, "", "0", "true"):
+        if shown is not None:
+            monkeypatch.setenv(view.model_view.EXPLAIN_TAB_VARIABLE, shown)
+        assert view.keeps_scoring_models({}, {"protocol": "nested_cv"}) is False
+        assert view.launch_flags({}, {"protocol": "nested_cv"}) == ["--weights-budget-gib", "5"]
+
+
+def test_the_launch_options_are_the_runners(monkeypatch):
+    """The experiment runner parses every option the Models tab plans and launches with."""
+    from riseup.run import experiment as runner
+
+    monkeypatch.setenv(view.model_view.EXPLAIN_TAB_VARIABLE, "1")
+    args = runner.get_args(["--data-root", "/r", "--experiment", "/r/specs/experiments/x.json",
+                            *view.launch_flags({}, {"protocol": "nested_cv"})])
+    assert args.keep_scoring_models is True and args.weights_budget_gib == 5

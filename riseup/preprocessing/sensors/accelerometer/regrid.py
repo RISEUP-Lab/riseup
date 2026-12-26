@@ -6,8 +6,11 @@ copying to each tick the value recorded nearest to it. A value is never
 interpolated, so the re-gridded signal holds only values the device recorded,
 and a recording gap stays a gap. Its rules match those of the nearest-neighbour
 re-grid in ``actipy.processing.resample``, so a recording re-gridded by either
-holds the same values; a store records which backend re-gridded it
-(:data:`BACKEND`, in the per-recording QC record).
+holds the same values, with one exception: a recording already on the grid
+that holds a ``NaN``, which actipy returns whole and this module, when
+``drop_unmatched`` is true, returns without the rows holding one (the rules,
+below). A store records which backend re-gridded it (:data:`BACKEND`, in the
+per-participant quality record).
 
 The rules
 ---------
@@ -33,7 +36,11 @@ Times are integer nanoseconds throughout.
   column.
 - **A recording already on the grid** -- one constant step whose rate is within
   a relative :data:`UNIFORM_RTOL` of ``hz``, at least three samples -- is
-  returned as recorded, ``NaN`` rows included.
+  returned at its own times, as recorded, with one exception: when
+  ``drop_unmatched`` is true, every row holding a ``NaN`` in *any* column is
+  dropped, as the re-grid drops a tick whose sample holds one, so the setting
+  means the same whichever way a recording is returned. Without such a row the
+  arrays given are returned themselves, not copied.
 
 A recording must be strictly increasing; repeated or backward timestamps are
 refused, never resolved here.
@@ -46,7 +53,7 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-#: What the QC record's ``resampling.backend`` says when this module re-gridded
+#: What the quality record's ``resampling.backend`` says when this module re-gridded
 #: the signal. Stores re-gridded by actipy's resampler say
 #: ``"actipy.processing.resample"`` instead.
 BACKEND: str = "riseup.nearest_regrid"
@@ -67,6 +74,17 @@ def _whole_ns_period(hz: float) -> int | None:
     """The grid period in nanoseconds when it is a whole number of them, else ``None``."""
     period = Fraction(10**9) / Fraction(hz)
     return int(period) if period.denominator == 1 else None
+
+
+def _rows_with_nan(values: np.ndarray) -> np.ndarray:
+    """``(N,)`` bool, True where a row of the ``(N, C)`` ``values`` holds a ``NaN`` in any column.
+
+    Built a column at a time, so the temporary is one byte a row, not one a value.
+    """
+    has_nan = np.zeros(len(values), dtype=bool)
+    for column in range(values.shape[1]):
+        has_nan |= np.isnan(values[:, column])
+    return has_nan
 
 
 def n_ticks(t0_ns: int, t_last_ns: int, hz: float) -> int:
@@ -191,8 +209,10 @@ def nearest_regrid(
     -------
     tuple of numpy.ndarray
         ``(ticks, out)``: int64 tick times and the ``(M, C)`` values, of
-        ``values``' dtype. A recording already on the grid comes back as
-        given.
+        ``values``' dtype. A recording already on the grid comes back at its
+        own times, the arrays given themselves; with ``drop_unmatched`` true,
+        without its rows holding a ``NaN``, which are dropped as the re-grid
+        drops them.
 
     Raises
     ------
@@ -219,6 +239,10 @@ def nearest_regrid(
     del steps
 
     if is_uniform_at(time_ns, hz):
+        if drop_unmatched:
+            has_nan = _rows_with_nan(values)
+            if has_nan.any():
+                return time_ns[~has_nan], values[~has_nan]
         return time_ns, values
 
     n = n_ticks(int(time_ns[0]), int(time_ns[-1]), hz)
@@ -226,7 +250,7 @@ def nearest_regrid(
     index = match_indices(time_ns, ticks)
     if drop_unmatched:
         keep = index >= 0
-        has_nan = np.isnan(values).any(axis=1)
+        has_nan = _rows_with_nan(values)
         keep[keep] = ~has_nan[index[keep]]
         return ticks[keep], values[index[keep]]
     out = np.full((n, values.shape[1]), np.nan, dtype=values.dtype)

@@ -188,3 +188,91 @@ def test_a_resumed_run_continues_the_record(tmp_path, on_a_bucket):
         logger.close()
     rows = [json.loads(line) for line in (published / local.SCALARS_NAME).read_text(encoding="utf-8").splitlines()]
     assert [row["step"] for row in rows] == [20, 40]
+
+
+@pytest.mark.parametrize("on_a_bucket", [False, True])
+def test_a_run_continued_from_its_checkpoint_keeps_its_record_up_to_it(tmp_path, on_a_bucket):
+    """A run resumed from its checkpoint logs the steps after it again: ``continue_from`` keeps the record's rows up
+    to the checkpoint's step (a torn row dropped), here and in the copy a bucket publishes."""
+    from pyarrow import fs
+
+    if on_a_bucket:
+        (tmp_path / "bucket").mkdir()
+        run_dir, filesystem = "gs://bucket/runs/r1", fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+        published = tmp_path / "bucket" / "runs" / "r1"
+    else:
+        run_dir = published = tmp_path / "runs" / "r1"
+        filesystem = None
+    logger = local.LocalLogger(run_dir, filesystem=filesystem, tensorboard=False)
+    logger.log_scalars([Scalar("train/loss", 1.0 - step / 10, step, 40) for step in (1, 2, 3)])
+    logger.close()
+    with open(published / local.SCALARS_NAME, "a", encoding="utf-8", newline="\n") as torn:
+        torn.write('{"name": "train/loss", "val')
+    logger = local.LocalLogger(run_dir, filesystem=filesystem, tensorboard=False)
+    logger.continue_from(2)
+    logger.log_scalars([Scalar("train/loss", 0.6, 3, 40)])
+    logger.close()
+    rows = [json.loads(line) for line in (published / local.SCALARS_NAME).read_text(encoding="utf-8").splitlines()]
+    assert [(row["step"], row["value"]) for row in rows] == [(1, 0.9), (2, 0.8), (3, 0.6)]
+
+
+def test_a_continuation_killed_while_it_rewrites_the_record_leaves_the_record_whole(tmp_path, monkeypatch):
+    """``continue_from`` rewrites ``scalars.jsonl`` beside it and renames it into place: a process killed while it
+    writes (here, a write that truncates its file and dies) leaves the record as it was."""
+    import pathlib
+
+    run_dir = tmp_path / "runs" / "r1"
+    logger = local.LocalLogger(run_dir, tensorboard=False)
+    logger.log_scalars([Scalar("train/loss", 1.0 - step / 10, step, 40) for step in (1, 2, 3)])
+    logger.close()
+    before = (run_dir / local.SCALARS_NAME).read_bytes()
+
+    def killed(self, *args, **kwargs):
+        open(self, "wb").close()  # the file opened for writing, truncated, then the process dies
+        raise KeyboardInterrupt
+
+    logger = local.LocalLogger(run_dir, tensorboard=False)
+    monkeypatch.setattr(pathlib.Path, "write_text", killed)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", killed)
+    with pytest.raises(KeyboardInterrupt):
+        logger.continue_from(2)
+    monkeypatch.undo()
+    assert (run_dir / local.SCALARS_NAME).read_bytes() == before
+    assert sorted(p.name for p in run_dir.iterdir()) == [local.SCALARS_NAME]  # no temporary file left behind
+
+
+def test_the_event_file_names_no_machine_and_reads_back_in_tensorboard(tmp_path):
+    """The run's TensorBoard file is named by the run store (``runs.event_file_name``: the neutral host, never the
+    machine's name), and its scalars, text, histograms and figures read back in TensorBoard; a run continued from its
+    checkpoint purges TensorBoard's events after it."""
+    import os
+    import re
+
+    import numpy as np
+
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from tensorboard.backend.event_processing import event_accumulator
+
+    from riseup.models.io import runs
+
+    logger = local.LocalLogger(tmp_path / "run")
+    logger.log_scalars([Scalar("train/loss", 0.6, 1, 30), Scalar("train/loss", 0.5, 2, 30)])
+    logger.log_text("note", "anything", 1)
+    logger.log_histogram("weights", np.arange(10.0), 1)
+    figure = Figure()
+    figure.add_subplot().plot([0, 1], [1, 0])
+    logger.log_figure("curve", figure, 1)
+    logger.continue_from(1)
+    logger.log_scalars([Scalar("train/loss", 0.4, 2, 30)])
+    logger.close()
+    (event_file,) = (tmp_path / "run" / local.TENSORBOARD_DIRNAME).iterdir()
+    assert re.fullmatch(rf"events\.out\.tfevents\.\d{{10}}\.{re.escape(runs.NEUTRAL_HOST)}\.{os.getpid()}\.[0-9a-f]+",
+                        event_file.name), event_file.name
+    events = event_accumulator.EventAccumulator(str(event_file.parent), size_guidance={"tensors": 0, "images": 0})
+    events.Reload()
+    tags = events.Tags()
+    assert [(event.step, event.value) for event in events.Scalars("train/loss")] == [
+        (1, pytest.approx(0.6)), (2, pytest.approx(0.4))]
+    assert "weights" in tags["histograms"] and "curve" in tags["images"]
+    assert any(tag.startswith("note") for tag in tags["tensors"]), tags["tensors"]

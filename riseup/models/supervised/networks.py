@@ -116,7 +116,12 @@ class CNNEncoder(nn.Module):
 
 
 class LSTMEncoder(nn.Module):
-    """An LSTM over the window's tokens; the top layer's last hidden state -> ``hidden_dim``."""
+    """An LSTM over the window's tokens; the top layer's last hidden state -> ``hidden_dim``.
+
+    ``dropout`` is ``nn.LSTM``'s: applied to the output of every stacked layer but the last, so with one layer there
+    is none. It is passed as 0 there, since ``nn.LSTM`` warns at a dropout above 0 with one layer; the domain refuses
+    such a setting before a run (``models.domains.unread_by_count``).
+    """
 
     def __init__(self, n_channels: int, *, epochs_per_day: int, window_len: int, hidden_dim: int,
                  n_layers: int, dropout: float, patch_len: int | None) -> None:
@@ -181,6 +186,10 @@ class SequenceNetwork(nn.Module):
     sequence's last real unit (padding sits after it, so it cannot reach that
     output); the Transformer masks padding as keys and mean-pools the real
     units.
+
+    ``dropout`` is read by the trunk at every depth. The LSTM applies it as
+    ``nn.LSTM`` does, between stacked layers only, so not at ``seq_layers`` 1;
+    the Transformer in each of its layers.
     """
 
     MIXERS = ("lstm", "transformer")

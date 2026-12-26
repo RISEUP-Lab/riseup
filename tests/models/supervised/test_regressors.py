@@ -113,8 +113,8 @@ def test_the_classifiers_are_unchanged():
 
 
 def test_the_sequence_models_have_no_regressor():
-    """A regressor is registered and tested, or not registered. A sequence takes its one target from its
-    units through data.arrays.attach_targets, which reduces a class and refuses a value task's number."""
+    """A regressor is registered and tested, or not registered: no sequence-level regressor is built, so a value
+    task is scored by unit-level rungs only."""
     known = set(registry.MODELS.keys())
     assert not {"seq_lstm_regressor", "seq_transformer_regressor"} & known
     regressors = [k for k in registry.supervised_keys(input_kind="array")

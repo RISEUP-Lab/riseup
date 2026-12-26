@@ -94,9 +94,9 @@ def render() -> None:
         "cv). Each set of settings is saved as its own feature set, so several can live side "
         "by side."
     )
-    methods = docs.markdown_link(pp.FEATURES_METHODS_PAGE, "Rhythmometry")
+    methods = docs.markdown_link(pp.FEATURES_METHODS_PAGE, "Circadian and descriptive features")
     if methods:
-        st.caption(f"What each feature measures, and how it is computed: {methods} in the methods.")
+        st.caption(f"What each feature measures, and how it is computed: {methods}.")
     summary = pp.store_summary(root, filesystem=filesystem)
     live, status, ours = tables_pane._is_live(root, filesystem)
     _render_sets(root, summary)
@@ -104,12 +104,25 @@ def render() -> None:
         tables_pane._render_live(root, filesystem, status, ours)
         return
     tables_pane._render_last_run(root, only=(RUNNER,))
-    if summary.state != pp.STORE_COMPLETE:
+    lengths = sorted({t.epoch_length_s for t in summary.tables if t.table == "epochs"})
+    if not lengths:
+        _render_no_epochs(root, filesystem, summary, None)
+        return
+    _render_compose(root, filesystem, summary, lengths)
+    tables_pane._render_previous_runs(root, only=(RUNNER,))
+
+
+def _render_no_epochs(root: str, filesystem, summary: pp.StoreSummary, epoch_length_s: int | None) -> bool:
+    """Why no feature can be computed at this resolution, said in place of the form; ``False`` where one can."""
+    waits = pp.feature_build_words(root, summary, epoch_length_s, filesystem=filesystem)
+    if waits:
+        st.warning(waits, icon="⚠️")
+    elif not summary.epochs_finished(epoch_length_s):
         st.info("Build the canonical tables first, on the **Canonical tables** tab. Features "
                 "are computed from them.", icon="ℹ️")
-        return
-    _render_compose(root, filesystem, summary)
-    tables_pane._render_previous_runs(root, only=(RUNNER,))
+    else:
+        return False
+    return True
 
 
 # --- what exists ------------------------------------------------------------------------
@@ -138,7 +151,9 @@ def _render_sets(root: str, summary: pp.StoreSummary) -> None:
     with st.expander(SETTINGS_OF_SETS):
         keys = [k for k in features_io.CONFIG_KEYS]
         rows = [{"setting": k, **{f.slug: _shown(f.config.get(k)) for f in summary.feature_sets}}
-                for k in keys + ["timezone", "canonical_build_id"]]
+                for k in keys + ["timezone"]]
+        rows.append({"setting": pp.SET_BUILD_ROW,
+                     **{f.slug: pp.set_build_words(f.config) for f in summary.feature_sets}})
         st.dataframe(rows, hide_index=True, width="stretch")
         left, right = st.columns([3, 1])
         with left:
@@ -184,13 +199,12 @@ def _apply_config(root: str, config: dict) -> None:
 # --- composing a sweep ----------------------------------------------------------------------
 
 
-def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
+def _render_compose(root: str, filesystem, summary: pp.StoreSummary, lengths: list[int]) -> None:
     parser = tables_pane._parser(RUNNER)
     settings = {s.dest: s for s in pp.settings_for(RUNNER, parser)}
     values: dict[str, t.Any] = {}
 
     st.subheader("① What to compute")
-    lengths = sorted({t.epoch_length_s for t in summary.tables if t.table == "epochs"})
     c1, c2, c3, c4 = st.columns([1.2, 2, 1, 1])
     with c1:
         label, _ = _WINDOW_WORDS["epoch_length_s"]
@@ -198,6 +212,8 @@ def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
         epoch_length_s = st.selectbox(label, lengths, key=_k("epoch_length_s", root),
                                       format_func=tables_pane._duration_label,
                                       help=features_view.resolution_words(lengths))
+    if _render_no_epochs(root, filesystem, summary, epoch_length_s):
+        return
     signals = cache.sweepable_signals(root, epoch_length_s, filesystem)
     if not signals:
         st.info("No signal at this resolution carries values to compute features from.")
@@ -227,7 +243,7 @@ def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
     fit_slot = st.container()
 
     st.subheader("② Decisions with no default")
-    more = docs.markdown_link(pp.WINDOWING_PAGE, "Windowed features")
+    more = docs.markdown_link(pp.WINDOWING_PAGE, "The six settings with no default")
     st.caption("Each of these changes what the features mean, so RISE UP does not choose for "
                "you." + (f" More: {more}." if more else ""))
     values.update(_render_decisions(root, filesystem, signal, epoch_length_s, int(length), int(step)))
@@ -269,7 +285,7 @@ def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
     cost = cache.sweep_cost(root, epoch_length_s, filesystem)
 
     st.subheader("④ Command")
-    tables_pane._render_command(RUNNER, argv, parser, missing, recorded=RECORDED_WITH_SET)
+    refused = tables_pane._render_command(RUNNER, argv, missing, recorded=RECORDED_WITH_SET)
 
     st.subheader("⑤ Cost")
     if cost.n_bytes is not None:
@@ -286,9 +302,16 @@ def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
 
     st.subheader("⑥ Run")
     _render_target(target)
+    caveat = pp.feature_caveat_words(target, action)
+    if caveat:
+        st.caption(caveat)
     if missing:
         st.button(action.button, disabled=True, key=_k("go", root))
         st.caption("Choose the settings under **② Decisions with no default** first.")
+        return
+    if refused:
+        st.button(action.button, disabled=True, key=_k("go", root))
+        st.caption(tables_pane.REFUSED_NEXT_STEP)
         return
     if nothing_fits:
         st.button(action.button, disabled=True, key=_k("go", root))
@@ -302,8 +325,7 @@ def _render_compose(root: str, filesystem, summary: pp.StoreSummary) -> None:
         return
     if st.button(action.button, type="primary", key=_k("go", root)):
         done = pp.feature_progress(root, slug, filesystem=filesystem)
-        tables_pane._launch(root, RUNNER, argv, parser,
-                            done_at_start=0 if done is None else done.n_done)
+        tables_pane._launch(root, RUNNER, argv, done_at_start=0 if done is None else done.n_done)
     st.caption("To compute another signal with the same choices, pick it under ① once this "
                "run has finished; the choices that depend on the signal are asked again.")
 
@@ -462,7 +484,10 @@ def _threshold(root: str, setting: pp.Setting) -> t.Any:
     if setting.kind is float:
         return st.number_input(label, key=key, format="%g", help=help_text,
                                **_initial(key, value=float(setting.default)))
-    return st.number_input(label, step=1, key=key, help=help_text,
+    # A whole-number threshold keeps the range the view gives it (pp.SETTING_BOUNDS): the hours worn for a valid
+    # day start at 1, since the runner refuses 0 or below.
+    low, high = setting.bounds or (None, None)
+    return st.number_input(label, step=1, key=key, help=help_text, min_value=low, max_value=high,
                            **_initial(key, value=int(setting.default)))
 
 
@@ -474,7 +499,7 @@ def _render_target(target: pp.FeatureTarget) -> None:
         st.warning("A feature set with this name already exists, **with different settings**. "
                    "RISE UP never mixes the two, so computing these settings replaces it:\n\n"
                    + lines, icon="⚠️")
-    elif target.from_earlier_build:
+    elif target.only_recomputed:
         st.warning("This feature set was computed from an earlier build of the tables. It can "
                    "only be recomputed, not continued.", icon="⚠️")
     elif target.complete:
@@ -494,7 +519,7 @@ def _confirm_recompute(root: str, argv: list[str], target: pp.FeatureTarget) -> 
     st.markdown("Other feature sets are not touched.")
     left, right = st.columns(2)
     if left.button("Recompute", type="primary", key=f"{_KEY}.confirm"):
-        tables_pane._launch(root, RUNNER, argv, tables_pane._parser(RUNNER), done_at_start=0)
+        tables_pane._launch(root, RUNNER, argv, done_at_start=0)
     if right.button("Cancel", key=f"{_KEY}.cancel"):
         st.rerun()
 

@@ -280,9 +280,10 @@ def test_a_session_with_no_temperature_adapts_to_five_columns():
     assert list(signal.columns) == ["time", "session_id", "x", "y", "z"]
 
 
-def test_sessions_disagreeing_on_temperature_drop_the_channel_with_a_warning():
-    # pd.concat would otherwise pad the lacking sessions with NaN and the
-    # result would claim a channel it half-has.
+def test_a_session_without_temperature_leaves_the_others_their_own():
+    # A session's temperature is its own file's: the session that has none is
+    # padded with NaN, which the pipeline reads as no temperature for that
+    # session alone (sensors_extraction._session_signal).
     sessions = [
         fx.make_session_dict(session_id="1000001", n_acc=32, with_temperature=True),
         fx.make_session_dict(
@@ -290,9 +291,29 @@ def test_sessions_disagreeing_on_temperature_drop_the_channel_with_a_warning():
             t0_unix=fx.DEFAULT_T0_UNIX + 86400,
         ),
     ]
-    with pytest.warns(UserWarning, match="disagree on the 'temperature' channel"):
-        signal, _ = adapt.adapt_subject(sessions)
-    assert "temperature" not in signal.columns
+    signal, _ = adapt.adapt_subject(sessions)
+    temperature = signal.set_index("session_id")["temperature"]
+    assert temperature.loc["1000001"].notna().all()
+    assert temperature.loc["1000002"].isna().all()
+
+
+@pytest.mark.parametrize("stream, words, key", [
+    (None, "no TEMP.csv", "MissingStreams"),
+    ({"t0_unix": fx.DEFAULT_T0_UNIX, "fs": 4.0, "values": np.empty(0), "n_samples": 0},
+     "TEMP.csv holds no samples", "EmptyStreams"),
+    # An empty file (0 bytes), which states no start and no rate either (fetch.read_stream).
+    ({"t0_unix": None, "fs": None, "values": np.empty(0), "n_samples": 0},
+     "TEMP.csv holds no samples", "EmptyStreams"),
+])
+def test_a_missing_or_empty_temperature_file_is_named_and_warned_of(stream, words, key):
+    session = fx.make_session_dict(with_temperature=False)
+    session["streams"]["TEMP"] = stream
+    label = f"{session['participant_id']}/{session['session_id']}"
+    with pytest.warns(UserWarning, match=f"^{label}: {words}, so the session has no temperature.$"):
+        adapted = adapt.adapt_session(session)
+    assert "temperature" not in adapted["signal"].columns
+    assert adapted["sidecar"][key] == ["TEMP"]
+    assert adapted["sidecar"]["StreamEndOffsetsS"]["TEMP"] is None
 
 
 # --- multi-session aggregation ----------------------------------------------
@@ -355,7 +376,7 @@ def test_adapting_no_sessions_raises():
 def test_an_empty_acc_stream_is_reported_not_emitted_as_zero_rows():
     # Zero rows would read downstream as a participant who wore nothing, which
     # is a different claim from "this file has no samples".
-    with pytest.raises(ValueError, match="header and no"):
+    with pytest.raises(ValueError, match="ACC.csv holds no samples"):
         adapt.adapt_session(fx.make_session_dict(n_acc=0, with_temperature=False))
 
 
@@ -474,6 +495,8 @@ def test_golden_fixture_exact_output():
                 "EdaTemperatureResampling": None,
                 # Streams read and found header-only; none here.
                 "EmptyStreams": [],
+                # Streams asked for whose file is missing; none here.
+                "MissingStreams": [],
             }
         ],
         "dataset_acronym": "study_e4",
@@ -492,4 +515,6 @@ def test_golden_fixture_exact_output():
         # summary. What resample_hz="nominal" grids onto is the per-session ACC
         # rate above.
         "stream_sampling_frequency": {"accelerometer": 32.0},
+        # No session lacks a file or a sample of a stream it was asked for.
+        "no_sample_reasons": {},
     }

@@ -216,8 +216,39 @@ def test_the_floor_is_required_and_a_participant_without_a_deployment_raises(tmp
     root = _built_root(tmp_path)
     with pytest.raises(TypeError, match="min_block_s"):
         fetch.fetch_subject(root, "0000-ZZZ_001", progress=False)
-    with pytest.raises(ValueError, match="no usable deployment"):
+    with pytest.raises(ValueError, match="no usable session"):
         fetch.fetch_subject(root, "nobody", min_block_s=60, progress=False)
+
+
+def test_a_participant_listed_under_a_code_whose_bands_end_alike_is_refused_before_anything_is_decoded(
+        tmp_path, monkeypatch):
+    """The index tells a code's bands apart by their serials' last three characters: under a code whose two bands
+    share them, whose each session is cannot be told, so everyone listed under it is refused, and the rest read."""
+    from riseup.preprocessing.provenance import ParticipantRefused
+
+    root = _built_root(
+        tmp_path,
+        deployments=[
+            {"code": "ZZZ_101", "start_utc": "2024-01-23 10:00:00", "n_files": 1, "seed": 1},
+            {"code": "ZZZ_101", "start_utc": "2024-03-01 10:00:00", "n_files": 1, "seed": 2, "device_sn": "Y00001"},
+            {"code": "ZZZ_102", "start_utc": "2024-01-23 10:00:00", "n_files": 1, "seed": 3, "device_sn": "X00002"},
+        ],
+        participants=[
+            {"participant_id": "P1", "session_id": "ZZZ_101", "timestamp": "2024-01-23 11:00"},
+            {"participant_id": "P2", "session_id": "ZZZ_101", "timestamp": "2024-03-01 11:00"},
+            {"participant_id": "P3", "session_id": "ZZZ_102", "timestamp": "2024-01-23 11:00", "device_sn": "002"},
+        ],
+    )
+    decoded = []
+    real = fetch.fetch_deployment
+    monkeypatch.setattr(fetch, "fetch_deployment", lambda root, row, **kw: decoded.append(row["participant_id"])
+                        or real(root, row, **kw))
+    for who in ("P1", "P2"):
+        with pytest.raises(ParticipantRefused, match="^the participants file lists them under session_id "
+                           "ZZZ_101 \\(bands X00001 and Y00001 both end in 001\\)"):
+            fetch.fetch_subject(root, who, min_block_s=30, progress=False)
+    assert decoded == []
+    assert [s["participant_id"] for s in fetch.fetch_subject(root, "P3", min_block_s=30, progress=False)] == ["P3"]
 
 
 def test_precomputed_index_tables_give_the_same_answer(tmp_path):

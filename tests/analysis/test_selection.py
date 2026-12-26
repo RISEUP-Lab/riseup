@@ -118,6 +118,26 @@ def test_scores_refuses_what_score_refuses():
         selection.scores(rows[rows["target"] == "control"], metrics=["auroc"], level="person", **BINARY)
 
 
+def test_a_metric_named_twice_is_one_rule_for_selection_and_every_evaluator():
+    """A selection score, the experiment's metric check and a clustering's evaluator refuse a metric named twice by
+    one rule (``registry.check_named_once``), in one message; none of them writes the refusal again."""
+    import inspect
+
+    from riseup.analysis import clustering, experiment
+    from riseup.analysis.metrics import registry
+
+    names = ["auroc", "brier", "auroc"]
+    with pytest.raises(schema.SchemaError) as rule:
+        registry.check_named_once(names)
+    with pytest.raises(schema.SchemaError) as scored:
+        selection.scores(_many(), metrics=names, level="person", **BINARY)
+    with pytest.raises(schema.SchemaError) as checked:
+        experiment.check_metrics(names, schema.BINARY, threshold_policy=None, aggregation="mean_probability")
+    assert str(scored.value) == str(checked.value) == str(rule.value) == f"a metric is named twice in {names}"
+    for module in (selection, experiment, clustering):
+        assert "a metric is named twice" not in inspect.getsource(module), module.__name__
+
+
 
 def _multiclass(seed: int = 3):
     """Unit rows of a three-class task: one row per unit and class, each unit's probabilities summing to 1."""
@@ -152,6 +172,19 @@ def test_scores_equals_score_under_a_majority_vote():
     rows = _many()
     names = ["recall", "specificity", "balanced_accuracy"]
     got = selection.scores(rows, metrics=names, level="person", threshold=0.45, aggregation="majority_vote", **BINARY)
+    for name in names:
+        assert got[name] == selection.score(rows, metric=name, level="person", threshold=0.45,
+                                            aggregation="majority_vote", **BINARY), name
+
+
+@pytest.mark.parametrize("names", [["auroc"], SCORE_METRICS + CUT_METRICS], ids=["auroc-alone", "every-metric"])
+def test_under_a_majority_vote_a_metric_reading_scores_reads_the_vote_at_the_threshold(names):
+    """A vote reduces each person's rows at the threshold, so every metric reads the vote, one needing no threshold
+    too: the person's score is the share of rows at or above the cut-off. ``scores`` hands every metric the
+    threshold, as ``score`` alone does (the lent scorer chooses a vote's models on AUROC by default)."""
+    rows = _many()
+    got = selection.scores(rows, metrics=names, level="person", threshold=0.45, aggregation="majority_vote", **BINARY)
+    assert list(got) == names
     for name in names:
         assert got[name] == selection.score(rows, metric=name, level="person", threshold=0.45,
                                             aggregation="majority_vote", **BINARY), name

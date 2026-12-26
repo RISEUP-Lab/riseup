@@ -72,6 +72,16 @@ def test_a_temporary_name_is_short_dot_prefixed_and_carries_the_process_id_and_e
     assert len(f".{name}.{2**32 - 1}.{'0' * paths.TEMPORARY_TOKEN_CHARS}.tmp") - len(name) == paths.TEMPORARY_NAME_EXTRA
 
 
+def test_a_temporary_name_reads_back_as_the_file_it_is_for_and_the_process_that_wrote_it():
+    """What a clean-up reads to tell a killed writer's temporary file from a live one's; nothing else is one."""
+    for name in ("select_predictions.parquet", "host-1-0a1b2c3d.json", ".hidden", "a.b.c.12.tmp"):
+        assert paths.parse_temporary_name(paths.temporary_name(name)) == (name, os.getpid())
+    assert paths.parse_temporary_name(paths.longest_temporary_name("x.json")) == ("x.json", 9_999_999_999)
+    for other in ("x.json", ".x.json", ".x.json.tmp", ".x.json.12.0a1b2c3.tmp", ".x.json.12.0A1B2C3D.tmp",
+                  "x.json.12.0a1b2c3d.tmp", ".x.json.-12.0a1b2c3d.tmp", ".x.json.12.0a1b2c3d.tmp.part"):
+        assert paths.parse_temporary_name(other) is None, other
+
+
 def test_write_bytes_writes_through_the_temporary_name(tmp_path, monkeypatch):
     seen = []
     replace = paths.Path.replace
@@ -85,6 +95,35 @@ def test_write_bytes_writes_through_the_temporary_name(tmp_path, monkeypatch):
     [name] = seen
     assert re.match(rf"^\.out\.json\.{os.getpid()}\.[0-9a-f]{{8}}\.tmp$", name), name
     assert [p.name for p in tmp_path.iterdir()] == ["out.json"]
+
+
+def test_a_small_text_file_is_written_as_utf8_with_its_newlines_as_given(tmp_path):
+    paths.write_text(tmp_path / "a.json", '{\n  "é": 1\n}\n', None)
+    assert (tmp_path / "a.json").read_bytes() == '{\n  "é": 1\n}\n'.encode("utf-8")
+
+
+def test_a_small_text_file_written_part_way_leaves_the_previous_one_whole(tmp_path, monkeypatch):
+    """A shard folder's completion marker, a quality summary or a feature set's settings: renamed into place, so a
+    kill or a full disk part way leaves the file as it was, never empty or torn."""
+    from riseup.preprocessing.io import canonical
+
+    directory = tmp_path / "epoch_60s"
+    canonical.write_complete_marker(directory, "parquet", n_shards=3)
+    marker = canonical.complete_marker_path(directory)
+    before = marker.read_bytes()
+
+    def half_then_full_disk(self, data, *args, **kwargs):
+        """The disk fills half-way through the write, wherever the bytes go."""
+        with open(self, "wb") as handle:
+            handle.write(data[: len(data) // 2] if isinstance(data, bytes) else data[: len(data) // 2].encode())
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(pathlib.Path, "write_bytes", half_then_full_disk)
+    monkeypatch.setattr(pathlib.Path, "write_text", half_then_full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        canonical.write_complete_marker(directory, "parquet", n_shards=4)
+    assert marker.read_bytes() == before
+    assert [p.name for p in directory.iterdir()] == [canonical.COMPLETE_MARKER]  # no temporary file left
 
 
 @pytest.mark.skipif(os.name != "nt", reason="POSIX renames onto an open file; only Windows refuses")

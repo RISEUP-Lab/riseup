@@ -1,31 +1,65 @@
-"""List the learners: every model RISE UP knows, what it reads and how it is fitted.
+"""List the learners: every model RISE UP knows, and what each one can do.
 
-    python -m riseup.run.learners
-    python -m riseup.run.learners --supervised
+  model       its name, as an experiment's spec writes it
+  input       what it reads: a table of named columns (features, window
+              checks, night summaries, demographics); an array, the epochs
+              themselves; or a stream, one person's days read in order, for
+              online novelty detection (under development)
+  level       what one prediction covers: a unit (one window), a sequence of
+              a person's units, a key (the person or the session a clustering
+              learner groups), or each day of a stream
+  labels      whether it is fitted on labels: no for a clustering learner, a
+              stream learner, or a model pre-trained without labels
+  weights     whether it takes sample weights; ? where the list does not say:
+              a network, a model for pre-training, or a generic scikit-learn
+              learner
+  searches    whether a search may try several of its settings
+  across      whether fitting it learns from several people
+  objectives  what a pre-training run may train it on
 
-One row per model of ``registry.MODELS`` (``registry.describe_models``):
+examples:
+  # Every learner.
+  python -m riseup.run.learners
 
-- **input** -- what it reads: a ``table`` of named columns per unit (features,
-  window QC, demographics, calendar, covariates, embeddings), ``array`` the
-  hourly epochs themselves, or ``stream`` one person's days read online (a
-  novelty detector);
-- **level** -- what one prediction covers: a ``unit``, a ``sequence`` of a
-  person's units, a scoring ``key`` (a clustering model), or each day of a
-  ``stream``;
-- **labels** -- whether it is fitted on labels, so an experiment rung may name
-  it (``--supervised`` lists only these), or pre-trained without them;
-- **weights** -- whether it takes sample weights (``per_person`` weighting
-  needs them; ``?`` where the estimator decides when it is built);
-- **searches** -- whether a rung may search its hyperparameters
-  (``registry.search_refusal``; a table or an array model with hyperparameters to set);
-- **across** -- whether fitting it learns from several people
-  (``ModelSpec.fits_across_people``): ``no`` for a per-person detector, which
-  learns each person from their own past, so its experiment chooses on
-  ``task_fit`` and ``task_select`` together;
-- **objectives** -- what a pre-training run may train it on.
-
-Reads no dataset root and writes nothing. Exit codes: 0 done, 2 bad arguments.
+  # Only the learners fitted on labels.
+  python -m riseup.run.learners --supervised
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# List the learners: every model RISE UP knows, what it reads and how it is fitted.
+#
+#     python -m riseup.run.learners
+#     python -m riseup.run.learners --supervised
+#
+# One row per model of ``registry.MODELS`` (``registry.describe_models``):
+#
+# - **input** -- what it reads: a ``table`` of named columns per unit (features,
+#   window QC, night summaries, demographics, calendar, covariates, embeddings),
+#   ``array`` the hourly epochs themselves, or ``stream`` one person's days read
+#   online (a novelty detector);
+# - **level** -- what one prediction covers: a ``unit``, a ``sequence`` of a
+#   person's units, a scoring ``key`` (a clustering model), or each day of a
+#   ``stream``;
+# - **labels** -- whether it is fitted on labels, so a supervised experiment's
+#   rung may name it (``--supervised`` lists only these); ``no`` for one fitted
+#   without them: a clustering model, a novelty detector, or a model pre-trained
+#   without labels;
+# - **weights** -- whether it takes sample weights (``per_person`` weighting
+#   needs them); ``?`` where the list does not declare it
+#   (``ModelSpec.accepts_weights``): a network, which weights its loss; a model
+#   for pre-training; or a generic scikit-learn entry (``sklearn``,
+#   ``sklearn_regressor``), which asks its estimator when it is built;
+# - **searches** -- whether a rung may search its hyperparameters
+#   (``registry.search_refusal``; a table or an array model with hyperparameters to set, but
+#   never a chance floor, whose settings differ only in their random draw);
+# - **across** -- whether fitting it learns from several people
+#   (``ModelSpec.fits_across_people``): ``no`` for a per-person detector, which
+#   learns each person from their own past, so its experiment chooses on
+#   ``task_fit`` and ``task_select`` together;
+# - **objectives** -- what a pre-training run may train it on.
+#
+# Reads no dataset root and writes nothing. Exit codes: 0 done, 2 bad arguments.
 
 from __future__ import annotations
 
@@ -57,9 +91,10 @@ def run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """The runner's command line, one definition."""
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=_entry.help_description(__doc__, "learners"),
+                                     formatter_class=_entry.CommandHelpFormatter)
     parser.add_argument("--supervised", action="store_true",
-                        help="Only the models fitted on labels: those an experiment rung may name.")
+                        help="List only the learners fitted on labels.")
     return parser
 
 

@@ -3,7 +3,7 @@ explained, and the reader's choices carried from one tab to the next; and a long
 Dataset tab's demo datasets).
 
 **It renders; it decides nothing.** A command is composed by :mod:`riseup.viz.views.model` and checked by the
-runner's own parser and ``--dry-run``; a step is started, waited for and recorded by :mod:`riseup.dashboard.jobs`,
+runner's own ``get_args`` (:func:`invalid`) and ``--dry-run``; a step is started, waited for and recorded by :mod:`riseup.dashboard.jobs`,
 as on the Preprocess tab; the runner refuses what it refuses, in its own words.
 
 **A governed dataset gets the command, never a launch** (``guards.is_governed_root``): every
@@ -32,8 +32,8 @@ browser the reader's latest value, and nothing older can come back after it is l
 
 from __future__ import annotations
 
-import argparse
 import contextlib
+import importlib
 import io
 import typing as t
 
@@ -66,7 +66,6 @@ __all__ = [
     "is_live",
     "keep",
     "last_outcome",
-    "parser",
     "put",
     "refusal",
     "run_short",
@@ -164,25 +163,29 @@ LOG_LINES: int = 30
 PROGRESS_LINES: int = 5_000
 
 
-def invalid(parser: argparse.ArgumentParser, argv: t.Sequence[str]) -> str | None:
-    """What ``parser`` says is wrong with ``argv`` (the last line it prints), or ``None`` when it accepts it."""
+def invalid(runner: str, argv: t.Sequence[str]) -> str | None:
+    """What the runner refuses in ``argv`` before it reads anything, in its own words; ``None`` when it accepts it.
+
+    The runner's own ``get_args``, which parses the command and refuses, as bad arguments (exit 2), every setting it
+    knows would fail every participant (``_entry.refuse_unbuildable``, ``_entry.resolve_resample_hz`` and each
+    runner's own checks): so any such refusal a runner adds reaches the page with no change here. ``get_args`` reads
+    no file, writes nothing and checks no folder (the folder check is the run's first step). What it prints is caught;
+    the message of its ``error:`` line is returned (``viz.views.preprocess.command_error``).
+    """
     err = io.StringIO()
     try:
-        with contextlib.redirect_stderr(err):
-            parser.parse_args(list(argv))
-    except SystemExit:
-        return err.getvalue().strip().splitlines()[-1] if err.getvalue().strip() else "invalid"
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            importlib.import_module(f"riseup.run.{runner}").get_args(list(argv))
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            return None
+        return pp.command_error(err.getvalue()) or err.getvalue().strip() or "invalid"
     return None
 
 
 def term(name: str) -> None:
     """Explain a term once, where it first appears on a page (``viz.views.model.GLOSSARY``)."""
     st.caption(model_view.GLOSSARY[name])
-
-
-def parser(runner: str) -> argparse.ArgumentParser:
-    """The runner's own command line, the one the page composes for and checks against."""
-    return tables_pane._parser(runner)
 
 
 def command_box(command: str, *, caption: str | None = None) -> None:
@@ -206,10 +209,10 @@ def run_details(command: str | None, lines: t.Sequence[str]) -> None:
 
 
 def show_command(runner: str, argv: t.Sequence[str], *, caption: str | None = None) -> str | None:
-    """Show the command exactly as it will run, in a closed box (:func:`command_box`); return what the runner's
-    parser would refuse, if anything, said open under it."""
+    """Show the command exactly as it will run, in a closed box (:func:`command_box`); return what the runner would
+    refuse before it reads anything (:func:`invalid`), if anything, said open under it."""
     command_box(model_view.command_text(runner, argv), caption=caption)
-    problem = invalid(parser(runner), list(argv))
+    problem = invalid(runner, argv)
     if problem:
         st.error(pp.refused_command_words(problem))
     return problem
@@ -247,7 +250,7 @@ def refusal(done: jobs.Finished) -> None:
 
 
 def is_live(root: str) -> bool:
-    """Whether any run is writing this dataset now (the Preprocess tab's one test)."""
+    """Whether any run is writing or reading this dataset now (the Preprocess tab's one test)."""
     live, _, _ = tables_pane._is_live(root, state.filesystem())
     return live
 
@@ -269,18 +272,19 @@ def run_short(root: str, runner: str, argv: list[str]) -> jobs.RunRecord | None:
     """Launch a step known to take seconds, wait for it, and drop the cached reads it changes.
 
     Refuses, with a message, a governed root (its command is run from a
-    terminal), a command the parser refuses, or a dataset some other run is
-    writing; the runner's own refusal is still the lock.
+    terminal), a command the runner refuses before reading anything
+    (:func:`invalid`), or a dataset some other run is writing or reading; the runner's own
+    refusal is still the lock.
     """
     if guards.is_governed_root(root):
         st.error("Not started: " + GOVERNED_WORDS)
         return None
-    problem = invalid(parser(runner), argv)
+    problem = invalid(runner, argv)
     if problem:
         st.error(f"Not started: {problem}")
         return None
     if is_live(root):
-        st.warning("Another run is writing this dataset; not started. Try again once it has finished.")
+        st.warning("Another run is writing or reading this dataset; not started. Try again once it has finished.")
         return None
     record = jobs.launch(runner, argv, root=root, command=model_view.command_text(runner, argv))
     with st.spinner("Writing..."):
@@ -333,6 +337,8 @@ def last_outcome(root: str, runner: str, done_words: str) -> None:
     (``viz.views.machine.NO_OUTCOME_CAUSES``), and one whose outcome records
     ``out_of_memory`` (``_entry.OUT_OF_MEMORY_KEY``) says so plainly
     (``viz.views.machine.OUT_OF_MEMORY``), each with :data:`MEMORY_NEXT_STEP`.
+    A command refused before it started (exit 2) is said in the message of its
+    ``error:`` line alone (``viz.views.preprocess.command_error``).
     """
     record = jobs.latest_for(root, runner)
     if record is None:
@@ -357,6 +363,8 @@ def last_outcome(root: str, runner: str, done_words: str) -> None:
     elif code == _entry.EXIT_ALREADY_COMPLETE:
         st.info(f"Last run ({when} UTC): nothing written, since a file of that name exists. Tick *Replace* to "
                 "replace it.", icon="ℹ️")
+    elif code == pp.EXIT_BAD_OPTIONS and (problem := pp.command_error(jobs.tail(record, LOG_LINES))):
+        st.error(f"Last run ({when} UTC) did not start: RISE UP refused the command: {problem}", icon="❌")
     else:
         st.error(f"Last run ({when} UTC) stopped without writing, and said why:", icon="❌")
         st.code("\n".join(jobs.tail(record, LOG_LINES)), language="text", wrap_lines=True)

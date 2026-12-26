@@ -32,9 +32,9 @@ def _series(domains: dict[str, list[float]], *, scored: list[bool] | None = None
                             restart=np.array([restart or [False] * n]))
 
 
-def _days(series, spec, threshold, refractory=1):
+def _days(series, spec, threshold, quiet_period=1):
     policy = alarms.parse_policy(spec)
-    return list(np.flatnonzero(alarms.alarm_days(series, policy, 1, threshold, refractory=refractory)[0]))
+    return list(np.flatnonzero(alarms.alarm_days(series, policy, 1, threshold, quiet_period=quiet_period)[0]))
 
 
 def _free(series, spec):
@@ -71,13 +71,13 @@ def test_a_domain_policy_runs_in_a_block_of_m_1_and_is_refused_beside_another_m(
     policies = [{"policy": "cusum", "reference": 0.5}, {"policy": "domain_cusum", "reference": 0.1, "r": 2}]
     budget = {"strict": 1.0, "lenient": 1.0}
     grid = calibrate.parse_grid("g", budget, [{"top_m": [1, 2], "alarm_policies": policies[:1]},
-                                              {"top_m": [1], "alarm_policies": policies[1:]}], refractory=56)
+                                              {"top_m": [1], "alarm_policies": policies[1:]}], quiet_period=56)
     assert [c.label() for c in grid.configurations()] == ["M1:cusum(0.5)", "M2:cusum(0.5)", "M1:domain_cusum(0.1,r2)"]
     for top_m in ([1, 2], [2]):
         with pytest.raises(ValueError, match="M = 1 only"):
-            calibrate.parse_downstream(budget, top_m, policies, refractory=56)
+            calibrate.parse_downstream(budget, top_m, policies, quiet_period=56)
         with pytest.raises(ValueError, match=r"alarm_grids\.g\[0\]: a per-domain policy runs at M = 1 only"):
-            calibrate.parse_grid("g", budget, [{"top_m": top_m, "alarm_policies": policies}], refractory=56)
+            calibrate.parse_grid("g", budget, [{"top_m": top_m, "alarm_policies": policies}], quiet_period=56)
     with pytest.raises(ValueError, match="M = 1 only"):
         alarms.free_statistic(_series({"a": [1.0]}), alarms.parse_policy(policies[1]), 2)
 
@@ -113,13 +113,13 @@ def test_every_per_domain_statistic_restarts_after_an_alarm():
     assert _days(series, {"policy": "domain_cusum", "reference": 0.5, "r": 2}, 3.0) == [1, 3, 5]
 
 
-def test_the_refractory_period_holds_for_a_domain_policy():
+def test_the_quiet_period_holds_for_a_domain_policy():
     # r = 1: the largest, a's, reaches 3.0 on day 1 (h = 2.9); restarted, again on day 3, held off until day 1 + 7.
     series = _series({"a": [2.0] * 20, "b": [0.0] * 20})
-    assert _days(series, {"policy": "domain_cusum", "reference": 0.5, "r": 1}, 2.9, refractory=7) == [1, 8, 15]
+    assert _days(series, {"policy": "domain_cusum", "reference": 0.5, "r": 1}, 2.9, quiet_period=7) == [1, 8, 15]
     ewma = _series({"a": [3.0] * 20, "b": [0.0] * 20})
     # λ = 0.5: E_a = 1.5, 2.25, ... reaches 2.0 on day 1; restarted, on day 3 again, held off until day 8.
-    assert _days(ewma, {"policy": "domain_ewma", "lambda": 0.5, "r": 1}, 2.0, refractory=7) == [1, 8, 15]
+    assert _days(ewma, {"policy": "domain_ewma", "lambda": 0.5, "r": 1}, 2.0, quiet_period=7) == [1, 8, 15]
 
 
 def test_a_day_with_no_value_for_a_domain_carries_its_statistic_and_an_unscored_day_never_alarms():
@@ -165,7 +165,7 @@ def _random_people(rng, policy_r: int, n_people: int = 7, n_days: int = 60, n_do
                             first_day=np.zeros(n_people, dtype="int64"), values=values, restart=restart)
 
 
-def _reference(series, policy, threshold, refractory):
+def _reference(series, policy, threshold, quiet_period):
     """A person-by-person, day-by-day reading of the module docstring, written apart from the stepping."""
     names = alarms.domain_outputs(series)
     out = np.zeros(series.restart.shape, dtype=bool)
@@ -187,7 +187,7 @@ def _reference(series, policy, threshold, refractory):
             if not np.isnan(series.values["daily.m1"][i, d]) and d >= allowed and total >= threshold:
                 out[i, d] = True
                 state = {name: 0.0 for name in names}
-                allowed = d + refractory
+                allowed = d + quiet_period
     return out
 
 
@@ -204,13 +204,13 @@ def test_many_people_in_blocks_step_as_a_day_by_day_reading_of_the_rule(spec, mo
     windows = [(0, 5, 40), (3, 0, 59), (2, 10, 20), (6, 30, 59)]
     monkeypatch.setattr(alarms, "BLOCK_PEOPLE", 2)       # people in blocks of two
     monkeypatch.setattr(alarms, "MAX_CELLS", 5)         # and one threshold of three domains a pass
-    run = alarms.run_policy(series, policy, 1, thresholds, refractory=4, count_mask=np.ones(series.restart.shape, bool),
-                            windows=windows)
+    run = alarms.run_policy(series, policy, 1, thresholds, quiet_period=4,
+                            count_mask=np.ones(series.restart.shape, bool), windows=windows)
     keep = np.array([True, False, True, True, False, True, True])
-    some = alarms.run_policy(series, policy, 1, thresholds, refractory=4, windows=windows, people=keep)
+    some = alarms.run_policy(series, policy, 1, thresholds, quiet_period=4, windows=windows, people=keep)
     for k, threshold in enumerate(thresholds):
         expected = _reference(series, policy, threshold, 4)
-        fired = alarms.alarm_days(series, policy, 1, threshold, refractory=4)
+        fired = alarms.alarm_days(series, policy, 1, threshold, quiet_period=4)
         assert (fired == expected).all()
         assert not (fired & np.isnan(series.values["daily.m1"])).any()          # only on a scored day
         assert (run.n_alarms[:, k] == expected.sum(axis=1)).all() and (run.counted[:, k] == run.n_alarms[:, k]).all()
@@ -221,7 +221,7 @@ def test_many_people_in_blocks_step_as_a_day_by_day_reading_of_the_rule(spec, mo
             assert run.n_in[w, k] == inside.size
             assert some.first[w, k] == (run.first[w, k] if keep[row] else -1)
     # The free statistic is the stepping's with no alarm: a level above every value never fires.
-    assert not alarms.alarm_days(series, policy, 1, float(np.nanmax(free)) + 1.0, refractory=4).any()
+    assert not alarms.alarm_days(series, policy, 1, float(np.nanmax(free)) + 1.0, quiet_period=4).any()
 
 
 def _shift_series(rng, n_people: int, n_null: int, n_shift: int, delta: float):
@@ -246,7 +246,7 @@ def _calibrated(series, policy, null_mask, budget_alarms):
     """The smallest of 400 quantile candidates with at most ``budget_alarms`` alarms on the null days, and its run."""
     free = alarms.free_statistic(series, policy, 1)
     grid = np.unique(np.quantile(free[np.isfinite(free)], np.linspace(0.5, 1.0, 400)))
-    run = alarms.run_policy(series, policy, 1, grid, refractory=56, count_mask=null_mask)
+    run = alarms.run_policy(series, policy, 1, grid, quiet_period=56, count_mask=null_mask)
     ok = np.flatnonzero(run.counted.sum(axis=0) <= budget_alarms)
     return float(grid[ok[0]]), int(run.counted.sum(axis=0)[ok[0]])
 
@@ -269,7 +269,7 @@ def test_a_shift_confined_to_one_of_four_domains_is_caught_sooner_than_by_cusum_
     assert fa_d <= fa_c
 
     def delays(policy, h):
-        fired = alarms.alarm_days(series, policy, 1, h, refractory=56)[:, n_null:]
+        fired = alarms.alarm_days(series, policy, 1, h, quiet_period=56)[:, n_null:]
         first = np.where(fired.any(axis=1), fired.argmax(axis=1), n_shift)
         return first, fired.any(axis=1)
 
@@ -298,8 +298,8 @@ def test_the_values_alone_draw_the_grids_candidates_and_the_totals_are_its_sums(
     keep = np.array([True, False, True, True, True, False, True, True, True])
     mask = rng.random(series.restart.shape) < 0.6
     windows = [(0, 3, 40), (2, 10, 60), (5, 0, 79)]
-    each = alarms.run_policy(series, policy, 1, expected, refractory=5, count_mask=mask, windows=windows, people=keep)
-    summed = alarms.run_policy(series, policy, 1, expected, refractory=5, count_mask=mask, windows=windows,
+    each = alarms.run_policy(series, policy, 1, expected, quiet_period=5, count_mask=mask, windows=windows, people=keep)
+    summed = alarms.run_policy(series, policy, 1, expected, quiet_period=5, count_mask=mask, windows=windows,
                                people=keep, totals=True)
     np.testing.assert_array_equal(summed.counted, each.counted.sum(axis=0, keepdims=True))
     np.testing.assert_array_equal(summed.n_alarms, each.n_alarms.sum(axis=0, keepdims=True))

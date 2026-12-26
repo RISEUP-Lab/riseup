@@ -33,6 +33,7 @@ import pytest
 from riseup.models import experiment as ex
 from riseup.models.data import tabular
 from riseup.models.io import runs
+from tests._requires import symlink_or_skip
 from tests.models import _episodic
 
 pytest.importorskip("sklearn")
@@ -62,7 +63,7 @@ def _linked(root: pathlib.Path, directory: pathlib.Path, people: pd.DataFrame,
     directory.mkdir(parents=True)
     for entry in root.iterdir():
         if entry.name not in SUPPLIED + ("runs", "analysis"):
-            (directory / entry.name).symlink_to(entry)
+            symlink_or_skip(directory / entry.name, entry)
     people.to_parquet(directory / "participants.parquet", index=False)
     if dictionary is not None:
         (directory / "participants.json").write_text(json.dumps(dictionary), encoding="utf-8", newline="\n")

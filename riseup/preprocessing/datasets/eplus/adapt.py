@@ -24,8 +24,9 @@ every block. That is what makes ``StartTime + arange(n)/fs`` safe here where
 a single start and rate drift by minutes over days on an Axivity: the error is
 bounded by the block, and a corrected rate a few parts per million off its
 setting accumulates to milliseconds over a full 1800 s block, below one sample
-interval. Validated against the device's own absolute beat timestamps over
-every sample of a recorded block, not its endpoints. So this adapter declares
+interval. The device's own beat times (``systolicPeaks``), written in the
+same file, are what to check the axis against, over every sample of a block
+and not only its endpoints. So this adapter declares
 ``time_axis="reconstructed"``, as the E4 one does.
 
 Each block's axis is ``timestamp_start_us + round(i * 1e6 / rate)`` in
@@ -60,11 +61,10 @@ Three things a deployment can be refused for, each counted
   so the deployment is refused and named -- the E4 rule. A spring-forward is
   a gap in the local axis and needs nothing.
 - **No accelerometer block survives the length floor.** Every block shorter
-  than the caller's ``min_block_s`` is dropped and counted per stream: the
-  device's final flush at shutdown writes a block of a few seconds with a
-  nonsensical rate (0 Hz, or far from its setting), while every other block
-  sits within a fraction of a hertz of it, so a length floor removes exactly
-  those and the division by a zero rate with them. The floor rides on the session dict
+  than the caller's ``min_block_s`` is dropped and counted per stream: a
+  block of a few seconds, such as one a device writes as it shuts down, can
+  carry a rate of 0 Hz or one far from its setting, and a length floor
+  removes such blocks and the division by a zero rate with them. The floor rides on the session dict
   because it decides what a row *is*; it has no default.
 - **A stream whose rate matches no device setting.** The device's rates are
   configurable per deployment and the vendor writes no nominal value, only
@@ -79,19 +79,18 @@ Three things a deployment can be refused for, each counted
 
 Units
 -----
-Accelerometer counts scale by each file's own ``imuParams`` --
-``physicalMax / digitalMax`` = 16 g / 32768 = 1/2048 g per count on every file
-sampled -- and the declared per-axis range is ``physicalMax`` (16 g). The
+Accelerometer counts scale by each file's own ``imuParams``,
+``physicalMax / digitalMax`` (16 g / 32768 = 1/2048 g per count for a file
+declaring those), and the declared per-axis range is ``physicalMax``. The
 rails are the same file's ``digitalMin`` and ``digitalMax`` at that scale
-(:func:`accel_rails_of`): -32768 and 32768 counts, -16 and +16 g, on every file
-sampled. EDA is
-in microsiemens and may be slightly negative on an unworn device; it is not
+(:func:`accel_rails_of`): for such a file, -32768 and 32768 counts, -16 and
++16 g. EDA is in microsiemens and may be slightly negative on an unworn device; it is not
 clipped here (``sensors/eda/``'s Kleckner rule 1 excludes it). BVP is in the
 device's own unit and is deliberately unscaled, but **negated**
 (``BVP_SIGN``): the device stores the pulse wave upside down relative to the
 E4, and the BVP pipeline's systolic peaks are maxima. Temperature is **skin**
-temperature (31-35 degC worn, 20-25 unworn), so it joins the E4 on the
-``temp_avg`` split and the skin-band cross-check applies.
+temperature (``TEMPERATURE_KIND``), so it joins the E4 on the ``temp_avg``
+split and the skin-band cross-check applies.
 """
 
 import warnings
@@ -111,6 +110,9 @@ from ...rawsignal import EDA_COLUMN as _EDA_COLUMN
 from ...rawsignal import MODALITY_ACCELEROMETER as _MODALITY_ACCELEROMETER
 from ...rawsignal import MODALITY_BVP as _MODALITY_BVP
 from ...rawsignal import MODALITY_EDA as _MODALITY_EDA
+from ...rawsignal import NO_LONG_BLOCK as _NO_LONG_BLOCK
+from ...rawsignal import NO_SAMPLE_REASONS_KEY as _NO_SAMPLE_REASONS_KEY
+from ...rawsignal import NO_SAMPLES as _NO_SAMPLES
 from ...rawsignal import SESSION_COLUMN as _SESSION_COLUMN
 from ...rawsignal import TEMPERATURE_COLUMN as _TEMPERATURE_COLUMN
 from ...rawsignal import TIME_COLUMN as _TIME_COLUMN
@@ -174,24 +176,26 @@ ADMISSIBLE_RATES_HZ: dict[str, tuple[float, ...]] = {
 #: systolic peaks (NeuroKit2's Elgendi detector, ``sensors/bvp/beats``), which
 #: is right on the E4, whose fast systolic upstroke rises. EmbracePlus stores
 #: the wave inverted -- its fast systolic edge points down -- so the stored
-#: signal's maxima are not the device's own systolic peaks. Checked against
-#: the device's ``systolicPeaks``, written beside the waveform in every file:
-#: on real files in which every 300 s window passes the 0.9 pulse-quality
-#: gate, almost none of the beats found on the stored signal lie within 30 ms
-#: of the device's peaks against almost all on the negated one, and RMSSD on
-#: the stored signal is far from the device's while on the negated one it
-#: matches. Recorded on every deployment's sidecar as ``BvpSign``.
+#: signal's maxima are not the device's own systolic peaks. The device writes
+#: its own peaks (``systolicPeaks``) beside the waveform in every file: they
+#: are what to check the sign against. Recorded on every deployment's sidecar
+#: as ``BvpSign``.
 BVP_SIGN: float = -1.0
 
 #: How far (relative) a deployment's median measured rate may sit from an
-#: admissible setting and still be read as that setting. A surviving block's
-#: measured rate sits well inside it, so 2 % leaves room while keeping the
+#: admissible setting and still be read as that setting. 2 % leaves room for a
+#: block's corrected rate to sit off its setting, while keeping the
 #: admissible settings (a factor of two, or one integer hertz, apart) well
 #: separated. The measured medians stay on every sidecar as ``StreamRatesHz``.
 RATE_SNAP_TOLERANCE: float = 0.02
 
 #: The one honest value: EmbracePlus ships no per-sample time column.
 TIME_AXIS: str = "reconstructed"
+
+#: What the EmbracePlus's temperature channel measures (``calibration.TEMPERATURE_KINDS``): the skin, not the
+#: accelerometer's own. Device knowledge, declared once: the metadata carries it to the calibration and to
+#: ``temp_avg``'s plausible range, and a build records the range it resolves to (``run._entry.device_settings``).
+TEMPERATURE_KIND: str = "skin"
 
 #: Reasons a deployment is refused, as recorded on its sidecar's ``Refused``.
 REFUSED_OFFSET_DECREASE: str = "utc_offset_decrease"
@@ -277,8 +281,9 @@ def _stream_blocks(session: dict, stream: str, min_block_s: float) -> dict:
         per surviving *sample*, aligned to ``time``; accelerometer only, else
         ``None``), ``elapsed_ns`` (from the first surviving sample to the last,
         read in UTC, so a change of offset between files adds or removes no
-        time; 0 with fewer than two samples) and ``present`` (whether any file
-        carried the stream at all).
+        time; 0 with fewer than two samples), ``present`` (whether any file
+        carried the stream at all) and ``n_samples_timed`` (the samples of every
+        block with a usable rate, the blocks dropped as too short included).
     """
     times: list[np.ndarray] = []
     values: list[np.ndarray] = []
@@ -289,12 +294,16 @@ def _stream_blocks(session: dict, stream: str, min_block_s: float) -> dict:
     utc_ends_ns: list[tuple[int, int]] = []
     n_dropped = 0
     n_collided = 0
+    n_samples_timed = 0
     present = False
     for file in session["files"]:
         block = file["streams"].get(stream)
         if block is None:
             continue
         present = True
+        rate = block.get("sampling_frequency_hz")
+        if rate is not None and rate > 0:
+            n_samples_timed += max(0, int(block.get("n_samples", 0)))
         if not _block_is_kept(block, min_block_s):
             n_dropped += 1
             continue
@@ -358,6 +367,7 @@ def _stream_blocks(session: dict, stream: str, min_block_s: float) -> dict:
             else 0
         ),
         "present": present,
+        "n_samples_timed": n_samples_timed,
     }
 
 
@@ -476,12 +486,12 @@ def derive_metadata(session: dict) -> dict:
 def _all_blocks(session: dict) -> dict[str, dict]:
     if "min_block_s" not in session or session["min_block_s"] is None:
         raise ValueError(
-            f"deployment {session.get('session_id')!r}: the session dict carries no "
+            f"session {session.get('session_id')!r}: the session dict carries no "
             "'min_block_s'. The length floor decides which blocks exist and has no "
-            "default; fetch.fetch_subject(min_block_s=...) stamps it on every deployment."
+            "default; fetch.fetch_subject(min_block_s=...) stamps it on every session."
         )
     if not session.get("files"):
-        raise ValueError(f"deployment {session.get('session_id')!r} has no files")
+        raise ValueError(f"session {session.get('session_id')!r} has no files")
     floor = float(session["min_block_s"])
     return {stream: _stream_blocks(session, stream, floor) for stream in CONSUMED_STREAMS}
 
@@ -607,8 +617,8 @@ def accel_rails_of(count_ranges: list, scale: float | None) -> dict:
     ``digitalMax`` (``materialize._avro.imu_count_range``), and the adapter
     scales a count by ``scale`` (``ScalePerCount``, ``physicalMax /
     digitalMax``), so the rails are those two counts at that scale and the step
-    at them one count: on every file sampled, -32768 and 32768 counts at 1/2048
-    g, -16 and +16 g.
+    at them one count: for a file declaring -32768 and 32768 counts and
+    16 g, -16 and +16 g, at 1/2048 g a count.
 
     Parameters
     ----------
@@ -656,7 +666,7 @@ def adapt_session(session: dict) -> dict:
     -------
     dict
         ``{"signal": pd.DataFrame | None, "extra": dict, "sidecar": dict,
-        "session_id": str}``.
+        "session_id": str, "no_sample_reasons": dict}``.
 
         ``signal`` is the **accelerometer** frame -- ``time``, ``session_id``,
         ``x``, ``y``, ``z`` in g and ``temperature`` held onto the same axis --
@@ -664,19 +674,24 @@ def adapt_session(session: dict) -> dict:
         why). ``extra`` holds ``"eda"`` (``time``, ``session_id``, ``eda``, and
         ``temperature`` **on the EDA axis**) and ``"bvp"`` (``time``,
         ``session_id``, ``bvp``) where those streams survived; each on its own
-        axis at its own rate.
+        axis at its own rate. ``no_sample_reasons`` says, for skin conductance
+        and the pulse wave read and with no block left, why
+        (``rawsignal.NO_SAMPLE_REASONS_KEY``): ``rawsignal.NO_SAMPLES`` when no
+        block held a sample at a usable rate, ``rawsignal.NO_LONG_BLOCK`` when
+        blocks did and none of those was as long as ``min_block_s``; empty for a refused
+        deployment.
     """
     blocks = _all_blocks(session)
     sidecar = _sidecar(session, blocks)
     session_id = session.get("session_id")
     if sidecar["Refused"] is not None:
-        return {"signal": None, "extra": {}, "sidecar": sidecar, "session_id": session_id}
+        return {"signal": None, "extra": {}, "sidecar": sidecar, "session_id": session_id, "no_sample_reasons": {}}
 
     acc = blocks[STREAM_ACCELEROMETER]
     counts = np.asarray(acc["values"], dtype="float64")
     if counts.ndim != 2 or counts.shape[1] != 3:
         raise ValueError(
-            f"deployment {session_id!r}: the accelerometer stream must hold three "
+            f"session {session_id!r}: the accelerometer stream must hold three "
             f"columns (x, y, z), got shape {counts.shape}"
         )
     # THE unit conversion: each file's own imuParams scale, per sample, built
@@ -697,11 +712,35 @@ def adapt_session(session: dict) -> dict:
         sidecar["TemperatureResampling"] = resampling
     elif temp["present"]:
         warnings.warn(
-            f"deployment {session_id!r}: no temperature block survived; continuing "
-            "without a temperature channel rather than emitting an all-null column "
-            "that would read downstream as present.",
+            f"{session.get('participant_id')}/{session_id}: no temperature block survived, "
+            "so the session has no temperature.",
             stacklevel=2,
         )
+    else:
+        warnings.warn(
+            f"{session.get('participant_id')}/{session_id}: no temperature stream was read, so the "
+            "session has no temperature.",
+            stacklevel=2,
+        )
+
+    # A signal the run asked for (its stream was read) with no block left: the deployment is processed without
+    # it, and said so, as for temperature, with why: no block held a sample, or none was long enough to keep. A
+    # stream not read (a sensor left out of the run) says nothing.
+    reasons: dict[str, str] = {}
+    for stream, modality, signal_words, columns in (
+            (STREAM_EDA, MODALITY_EDA, "skin conductance", "eda_* columns are"),
+            (STREAM_BVP, MODALITY_BVP, "pulse wave", "hr_avg, bvp_quality_mean and prv_* are")):
+        if blocks[stream]["present"] and not blocks[stream]["time"].size:
+            # Samples at a usable rate, all in blocks shorter than min_block_s; else no block held a usable sample.
+            reasons[modality] = _NO_LONG_BLOCK if blocks[stream]["n_samples_timed"] else _NO_SAMPLES
+            why = ("its blocks at a usable rate were all shorter than min_block_s"
+                   if reasons[modality] == _NO_LONG_BLOCK
+                   else "no block of it held a sample at a usable rate")
+            warnings.warn(
+                f"session {session_id!r}: no {signal_words} block survived ({why}), so this session is "
+                f"processed without its {signal_words}: its {columns} empty.",
+                stacklevel=2,
+            )
 
     extra: dict[str, pd.DataFrame] = {}
     eda = blocks[STREAM_EDA]
@@ -722,7 +761,8 @@ def adapt_session(session: dict) -> dict:
             bvp["time"], BVP_SIGN * np.asarray(bvp["values"], dtype="float64"), BVP_COLUMN, session_id
         )
 
-    return {"signal": signal, "extra": extra, "sidecar": sidecar, "session_id": session_id}
+    return {"signal": signal, "extra": extra, "sidecar": sidecar, "session_id": session_id,
+            "no_sample_reasons": reasons}
 
 
 def _scalar_frame(time: np.ndarray, values: np.ndarray, column: str, session_id) -> pd.DataFrame:
@@ -747,7 +787,7 @@ def adapt_subject(sessions: list[dict]):
     A refused deployment (a UTC offset that decreases, no accelerometer
     block over the floor, or a stream whose measured rate snaps to no
     admissible setting) is **dropped with a warning and kept on the
-    sidecar list** with its reason, so the QC record names it; the
+    sidecar list** with its reason, so the quality record names it; the
     participant's other deployments still adapt. Only when every deployment
     is refused does this raise.
 
@@ -768,8 +808,10 @@ def adapt_subject(sessions: list[dict]):
         accelerometer rate, keyed by ``session_id``), ``time_axis``,
         ``accel_range_g``, ``accel_rails_g`` and ``accel_lsb_g``
         (:func:`accel_rails_of`), ``timezone`` (always ``None``: offsets, not a
-        zone), ``utc_offsets_s``, ``read_errors`` and
-        ``stream_sampling_frequency``.
+        zone), ``utc_offsets_s``, ``read_errors``,
+        ``stream_sampling_frequency`` and ``no_sample_reasons`` (each kept
+        deployment's from :func:`adapt_session`, keyed by ``session_id``,
+        those with nothing to say left out).
 
     Raises
     ------
@@ -780,7 +822,7 @@ def adapt_subject(sessions: list[dict]):
         rather than retries.
     """
     if not sessions:
-        raise ValueError("no deployments to adapt")
+        raise ValueError("no sessions to adapt")
 
     adapted = [adapt_session(s) for s in sessions]
     sidecars = [a["sidecar"] for a in adapted]
@@ -788,44 +830,31 @@ def adapt_subject(sessions: list[dict]):
     kept = [a for a in adapted if a["signal"] is not None]
     if refused:
         warnings.warn(
-            f"{len(refused)} of {len(adapted)} deployment(s) refused and dropped: "
+            f"{len(refused)} of {len(adapted)} session(s) refused and dropped: "
             + ", ".join(f"{a['session_id']} ({a['sidecar']['Refused']})" for a in refused)
-            + ". Named on the QC record; the remaining deployments still adapt.",
+            + ". Each is named in the quality record; the participant's other sessions are still processed.",
             stacklevel=2,
         )
     if not kept:
         raise ParticipantRefused(
-            "every deployment of this participant was refused: "
+            "every session of this participant was refused: "
             + ", ".join(f"{a['session_id']} ({a['sidecar']['Refused']})" for a in refused)
         )
 
-    carrying = [TEMPERATURE_COLUMN in a["signal"].columns for a in kept]
-    if any(carrying) and not all(carrying):
-        warnings.warn(
-            f"deployments disagree on the {TEMPERATURE_COLUMN!r} channel "
-            f"({sum(carrying)} of {len(carrying)} carry it); dropping it for this "
-            "participant rather than emitting a partly-NaN column that would read "
-            "as present.",
-            stacklevel=2,
-        )
-        for a in kept:
-            a["signal"] = a["signal"].drop(columns=[TEMPERATURE_COLUMN], errors="ignore")
-
+    # A deployment's temperature is that deployment's alone. Where only some
+    # carry it, pd.concat pads the others' rows with NaN, and the pipeline
+    # reads a deployment whose temperature holds no value as one without
+    # temperature (sensors_extraction._session_signal): its temp_avg and its
+    # quality record's temperature entries are empty, and the others keep
+    # theirs. `adapt_session` has already warned, per deployment.
     combined = _time_ordered(pd.concat([a["signal"] for a in kept], ignore_index=True))
 
+    # A deployment without skin conductance or the pulse wave leaves its channels empty and the stream is kept
+    # for the rest; `adapt_session` has already warned, per deployment.
     extra: dict[str, pd.DataFrame] = {}
     for modality in (MODALITY_EDA, MODALITY_BVP):
-        carrying_modality = [modality in a["extra"] for a in kept]
-        if not any(carrying_modality):
+        if not any(modality in a["extra"] for a in kept):
             continue
-        if not all(carrying_modality):
-            lacking = [a["session_id"] for a, c in zip(kept, carrying_modality) if not c]
-            warnings.warn(
-                f"{len(lacking)} of {len(carrying_modality)} deployment(s) carry no "
-                f"{modality!r} samples ({lacking}); their {modality!r} channels stay "
-                "null and the stream is kept for the rest.",
-                stacklevel=2,
-            )
         frame = pd.concat([a["extra"][modality] for a in kept if modality in a["extra"]], ignore_index=True)
         extra[modality] = _time_ordered(frame)
 
@@ -853,7 +882,7 @@ def adapt_subject(sessions: list[dict]):
         # Device knowledge: the EmbracePlus temperature is skin temperature,
         # not the accelerometer's own, so calibration drops its temperature
         # term (calibration.TEMPERATURE_KINDS).
-        "temperature_kind": "skin",
+        "temperature_kind": TEMPERATURE_KIND,
         "accel_range_g": None if accel_range is None else float(accel_range),
         # The accelerometer's rails (accel_rails_of), the one value every kept
         # deployment agrees on, else None.
@@ -868,6 +897,10 @@ def adapt_subject(sessions: list[dict]):
         # sampling_frequency_by_session above. None where the kept
         # deployments disagree, never an invented single value.
         "stream_sampling_frequency": _stream_rates(kept_sidecars, extra),
+        # Why a kept deployment holds no sample of a sensor asked for (rawsignal.NO_SAMPLE_REASONS_KEY): the
+        # pipeline writes it into the session's quality record.
+        _NO_SAMPLE_REASONS_KEY: {str(a["session_id"]): a["no_sample_reasons"] for a in kept
+                                 if a["no_sample_reasons"]},
     }
     if not extra:
         return combined, metadata
@@ -891,6 +924,7 @@ __all__ = [
     "REFUSED_NO_ACCELEROMETER",
     "REFUSED_OFFSET_DECREASE",
     "REFUSED_RATE_NOT_ADMISSIBLE",
+    "TEMPERATURE_KIND",
     "TIME_AXIS",
     "accel_rails_of",
     "adapt_session",

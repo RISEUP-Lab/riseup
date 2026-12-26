@@ -388,8 +388,10 @@ def test_every_sentence_the_record_says_on_a_choice_is_said_in_the_pages_words()
     for start in ("round 0: a tie", "rung logreg has no selection score", "the rung chosen, dummy_prior",
                   "no learner beat the chance floor", "a tie at auroc 0.6 among", "no chance floor was run",
                   "nothing was chosen", "nothing was chosen overall", "no permutation control was run",
-                  "the overall choice's expected"):
+                  "the overall choice's performance is estimated by the procedure's row"):
         assert any(line.startswith(start) for line in seen), start
+    # A record written before the sentence said "estimated" is still said elsewhere, not twice.
+    assert "the overall choice's expected performance is the procedure's: (b)'s row".startswith(rv._SAID_ELSEWHERE)
     assert rv.PROCEDURE_NAME in rv.OVERALL_ROW_WORDS and rv.OVERALL_ROW not in rv.OVERALL_ROW_WORDS
     assert leaderboard.OVERALL_RUNG == rv.OVERALL_ROW
 
@@ -427,8 +429,12 @@ def test_a_kept_models_paragraph_is_in_the_pages_words():
     nested = rv.kept_evaluation_words(kept("nested_cv", role="final", inner="holdout"), setting_chosen=True)
     assert nested.startswith("This kept model was trained on everyone in the split")
     assert "no result of its own says how well it does on new people" in nested
-    assert f"the row **{rv.PROCEDURE_NAME}**" in nested and "cautious, never flattering" in nested
-    assert "cautious" not in rv.kept_evaluation_words(kept("nested_cv", role="final", inner="cv"), setting_chosen=True)
+    assert f"the row **{rv.PROCEDURE_NAME}**" in nested
+    # under the next-fold choice, what the rounds measure, and no claim of which way they err
+    assert "a choice made on fewer people than this model's" in nested
+    assert not any(w in nested for w in ("cautious", "flattering", "conservative", "optimistic"))
+    assert "fewer people" not in rv.kept_evaluation_words(kept("nested_cv", role="final", inner="cv"),
+                                                          setting_chosen=True)
     refit = rv.kept_evaluation_words(kept("single_split"), setting_chosen=True)
     assert refit.startswith("This kept model is the chosen setting trained again on the training set and the "
                             "model-selection set together.")
@@ -654,6 +660,60 @@ def test_the_agreement_table_names_the_pooled_reading_under_nested_cv():
     assert per_part["AMI interval"].tolist() == ["0.000 to 0.500"] * 3
     one_side = rv.agreement_table(rows.loc[rows["pooled"]], per_part=False)
     assert "part" not in one_side.columns and one_side["ARI"].tolist() == [0.35]
+    assert per_part.columns.tolist() == ["model", "part", "AMI", "AMI interval", "ARI", "ARI interval", "people read"]
+
+
+def test_a_clusterings_cluster_auroc_gets_the_interval_across_the_parts_and_a_criterion_it_reports_none():
+    """A clustering under ``nested_cv`` shows the interval across the parts beside its cluster AUROC's people interval,
+    computed from the parts' values (0.6, 0.7 and 0.8: 0.307 to 1.093 by hand, t(0.975, 2) = 4.303); its silhouette,
+    which the fitted model reports with no people interval, gets none, though its parts' values give one."""
+    from riseup.experiments import results as experiment_results
+    from riseup.models import schema as models_schema
+
+    everyone, reading = rv.HEADLINE_STRATA[True], rv.HEADLINE_READING
+    results = pd.DataFrame(
+        [("kmeans", None, everyone, reading, metric, fold, value)
+         for metric, values in (("cluster_auroc", [0.6, 0.7, 0.8, 0.7]), ("silhouette", [0.4, 0.5, 0.6, 0.5]))
+         for fold, value in zip(["0", "1", "2", models_schema.FOLD_ALL], values)],
+        columns=[*rv.ACROSS_PARTS_KEY, "fold", "value"])
+    record = {"spec": {"protocol": "nested_cv"}}
+    assert rv.shows_across_parts(record)
+    corrected = experiment_results.corrected_intervals(results, by=list(rv.ACROSS_PARTS_KEY), round_column="fold",
+                                                       pooled=models_schema.FOLD_ALL,
+                                                       alpha=experiment_results.record_level(record))
+    auroc = _headline(["kmeans"], ["learner"]).assign(task_set=None, value=0.7, ci_low=0.6, ci_high=0.8)
+    shown = rv.with_across_parts(rv.without_empty_intervals(rv.headline_table(auroc, "cluster_auroc")), auroc,
+                                 corrected, metric="cluster_auroc", on_everyone=True)
+    low, high = rv.ACROSS_PARTS_COLUMNS
+    assert (round(shown[low].iloc[0], 3), round(shown[high].iloc[0], 3)) == (0.307, 1.093)
+    silhouette = _headline(["kmeans"], ["learner"]).assign(task_set=None, value=0.5, ci_low=np.nan, ci_high=np.nan)
+    criterion = rv.without_empty_intervals(rv.headline_table(silhouette, "silhouette"))
+    assert np.isfinite(corrected.loc[corrected["metric"] == "silhouette", rv.CORRECTED_LOW]).all()
+    assert rv.with_across_parts(criterion, silhouette, corrected, metric="silhouette", on_everyone=True) is criterion
+
+
+def test_the_agreement_over_every_part_shows_its_interval_across_the_parts_beside_its_people_interval():
+    rows = pd.DataFrame({"rung": ["km"] * 6 + ["floor"] * 6, "fold": ["0", "1", "all"] * 4,
+                         "metric": (["ami"] * 3 + ["ari"] * 3) * 2, "value": [0.1, 0.2, 0.15, 0.3, 0.4, 0.35] * 2,
+                         "ci_low": [0.0] * 6 + [0.0, 0.0, float("nan")] * 2, "ci_high": [0.5] * 6 +
+                         [0.5, 0.5, float("nan")] * 2, "n_participants": 12, "pooled": [False, False, True] * 4})
+    corrected = pd.DataFrame({"rung": ["km", "km", "floor", "floor"], "metric": ["ami", "ari", "ami", "ari"],
+                              rv.CORRECTED_LOW: [-0.3, 0.05, -0.3, 0.05], rv.CORRECTED_HIGH: [0.6, 0.65, 0.6, 0.65]})
+    table = rv.agreement_table(rows, per_part=True, corrected=corrected)
+    assert table.columns.tolist() == ["model", "part", "AMI", "AMI interval", rv.AGREEMENT_ACROSS_PARTS["ami"], "ARI",
+                                      "ARI interval", rv.AGREEMENT_ACROSS_PARTS["ari"], "people read"]
+    # The km reading over every part has both; its parts, and the floor's reading with no people interval, none.
+    assert table[rv.AGREEMENT_ACROSS_PARTS["ami"]].tolist() == ["", "", "-0.300 to 0.600", "", "", ""]
+    assert table[rv.AGREEMENT_ACROSS_PARTS["ari"]].tolist() == ["", "", "0.050 to 0.650", "", "", ""]
+    unshown = corrected.assign(**{rv.CORRECTED_LOW: float("nan")})
+    assert rv.AGREEMENT_ACROSS_PARTS["ami"] not in rv.agreement_table(rows, per_part=True, corrected=unshown).columns
+    # Captioned wherever the column is: the two intervals' words, those the found tables' caption uses.
+    assert rv.agreement_across_parts_words(table) == rv.AGREEMENT_ACROSS_PARTS_WORDS
+    assert rv.agreement_across_parts_words(rv.agreement_table(rows, per_part=True)) is None
+    assert "re-draws people only" in rv.AGREEMENT_ACROSS_PARTS_WORDS
+    assert "(Nadeau and Bengio's)" in rv.AGREEMENT_ACROSS_PARTS_WORDS
+    assert rv.agreement_table(rows.loc[rows["pooled"]], per_part=False, corrected=corrected).columns.tolist() == [
+        "model", "AMI", "AMI interval", "ARI", "ARI interval", "people read"]  # read on one side: nothing added
 
 
 # --- Describe: comparing typed numbers of clusters --------------------------------------------------------------------
@@ -786,6 +846,161 @@ def test_a_clusterings_captions_hold_its_baseline_as_a_check_not_a_level_to_beat
     assert "model-selection set" not in rv.found_caption(record, clustering=True, intervals=True, baseline=True)
 
 
+def test_a_mean_over_held_out_parts_says_its_interval_is_too_narrow():
+    """Under ``nested_cv`` a model's caption that shows an interval says the interval over the held-out parts
+    re-draws people only and is too narrow, what the interval across the parts beside it counts where a table shows
+    it, and that chance is read from a permutation control; with no interval shown, for a clustering, or under
+    ``single_split`` (one round, nothing pooled) it says nothing of either. A clustering holding a permutation control
+    gets the model's words; one holding none says the caution and what the interval across the parts counts only
+    where a table shows that interval, and nothing of a permutation control. The words name no task set and no
+    fold."""
+    from riseup.preprocessing.outcomes import splits
+
+    record = _record()
+    record["spec"]["protocol"] = "nested_cv"
+    words = rv.found_caption(record, clustering=False, intervals=True, baseline=True, across_parts=True)
+    assert words.endswith(rv.POOLED_INTERVAL_WORDS) and "permutation control" in words
+    assert "A model worth having beats its trivial baseline there. Over the held-out parts" in words
+    assert "re-draws people only" in words and "narrower than it should be" in words
+    assert "a standard correction for the overlap between training sets (Nadeau and Bengio's)" in words
+    assert "an approximation, not an exact interval" in words and "another training run" in words
+    # Usually wider, never said to be always: it rests on the parts' scores alone and can come out narrower.
+    assert "usually wider" in words and "K − 1 degrees of freedom" in words and "can also come out narrower" in words
+    assert "so it is wider" not in words
+    assert words.endswith("of at least 20 draws.")
+    # No interval across the parts shown: the people interval's caution and the control, nothing of the other.
+    alone = rv.found_caption(record, clustering=False, intervals=True, baseline=True)
+    assert "narrower than it should be" in alone and alone.endswith("of at least 20 draws.")
+    assert "Nadeau" not in alone and "across the parts" not in alone
+    assert rv.POOLED_INTERVAL_WORDS not in rv.found_caption(record, clustering=False, intervals=False, baseline=True,
+                                                            across_parts=True)
+    assert rv.POOLED_INTERVAL_WORDS not in rv.found_caption(record, clustering=True, intervals=True, baseline=True,
+                                                            across_parts=True)
+    clusters = rv.found_caption(record, clustering=True, intervals=True, baseline=True, across_parts=True)
+    assert "narrower than it should be" in clusters and "(Nadeau and Bengio's)" in clusters
+    assert clusters.endswith("it can also come out narrower.") and "permutation control" not in clusters
+    unchanged = rv.found_caption(record, clustering=True, intervals=True, baseline=True)
+    assert "narrower" not in unchanged and "Nadeau" not in unchanged  # no interval across the parts shown: as before
+    # Holding a permutation control, a clustering's caption reads as a model's: the same interval beside the same kind
+    # of chance level gets the same words.
+    controlled = {**record, "overall_choice": {"rungs": {"kmeans": {"role": "learner"},
+                                                         "kmeans_permuted": {"role": "control"}}}}
+    assert rv.found_caption(controlled, clustering=True, intervals=True, baseline=True,
+                            across_parts=True).endswith(rv.POOLED_INTERVAL_WORDS)
+    alone_controlled = rv.found_caption(controlled, clustering=True, intervals=True, baseline=True)
+    assert alone_controlled.endswith(alone[alone.index(" Over the held-out parts"):])
+    assert "Nadeau" not in alone_controlled
+    record["spec"]["protocol"] = "single_split"
+    single = rv.found_caption(record, clustering=False, intervals=True, baseline=True, across_parts=True)
+    assert "narrower" not in single and "Nadeau" not in single
+    for said in (rv.POOLED_INTERVAL_WORDS, alone):
+        assert not any(name in said for name in (*splits.PRETRAIN_SETS, *splits.TASK_SETS))
+        assert "fold" not in said.lower()
+
+
+def _corrected(rows: list[tuple]) -> pd.DataFrame:
+    """A corrected interval frame in ``experiments.results.corrected_intervals``' shape, by
+    ``rv.ACROSS_PARTS_KEY`` (the model, the set scored on, the stratum, the reading, the metric), then the low and
+    high ends."""
+    return pd.DataFrame(rows, columns=[*rv.ACROSS_PARTS_KEY, rv.CORRECTED_LOW, rv.CORRECTED_HIGH])
+
+
+def test_a_mean_over_held_out_parts_shows_the_interval_across_the_parts_a_clusterings_too():
+    record = _record()
+    record["spec"]["protocol"] = "nested_cv"
+    assert rv.shows_across_parts(record)  # a model's or a clustering's: the protocol alone decides
+    record["spec"]["protocol"] = "single_split"
+    assert not rv.shows_across_parts(record)
+    assert not rv.shows_across_parts(_record())
+
+
+def test_the_interval_across_the_parts_sits_beside_the_people_interval_of_its_own_reading():
+    """Each model's row gets the corrected interval of its own metric, headline reading and stratum, right after the
+    people interval; a row with none (a control's mean over its draws; the trivial baseline, whose parts all score
+    0.5, so ``experiments.results.corrected_intervals`` gives it empty bounds) is left empty, never "0.500 to 0.500",
+    and the people interval is untouched."""
+    rows = _headline(["logreg", "prior", "logreg_permuted@seeds"], ["learner", "reference", "control"])
+    rows["task_set"] = None  # scored over held-out parts
+    rows["ci_low"] = [0.62, 0.5, np.nan]
+    rows["ci_high"] = [0.74, 0.5, np.nan]
+    table = rv.without_empty_intervals(rv.headline_table(rows, "auroc"))
+    reading, everyone = rv.HEADLINE_READING, rv.HEADLINE_STRATA[True]
+    corrected = _corrected([
+        ("logreg", None, everyone, reading, "auroc", 0.55, 0.81),
+        ("prior", None, everyone, reading, "auroc", np.nan, np.nan),
+        # Other strata, readings and metrics of the same model: never joined.
+        ("logreg", None, rv.HEADLINE_STRATA[False], reading, "auroc", 0.1, 0.2),
+        ("logreg", None, everyone, "matched", "auroc", 0.3, 0.4),
+        ("logreg", None, everyone, reading, "brier", 0.15, 0.25),
+    ])
+    shown = rv.with_across_parts(table, rows, corrected, metric="auroc", on_everyone=True)
+    columns = list(shown.columns)
+    at = columns.index(rv.INTERVAL_COLUMNS[1])
+    assert columns[at + 1:at + 3] == list(rv.ACROSS_PARTS_COLUMNS)
+    assert [c for c in columns if c not in rv.ACROSS_PARTS_COLUMNS] == list(table.columns)
+    low, high = rv.ACROSS_PARTS_COLUMNS
+    assert shown[low].iloc[0] == 0.55 and shown[high].iloc[0] == 0.81
+    assert shown[low].iloc[1:].isna().all() and shown[high].iloc[1:].isna().all()
+    for column in table.columns:
+        assert shown[column].equals(table[column]), column  # the people interval and the rest untouched
+    assert rv.has_across_parts([table, shown]) and not rv.has_across_parts([table])
+    # On the representative people: that stratum's rows.
+    representative = rv.with_across_parts(table, rows, corrected, metric="auroc", on_everyone=False)
+    assert representative[low].iloc[0] == 0.1 and np.isnan(representative[low].iloc[1])
+
+
+def test_no_interval_across_the_parts_is_added_where_there_is_none_to_add():
+    """Unchanged: no corrected frame (a single split), no people interval shown, no stratum read, no row with a
+    finite interval (one part's value not finite gives none), another set scored on; and a row without a people
+    interval gets none beside it."""
+    rows = _headline(["logreg"], ["learner"])
+    table = rv.headline_table(rows, "auroc")
+    everyone, reading = rv.HEADLINE_STRATA[True], rv.HEADLINE_READING
+    some = _corrected([("logreg", "task_evaluate", everyone, reading, "auroc", 0.4, 0.6)])
+    assert rv.with_across_parts(table, rows, None, metric="auroc", on_everyone=True) is table
+    assert rv.with_across_parts(table, rows, some, metric="auroc", on_everyone=None) is table
+    not_finite = _corrected([("logreg", "task_evaluate", everyone, reading, "auroc", np.nan, np.nan)])
+    assert rv.with_across_parts(table, rows, not_finite, metric="auroc", on_everyone=True) is table
+    assert rv.with_across_parts(table, rows, _corrected([]), metric="auroc", on_everyone=True) is table
+    elsewhere = _corrected([("logreg", "task_select", everyone, reading, "auroc", 0.4, 0.6)])
+    assert rv.with_across_parts(table, rows, elsewhere, metric="auroc", on_everyone=True) is table
+    bare = table.drop(columns=list(rv.INTERVAL_COLUMNS))
+    assert rv.with_across_parts(bare, rows, some, metric="auroc", on_everyone=True) is bare
+    # Only beside a people interval: a row without one gets none, though its parts' values give one.
+    two = _headline(["logreg", "net"], ["learner", "learner"])
+    two["ci_low"], two["ci_high"] = [0.4, np.nan], [0.6, np.nan]
+    both = _corrected([("logreg", "task_evaluate", everyone, reading, "auroc", 0.3, 0.7),
+                       ("net", "task_evaluate", everyone, reading, "auroc", 0.2, 0.8)])
+    shown = rv.with_across_parts(rv.headline_table(two, "auroc"), two, both, metric="auroc", on_everyone=True)
+    assert shown[rv.ACROSS_PARTS_COLUMNS[0]].iloc[0] == 0.3 and np.isnan(shown[rv.ACROSS_PARTS_COLUMNS[0]].iloc[1])
+
+
+def test_the_headline_reading_and_strata_are_the_analysis_ones():
+    """The reading and strata the headline rows are read from, said again in ``viz``, are the library's; the key a
+    corrected interval frame is read by is the results' key without the fold, and its columns are the statistic's."""
+    import inspect
+
+    from riseup.analysis import experiment, leaderboard
+    from riseup.models import schema
+
+    assert rv.HEADLINE_READING == inspect.signature(leaderboard.headline).parameters["analysis"].default
+    assert rv.HEADLINE_STRATA == {True: experiment.STRATUM_ALL, False: experiment.STRATUM_REPRESENTATIVE}
+    assert set(rv.ACROSS_PARTS_KEY) == set(schema.EXPERIMENT_RESULT_KEY) - {"fold", "analysis_id"}
+    from riseup.experiments import results as experiment_results
+
+    assert (rv.CORRECTED_LOW, rv.CORRECTED_HIGH) == (experiment_results.CORRECTED_LOW,
+                                                     experiment_results.CORRECTED_HIGH)
+
+
+def test_the_draws_a_control_is_read_on_are_the_libraries():
+    """The caption's "at least 20 draws" is the fewest draws a permutation control is read on as more than weak, said
+    again in ``viz`` and held to ``analysis.permutation.MIN_DRAWS``."""
+    from riseup.analysis import permutation
+
+    assert rv.CONTROL_MIN_DRAWS == permutation.MIN_DRAWS
+    assert rv.POOLED_INTERVAL_WORDS.endswith(f"of at least {permutation.MIN_DRAWS} draws.")
+
+
 def test_the_captions_say_no_baseline_row_and_no_interval_that_no_table_shows():
     """A clustering of everyone whose baseline gives no silhouette, read by criteria with no interval: the captions
     describe neither."""
@@ -852,6 +1067,45 @@ def test_the_roc_and_calibration_captions_name_what_the_task_scores():
     assert rv.level_plural("session") == "recording sessions" and rv.level_plural(None) == "people"
 
 
+def test_the_calibration_caption_says_a_marked_part_is_the_people_it_is_drawn_on():
+    """Under a marked part the curve reads the marked people alone, and the caption says which; drawn from the
+    population (``"all"``) or under case-control (where no curve is drawn), it says nothing more."""
+    marked = {"column": "subsample", "values": ["random", "walk-in"]}
+    words = rv.calibration_words("participant", marked)
+    assert words.startswith(rv.calibration_words("participant"))
+    assert "Drawn on those marked random and walk-in in `subsample`, the people drawn from the population" in words
+    assert rv.calibration_words("participant", "all") == rv.calibration_words("participant", None)
+
+
+def test_where_no_calibration_curve_is_drawn_the_page_says_why_by_the_studys_answer():
+    """Under case-control it is not drawn, as the Brier score is not reported, the group named where the study names
+    it; under a marked part with nobody scored in it, the part is named."""
+    case_control = rv.calibration_not_drawn_words(None, "unwell")
+    assert case_control.startswith("**No calibration curve**: this study chose how many people to recruit in each "
+                                   "group, so the share of *unwell*")
+    assert case_control.endswith("as the Brier score is not reported.")
+    assert "the share of the group" in rv.calibration_not_drawn_words(None, None)
+    none_marked = rv.calibration_not_drawn_words({"column": "subsample", "values": ["random"]}, "unwell")
+    assert "those marked random in `subsample`, and none of the people scored here is" in none_marked
+
+
+def test_the_task_representative_is_read_from_the_records_task_spec():
+    marked = {"column": "subsample", "values": ["random"]}
+    assert rv.task_representative({"spec": {"task_spec": {"representative": marked}}}) == marked
+    assert rv.task_representative({"spec": {"task_spec": {"representative": "all"}}}) == "all"
+    assert rv.task_representative({"spec": {"task_spec": {}}}) is None
+
+
+def test_the_roc_caption_says_a_pooled_curves_area_may_differ_from_the_tables_mean():
+    """Under nested_cv (no task set) the curve pools the held-out parts, while the table's AUROC is the mean of each
+    part's own: the caption says the two may differ. On the evaluation set they read the same scores."""
+    nested = rv.roc_words("participant", pd.DataFrame({"task_set": [None]}))
+    assert nested.endswith("the area under it is that of the held-out parts' scores pooled together, which may "
+                           "differ from the AUROC above, the mean of each part's own.")
+    single = rv.roc_words("participant", pd.DataFrame({"task_set": ["task_evaluate"]}))
+    assert single.endswith("the area under it is the AUROC above.")
+
+
 def _search_record(chosen_by_round, *, final=2):
     """A nested record whose kmeans tried 2-5 clusters; each round's chosen number given, scores falling away from it."""
     import json as _json
@@ -878,6 +1132,15 @@ def test_a_search_says_what_was_tried_and_what_won_in_every_round():
     assert "0.41 on average, the next best 0.26)" in line
     assert "so the results below use 2 clusters." in line
     assert "The kept model, trained on everyone, uses 2 clusters" in line
+
+
+def test_a_search_chosen_by_a_rule_says_the_rule_and_no_best_score():
+    """Where the best value of the measure alone did not decide, the winner is not said to have scored best: another
+    setting may show a larger value in the trials table."""
+    (line,) = rv.search_words(_search_record([2, 2, 2]), rule="Chosen by a rule.")
+    assert "2 clusters won in every round, so the results below use 2 clusters." in line
+    assert line.endswith(" Chosen by a rule.")
+    assert "0.41" not in line and "best" not in line
 
 
 def test_rounds_that_chose_differently_are_each_said_with_their_rounds():
@@ -1016,7 +1279,10 @@ def _unscored_rung_record(*, protocol: str = "nested_cv") -> dict:
 #: The reasons the library writes, by module, each the page says in its words.
 _REASON_CONSTANTS = {"fit": ("TARGET_UNDEFINED_ON_KEYS", "TARGET_NOT_FINITE", "DIVERGED", "TOO_FEW_KEYS",
                              "NOT_SCORED_ON_SELECTION", "NOT_CHOSEN", "NOT_FITTED", "FINAL_NOT_CHOSEN"),
-                     "search": ("TARGET_NOT_FINITE", "NO_SUCCESSFUL_TRIAL")}
+                     "search": ("TARGET_NOT_FINITE", "NO_SUCCESSFUL_TRIAL"),
+                     "apply": ("NOBODY_NESTED_CV", "NOBODY_DESCRIPTIVE", "NOBODY_UNSAID", "NOBODY_SPLIT_UNREADABLE",
+                               "NOBODY_SPLIT_DIFFERS", "NOBODY_UNLABELLED", "NOBODY_RECORD_UNREADABLE",
+                               "NOBODY_NONE_LABELLED")}
 
 
 def test_each_reason_the_page_says_is_the_librarys_own_constant():
@@ -1032,11 +1298,13 @@ def test_each_reason_the_page_says_is_the_librarys_own_constant():
 def test_every_reason_is_said_in_the_pages_words():
     inner = rv.REASON_TEMPLATES["fit.TARGET_UNDEFINED_ON_KEYS"].format(target="silhouette")
     fields = {"target": "silhouette", "value": None, "key": "gaussian_mixture", "n": 2, "what": "the select part",
-              "k": 3, "reason": inner, "reasons": f"{inner}; {inner}", "rounds": "0 and 2", "path": "runs/s-0"}
+              "k": 3, "reason": inner, "reasons": f"{inner}; {inner}", "rounds": "0 and 2", "path": "runs/s-0",
+              "protocol": "single_split", "role": "fit", "split": "my_split", "error": "no split file"}
     for key, template in rv.REASON_TEMPLATES.items():
         said = rv.reason_words(template.format(**fields))
         assert said != template.format(**fields), key
-        for word in ("'", "rung", "keys", "selection data", "outer round", "gaussian_mixture", "runs/", "{"):
+        for word in ("'", "rung", "keys", "selection data", "outer round", "gaussian_mixture", "runs/", "{",
+                     "nested_cv", "single_split", "descriptive", "kept task", "root"):
             assert word not in said, (key, word, said)
     assert rv.reason_words(rv.REASON_TEMPLATES["fit.NOT_CHOSEN"].format(**fields)) == (
         "none of the 2 settings it tried could be scored: it put these people all in one cluster, or each in a "
@@ -1044,6 +1312,34 @@ def test_every_reason_is_said_in_the_pages_words():
     assert rv.reason_words(rv.REASON_TEMPLATES["fit.TARGET_NOT_FINITE"].format(**fields)) == "it gives no silhouette"
     assert rv.reason_words("something new happened") == "something new happened"  # unknown: as recorded
     assert "sessions" in rv.reason_words(rv.REASON_TEMPLATES["fit.TOO_FEW_KEYS"].format(**fields), level="session")
+
+
+def test_an_experiment_applying_kept_models_says_whom_each_was_scored_on():
+    """From the record's ``scored_on`` alone: the evaluation set of the experiment a model was kept from, with the
+    count; everyone labelled, an external check; nobody, and why in the page's words; nothing for any other
+    experiment. The words for how each was scored are the library's own (``models.apply``)."""
+    from riseup.models import apply as apply_mod
+
+    assert (rv.APPLY_HELD_OUT, rv.APPLY_EXTERNAL_CHECK) == (apply_mod.HELD_OUT, apply_mod.EXTERNAL_CHECK)
+    record = {"scored_on": {
+        "own": {"labelled": True, "same_cohort": True, "scoring": "held_out", "n_people_scored": 12, "reason": None},
+        "elsewhere": {"labelled": True, "same_cohort": False, "scoring": "external_check", "n_people_scored": 1,
+                      "reason": None},
+        "final": {"labelled": True, "same_cohort": True, "scoring": None, "n_people_scored": None,
+                  "reason": apply_mod.NOBODY_NESTED_CV},
+        "split": {"labelled": True, "same_cohort": True, "scoring": None, "n_people_scored": None,
+                  "reason": apply_mod.NOBODY_SPLIT_DIFFERS.format(split="my_split")}}}
+    own, elsewhere, final, split = rv.applied_scoring_words(record, names={"own": "Gradient boosting"})
+    assert own == ("**Gradient boosting** was kept on this dataset, so it is scored on the evaluation set of the "
+                   "experiment it was kept from only (12 people): the people that experiment never fitted or chose on. "
+                   "Everyone else here gets its predictions but no score.")
+    assert elsewhere == ("**elsewhere** was kept on another dataset, so it is scored on everyone labelled here "
+                         "(1 person): an external check.")
+    assert final.startswith("**final** is scored on nobody here: its model is the final one of a nested "
+                            "cross-validation") and "nested_cv" not in final
+    assert split == ("**split** is scored on nobody here: the split my_split here holds other people than when its "
+                     "model was kept, so whom it held out for evaluation cannot be told.")
+    assert rv.applied_scoring_words({"spec": {"protocol": "single_split"}}) == []
 
 
 def test_a_model_not_scored_in_some_round_is_read_from_the_record_with_what_follows():
@@ -1165,7 +1461,7 @@ def _tie_record(rounds: list[tuple[int, list[int]]]) -> dict:
 def test_a_tie_at_the_best_score_is_said_with_how_it_was_settled():
     """``models.search.choose`` draws one of the trials tied at the best score with the rung's seed."""
     (one,) = rv.search_words(_tie_record([(0, [1, 2])]))
-    assert one.endswith(" The best score was a tie between 2 settings, exactly equal; the one used was drawn at "
+    assert one.endswith(" The best score was a tie between 2 settings, equal up to rounding; the one used was drawn at "
                         "random with the model's seed, so a rerun draws the same.")
     assert "the next best 0.78" in one
     (none,) = rv.search_words(_tie_record([(0, [2])]))
@@ -1185,6 +1481,61 @@ def test_the_kept_models_cut_off_names_the_group_as_the_page_does():
     # The share counts what the task scores: at the session level, recording sessions (not people).
     kept["decision_rule"]["level"] = "session"
     assert "(the share of *case* among the recording sessions it was fitted on)" in rv.kept_words(kept, positive="case")
+
+
+def test_a_kept_vote_says_how_its_windows_vote_and_the_cut_off_each_is_compared_with():
+    kept = {"learner": {"model": "logreg"}, "provenance": {"split": {"name": "demo_v1"}},
+            "decision_rule": {"level": "participant", "aggregation": "majority_vote",
+                              "threshold": {"policy": "fixed", "value": 0.5}}}
+    assert rv.kept_words(kept, positive="case") == (
+        "Fitted as **logreg**, on the split `demo_v1`; it scores one person by a vote of its windows, each window at "
+        "or above the cut-off voting for *case* and the result being that group when at least half do, deciding at "
+        "0.5 (fixed in the experiment).")
+    assert "voting for the group a high score points to and the result being that group" in rv.kept_words(kept)
+
+
+def _vote_record(level: str = "session", cut: float = 0.3) -> dict:
+    record = _record()
+    record["spec"]["metrics"]["threshold_policy"] = {"policy": "fixed", "value": cut}
+    record["spec"]["level_aggregation"] = {"units": "majority_vote", "blocks": "mean"}
+    record["spec"]["task_spec"]["level"] = level
+    return record
+
+
+def test_under_a_vote_the_cut_off_is_said_as_each_windows_and_every_score_reads_it():
+    """0.3 is compared with each window's probability, a session is counted at a share of one half, and every score
+    reads the cut-off, the AUROC too, as the kept model's sentence says the vote."""
+    words = rv.cutoff_words(_vote_record())
+    assert words == ("**The cut-off**: 0.3, the number the experiment gives, is compared with each window's "
+                     "probability: a window at or above it votes for *unwell*, and a recording session is counted in "
+                     "*unwell* when at least half its windows do. So every score reads it, the AUROC too, which ranks "
+                     "recording sessions by their share of windows voting for *unwell*.")
+    mean = _vote_record()
+    mean["spec"]["level_aggregation"]["units"] = "mean_probability"
+    assert "each window" not in rv.cutoff_words(mean)
+
+
+def test_under_a_vote_no_calibration_curve_is_drawn_and_the_page_says_why():
+    """A session's score under a vote is a share of windows, not a probability: the curve is not drawn, as the Brier
+    score is refused for a vote. Under a mean nothing is said here; the curve's other conditions decide."""
+    words = rv.vote_calibration_words(_vote_record(), "unwell")
+    assert words == rv.VOTE_CALIBRATION_NOT_DRAWN.format(group="*unwell*", unit="recording session")
+    assert "not a probability" in words and "No calibration curve" in words
+    mean = _vote_record()
+    mean["spec"]["level_aggregation"]["units"] = "mean_probability"
+    assert rv.vote_calibration_words(mean, "unwell") is None
+    assert rv.vote_calibration_words({"spec": {"level_aggregation": None}}, "unwell") is None  # a novelty record
+
+
+def test_every_aggregator_a_kept_model_of_groups_or_numbers_carries_has_its_words():
+    """A kept model's sentence never falls back to an aggregator's code name; a clustering's rule is its nearest
+    cluster, said elsewhere."""
+    from riseup.analysis import aggregate
+    from riseup.models import schema
+
+    carried = {name for name, a in aggregate.AGGREGATORS.items() if set(a.kinds) - {schema.CLUSTERING}}
+    assert carried == {"mean_probability", "majority_vote", "mean_value"}
+    assert carried <= set(rv.AGGREGATION_WORDS)
 
 
 # --- a clustering compared with a label file afterwards (a cluster comparison) --------------------------------------

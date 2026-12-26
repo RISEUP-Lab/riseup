@@ -1,150 +1,183 @@
-"""Draw a participant split over a store's cohort, or freeze one a study supplies, under a name.
+"""Choose who models are trained on and who they are judged on: write a split.
 
-A supervised task scores the people of a **frozen split**'s ``pretrain_held_out``
-set, the people held out from pre-training, fold by fold (``riseup.models.tasks``).
-A split reaches ``splits/<name>.parquet`` and its record ``splits/<name>.frozen.json`` one way only, through
-``split_files.freeze_split``, so every split passes one gate and carries one
-record. Three ways in::
+Draws a split from the participants of the folder's canonical tables, balanced
+on a label or on columns of the participants file if you ask, or takes one
+your study drew (--from-file). It is frozen under a name, in splits/, with a
+record of who is in which set, so that every analysis that uses the name uses
+the same people.
 
-    python -m riseup.run.split --data-root data/MINE --name mine_v1 --n-folds 5 --dry-run   # draw parts
-    python -m riseup.run.split --data-root data/MINE --name mine_v1 --n-folds 5 \\
-        --stratify-labelling condition --stratify-column sex --missing sex=stratum   # draw, balanced
-    python -m riseup.run.split --data-root data/MINE --name mine_v1 \\
-        --fractions fit=0.6,select=0.2,evaluate=0.2                                  # task sets, no parts
-    python -m riseup.run.split --data-root data/MINE --name theirs_v1 --from-file theirs.tsv
-    python -m riseup.run.split --data-root data/MINE --name mine_v1 --add-subsets    # task sets from folds
+--n-folds deals the people into folds, for cross-validation. --fractions draws
+one training, one model-selection and one evaluation set. A draw needs one of
+them, or both. Nobody is kept for pre-training a model unless you ask. Start
+with --dry-run: it prints every count, and writes nothing.
 
-Drawing
--------
-The participants are the canonical store's: the ``participant_id`` of the epochs
-shard index (a sharded store; no shard is opened), or of the coverage table (a
-single-file store; that read is priced and refused above the byte budget).
-``splits.draw_split`` puts each in ``pretrain_fit``, ``pretrain_select`` or
-``pretrain_held_out`` by a seeded hash, then deals ``pretrain_held_out`` into *K*
-**parts** (outer folds, ``task_fold``) and cuts its **task sets** (``task_set``:
-an analysis's training, model-selection and evaluation sets), as asked.
+examples:
+  # Five folds, balanced on a label file and on sex; writes nothing.
+  python -m riseup.run.split --data-root my-study --name by_condition --n-folds 5 --stratify-labelling condition --stratify-column sex --dry-run
 
-**A draw names its parts, its fractions, or both**: ``--n-folds K`` (at least 2, any value the cohort
-supports; **no default**) deals *K* parts within one person of each other, and
-``--fractions fit=a,select=b,evaluate=c`` (summing to 1; decimals or ratios
-such as ``1/3``) draws the task sets person by person, within each stratum,
-with the draw's seed + 2 (``splits.draw_subsets``): each task set holds its share
-of every stratum rounded down or up, so its total over ``pretrain_held_out`` can differ from
-N·f by up to the number of strata (each stratum reaches every task set it can). A
-split drawn from fractions alone has no parts, so nothing cross-validates over
-it. Without ``--fractions``,
-the task sets are made from whole parts by the default mapping from 3 parts
-up (part 0 evaluates, part 1 selects, the rest fit; ``--no-subsets`` skips them;
-``--add-subsets`` below chooses another mapping).
+  # A training, a model-selection and an evaluation set.
+  python -m riseup.run.split --data-root my-study --name holdout --fractions fit=0.6,select=0.2,evaluate=0.2
 
-**The other settings have recorded defaults**, printed and written into the
-freeze record, a default marked ``(default)``: ``--pretrain-held-out-fraction 1`` and
-``--pretrain-select-fraction 0`` (everyone in ``pretrain_held_out``: nobody is reserved for
-pre-training, the supervised case; pre-training is a deliberate choice of fractions),
-``--seed 0``, ``--fold-rule dealt`` with parts (part sizes within one person of each other; ``hash`` gives each person
-the part of their own hash, stable as a cohort grows), and
-the default mapping. ``--name`` is required.
-
-**Balancing.** ``--stratify-labelling L``: each person's stratum is the sorted
-set of states they hold in ``labels/L.parquet`` (``unlabelled`` for a person with
-no row), so balancing on states balances any class mapping built from them. A
-value label file (``label_value``, a number per session) holds no states, so it
-is refused here: stratifying on a value is not built.
-``--stratify-column C`` (repeatable): a **per-person** participants column
-(``tables/participants.participant_column``: the same value on
-every row of a person, refused otherwise), categorical as it is (a column read
-as text, with no ``Levels`` and no ``Units``, is refused: list its categories
-under ``Levels``), numeric only with bins: quantiles over the people split
-(``year_of_birth:q3``) or cut points (``year_of_birth:1960,1975,1990``).
-``--missing C=refuse|stratum|exclude``
-says what a missing value does (``refuse`` by default): its own stratum, or the
-person leaves the split (written with an empty ``pretrain_set``, counted). The strata
-are the combinations, dealt to the parts and cut by the fractions. The deal
-holds each combined stratum and each group of the **first** source within one
-person per part; a second or later source is balanced only approximately, so on
-a small cohort balance on at most one column beside a labelling. Each
-source's balance per part, and per task set drawn from fractions, is printed
-after the draw, with a warning for a stratum smaller than *K* or missing from a
-task set (a warning is printed and recorded in the same words, plain ones the
-dashboard shows as they are: *part*, *dataset*, *analysis*).
-**A class that could reach every part and does not is refused**: a candidate
-class is a state of the ``--stratify-labelling`` labelling, and after the deal
-a state with at least *K* holders (at least three, for the task sets drawn from
-fractions) that misses a part (or task set) is refused, named with its holders
-and what it misses (``splits.missed_classes``). A state with fewer holders
-cannot reach every part by construction: it is warned about, since the split
-cannot know whether a task will take it as a class (a task that does is
-refused when its experiment is planned). A stratum (a column's value, a
-combination of sources) is a balancing device, not a class, and is only warned
-about. Without ``--stratify-labelling`` no class is known, so nothing is
-refused here. Dealt
-parts are **not stable when the cohort grows**; a split is frozen once, so this
-matters only when it is drawn again.
-
-The record's ``provenance`` holds every value used: ``strategy``, the seed, the
-membership fractions, *K* and the fold rule (null without parts), each
-balancing source (a labelling with its ``label_source_version``; a column with
-its bins, missing policy and a fingerprint of its values), the excluded count,
-the task sets' source (``subsets``, the mapping from parts; ``fractions``, the
-task sets' fractions), and which values were defaults. No id moves:
-``splits.frozen_split_id`` hashes the membership, never the provenance.
-
-A supplied split
-----------------
-``--from-file PATH`` (tsv, csv or parquet) freezes a split a study drew:
-``participant_id`` and ``pretrain_set`` required, ``task_fold`` and ``task_set``
-optional (checked as a reader checks them), other columns carried. A store
-participant the file does not list is refused, with a count, unless
-``--outside-split`` writes them with an empty ``pretrain_set`` (in no set; counted and
-recorded); a file participant the store does not hold is counted and kept.
-``--matched-sets PATH`` freezes the study's matched sets with it, checked as a
-reader checks them (the file priced like the split's). Provenance
-``{"strategy": "supplied", "source": <file name>, "source_sha256": ...}``, with
-``matched_sets_source`` and ``matched_sets_sha256`` when sets are supplied. The
-file's rows pass the split's gate (``split_files.check_split_frame``) before
-anything else, so a refusal names the file as supplied.
-
-Freezing
---------
-A name already frozen with the same assignment, folds and task sets is left as it
-is (nothing written); with others it is refused unless ``--overwrite``, which
-keeps the previous record beside the new one. A split the package did not freeze
-is refused even with ``--overwrite``. ``--dry-run`` makes every check the real
-run makes (the freeze's included, ``freeze_split(dry_run=True)``) and writes
-nothing, so it refuses what the run would and says when the name is already
-frozen identically. Holds the dataset's run marker while it writes. Prints counts
-only, never an identifier, and every count exactly. A draw, dry or not, adds its
-counts to the run's outcome record (``_entry.report``: the sets, parts and task
-sets, each source's balance per part and per task set drawn from fractions,
-and the warnings, each with its facts in ``warning_facts``), exact, for the
-dashboard's Study design tab, which words them itself; so does a supplied file
-(the sets, parts and task sets as the file gives them, the people listed,
-those put in no set by ``--outside-split`` and those the store does not hold,
-and the warnings with their facts).
-
-Adding task sets
-----------------
-``--add-subsets`` gives a frozen split its **task sets** -- each ``pretrain_held_out``
-participant's part in the holdout: ``task_fit``, ``task_select`` or
-``task_evaluate`` -- made from the outer folds it already has, whole folds only,
-supplied folds included::
-
-    python -m riseup.run.split --data-root data/MINE --name mine_v1 \\
-        --add-subsets fit=0-2,select=3,evaluate=4 --dry-run
-
-``--add-subsets`` alone takes the default mapping (``splits.default_subset_mapping``);
-whichever is used is printed and written into the freeze record. Nothing else
-about the split moves, so adding task sets needs no ``--overwrite``, on a split
-the package did not freeze too (``split_files.add_subsets``). The same task sets
-again write nothing; other task sets, once frozen, are refused on a split the
-package did not freeze or one with matched sets, and need ``--overwrite`` on any
-other. A draw's or a supplied file's
-flags are refused here, ``--n-folds`` and ``--fractions`` among them: a split
-drawn from fractions alone has no parts to make task sets from, and is refused.
-
-Exit codes: 0 done (or already frozen identically, or a dry run), 1 refused,
-2 bad arguments or a refused read, 4 another run is writing this store.
+  # A split your study drew.
+  python -m riseup.run.split --data-root my-study --name theirs --from-file theirs.csv
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Draw a participant split over a store's cohort, or freeze one a study supplies, under a name.
+#
+# A supervised task scores the people of a **frozen split**'s ``pretrain_held_out``
+# set, the people held out from pre-training, fold by fold (``riseup.models.tasks``).
+# A split reaches ``splits/<name>.parquet`` and its record ``splits/<name>.frozen.json`` one way only, through
+# ``split_files.freeze_split``, so every split passes one gate and carries one
+# record. Three ways in::
+#
+#     python -m riseup.run.split --data-root data/MINE --name mine_v1 --n-folds 5 --dry-run   # draw parts
+#     python -m riseup.run.split --data-root data/MINE --name mine_v1 --n-folds 5 \
+#         --stratify-labelling condition --stratify-column sex --missing sex=stratum   # draw, balanced
+#     python -m riseup.run.split --data-root data/MINE --name mine_v1 \
+#         --fractions fit=0.6,select=0.2,evaluate=0.2                                  # task sets, no parts
+#     python -m riseup.run.split --data-root data/MINE --name theirs_v1 --from-file theirs.tsv
+#     python -m riseup.run.split --data-root data/MINE --name mine_v1 --add-subsets    # task sets from folds
+#
+# Drawing
+# -------
+# The participants are the canonical store's: the ``participant_id`` of the epochs
+# shard index (a sharded store; no shard is opened), or of the coverage table (a
+# single-file store; that read is priced and refused above the byte budget).
+# ``splits.draw_split`` puts each in ``pretrain_fit``, ``pretrain_select`` or
+# ``pretrain_held_out`` by a seeded hash, then deals ``pretrain_held_out`` into *K*
+# **parts** (outer folds, ``task_fold``) and cuts its **task sets** (``task_set``:
+# an analysis's training, model-selection and evaluation sets), as asked.
+#
+# **A draw names its parts, its fractions, or both**: ``--n-folds K`` (at least 2, any value the cohort
+# supports; **no default**) deals *K* parts within one person of each other, and
+# ``--fractions fit=a,select=b,evaluate=c`` (summing to 1; decimals or ratios
+# such as ``1/3``) draws the task sets person by person, within each stratum,
+# with the draw's seed + 2 (``splits.draw_subsets``): each task set holds its share
+# of every stratum rounded down or up, so its total over ``pretrain_held_out`` can differ from
+# N·f by up to the number of strata (each stratum reaches every task set it can). A
+# split drawn from fractions alone has no parts, so nothing cross-validates over
+# it. Without ``--fractions``,
+# the task sets are made from whole parts by the default mapping from 3 parts
+# up (part 0 evaluates, part 1 selects, the rest fit; ``--no-subsets`` skips them;
+# ``--add-subsets`` below chooses another mapping).
+#
+# **The other settings have recorded defaults**, printed and written into the
+# freeze record, a default marked ``(default)``: ``--pretrain-held-out-fraction 1`` and
+# ``--pretrain-select-fraction 0`` (everyone in ``pretrain_held_out``: nobody is reserved for
+# pre-training, the supervised case; pre-training is a deliberate choice of fractions),
+# ``--seed 0``, ``--fold-rule dealt`` with parts (part sizes within one person of each other; ``hash`` gives each person
+# the part of their own hash, stable as a cohort grows), and
+# the default mapping. ``--name`` is required.
+#
+# **Balancing.** ``--stratify-labelling L``: each person's stratum is the sorted
+# set of states they hold in ``labels/L.parquet`` (``unlabelled`` for a person with
+# no row), so balancing on states balances any class mapping built from them. A
+# value label file (``label_value``, a number per session) holds no states, so it
+# is refused here: stratifying on a value is not built.
+# ``--stratify-column C`` (repeatable): a **per-person** participants column
+# (``tables/participants.participant_column``: the same value on
+# every row of a person, refused otherwise), categorical as it is (a column read
+# as text, with no ``Levels`` and no ``Units``, is refused: list its categories
+# under ``Levels``), numeric only with bins: quantiles over the people split
+# (``year_of_birth:q3``) or cut points (``year_of_birth:1960,1975,1990``).
+# ``--missing C=refuse|stratum|exclude``
+# says what a missing value does (``refuse`` by default): its own stratum, or the
+# person leaves the split (written with an empty ``pretrain_set``, counted). The strata
+# are the combinations, dealt to the parts and cut by the fractions. The deal
+# holds each combined stratum and each group of the **first** source within one
+# person per part; a second or later source is balanced only approximately, so on
+# a small cohort balance on at most one column beside a labelling. Each
+# source's balance per part, and per task set drawn from fractions, is printed
+# after the draw, with a warning for a stratum smaller than *K* or missing from a
+# task set (a warning is printed and recorded in the same words, plain ones the
+# dashboard shows as they are: *part*, *dataset*, *analysis*).
+# **A class that could reach every part and does not is refused**: a candidate
+# class is a state of the ``--stratify-labelling`` labelling, and after the deal
+# a state with at least *K* holders (at least three, for the task sets drawn from
+# fractions) that misses a part (or task set) is refused, named with its holders
+# and what it misses (``splits.missed_classes``). A state with fewer holders
+# cannot reach every part by construction: it is warned about, since the split
+# cannot know whether a task will take it as a class (a task that does is
+# refused when its experiment is planned). A stratum (a column's value, a
+# combination of sources) is a balancing device, not a class, and is only warned
+# about. Without ``--stratify-labelling`` no class is known, so nothing is
+# refused here. Dealt
+# parts are **not stable when the cohort grows**; a split is frozen once, so this
+# matters only when it is drawn again.
+#
+# The record's ``provenance`` holds every value used: ``strategy``, the seed, the
+# membership fractions, *K* and the fold rule (null without parts), each
+# balancing source (a labelling with its ``label_source_version``; a column with
+# its bins, missing policy and a fingerprint of its values), the excluded count,
+# the task sets' source (``subsets``, the mapping from parts; ``fractions``, the
+# task sets' fractions), and which values were defaults. No id moves:
+# ``splits.frozen_split_id`` hashes the membership, never the provenance.
+#
+# A supplied split
+# ----------------
+# ``--from-file PATH`` (tsv, csv or parquet) freezes a split a study drew:
+# ``participant_id`` required, ``pretrain_set``, ``task_fold`` and ``task_set``
+# optional (checked as a reader checks them), other columns carried. A file
+# without ``pretrain_set`` holds everyone it lists out of pre-training
+# (``split_files.check_split_frame`` adds the column, ``pretrain_held_out`` on
+# every row, and the printout says so), so it freezes to the same split as the
+# file with that column. A store
+# participant the file does not list is refused, with a count, unless
+# ``--outside-split`` writes them with an empty ``pretrain_set`` (in no set; counted and
+# recorded); a file participant the store does not hold is counted and kept.
+# ``--matched-sets PATH`` freezes the study's matched sets with it, checked as a
+# reader checks them (the file priced like the split's). Provenance
+# ``{"strategy": "supplied", "source": <file name>, "source_sha256": ...}``, with
+# ``matched_sets_source`` and ``matched_sets_sha256`` when sets are supplied. The
+# file's rows pass the split's gate (``split_files.check_split_frame``) before
+# anything else, so a refusal names the file as supplied.
+#
+# Freezing
+# --------
+# A name already frozen with the same assignment, folds and task sets is left as it
+# is (nothing written); with others it is refused unless ``--overwrite``, which
+# keeps the previous record beside the new one. A split the package did not freeze
+# is refused even with ``--overwrite``. ``--dry-run`` makes every check the real
+# run makes (the freeze's included, ``freeze_split(dry_run=True)``) and writes
+# nothing, so it refuses what the run would and says when the name is already
+# frozen identically. Holds the dataset's run marker while it writes, and asks
+# whether it could take it before it reads anything, in a dry run too
+# (``run_marker.refuse_if_held``). Prints counts
+# only, never an identifier, and every count exactly. A draw, dry or not, adds its
+# counts to the run's outcome record (``_entry.report``: the sets, parts and task
+# sets, each source's balance per part and per task set drawn from fractions,
+# and the warnings, each with its facts in ``warning_facts``), exact, for the
+# dashboard's Study design tab, which words them itself; so does a supplied file
+# (the sets, parts and task sets as the file gives them, the people listed,
+# those put in no set by ``--outside-split`` and those the store does not hold,
+# and the warnings with their facts).
+#
+# Adding task sets
+# ----------------
+# ``--add-subsets`` gives a frozen split its **task sets** -- each ``pretrain_held_out``
+# participant's part in the holdout: ``task_fit``, ``task_select`` or
+# ``task_evaluate`` -- made from the outer folds it already has, whole folds only,
+# supplied folds included::
+#
+#     python -m riseup.run.split --data-root data/MINE --name mine_v1 \
+#         --add-subsets fit=0-2,select=3,evaluate=4 --dry-run
+#
+# ``--add-subsets`` alone takes the default mapping (``splits.default_subset_mapping``);
+# whichever is used is printed and written into the freeze record. Nothing else
+# about the split moves, so adding task sets needs no ``--overwrite``, on a split
+# the package did not freeze too (``split_files.add_subsets``). The same task sets
+# again write nothing; other task sets, once frozen, are refused on a split the
+# package did not freeze or one with matched sets, and need ``--overwrite`` on any
+# other. A draw's or a supplied file's
+# flags are refused here, ``--n-folds`` and ``--fractions`` among them: a split
+# drawn from fractions alone has no parts to make task sets from, and is refused.
+#
+# Exit codes: 0 done (or already frozen identically, or a dry run), 1 refused,
+# 2 bad arguments or a refused read, 4 another run is writing this store, or a
+# model run is reading the split (a dry run too, and a split already frozen
+# identically).
 
 from __future__ import annotations
 
@@ -172,7 +205,7 @@ def store_participants(root, *, filesystem, byte_budget, force_full_read) -> lis
     Raises
     ------
     ValueError
-        No epochs table; a single-file coverage read over the byte budget.
+        No epochs table; a single-file coverage read over the byte budget (``io.budget.OverBudget``).
     """
     from riseup.preprocessing import schema
     from riseup.preprocessing.io import budget, canonical
@@ -191,7 +224,7 @@ def store_participants(root, *, filesystem, byte_budget, force_full_read) -> lis
             force=force_full_read, budget=byte_budget, root=root,
             hint="the coverage table of a single-file store is read once, for its ids")
         if message is not None:
-            raise ValueError(message)
+            raise budget.OverBudget(message)
         coverage = canonical.read_canonical_tables(
             root, tables=["coverage"], epoch_length_s=length, columns=[schema.PARTICIPANT_ID_COLUMN],
             require_complete=True, filesystem=filesystem, progress=False)["coverage"]
@@ -234,36 +267,46 @@ def strata_from_labelling(rows, participant_ids, *, states: dict[str, list[str]]
             for pid in map(str, participant_ids)}
 
 
+def _refuse_if_held(root, name: str, filesystem) -> None:
+    """Refuse (exit 4) while another run is writing the dataset, or a model run is reading split ``name``: seen before
+    anything is read, in a dry run too, as when the marker is taken to write."""
+    from riseup.preprocessing.io import run_marker
+
+    run_marker.refuse_if_held(root, writes=run_marker.parts(splits=[name]), filesystem=filesystem)
+
+
 def add_subsets(args: argparse.Namespace) -> int:
-    """``--add-subsets``: a frozen split's task sets from its folds, printed, then frozen (module docstring)."""
+    """``--add-subsets``: a frozen split's task sets from its folds, printed, then frozen (the notes at the top of this module)."""
     from riseup.preprocessing.io import budget, run_marker, workbench
     from riseup.preprocessing.outcomes import split_files, splits
 
     try:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    _refuse_if_held(root, args.name, filesystem)
     byte_budget = budget.budget_from_args(args)
 
     def count(n: int) -> str:
         return f"{n:,}"
 
     try:
-        frozen = split_files.read_frozen_split(root, args.name, filesystem=filesystem, byte_budget=byte_budget)
+        frozen = split_files.read_frozen_split(root, args.name, filesystem=filesystem, byte_budget=byte_budget,
+                                               force_full_read=args.force_full_read)
         n_folds = int(frozen.task_folds.max()) + 1 if splits.TASK_FOLD_COLUMN in frozen.frame.columns else 0
         # A split without folds is refused by subsets_from_frozen_folds, with the reason, whatever the mapping.
         mapping = splits.parse_subset_mapping(args.add_subsets, n_folds) if args.add_subsets and n_folds else None
         frame, used = split_files.subsets_from_frozen_folds(frozen, mapping, replace=args.overwrite)
     except (FileNotFoundError, ValueError) as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
 
     held_out = frame.loc[splits.in_set(frame, splits.PRETRAIN_HELD_OUT)]
-    print(f"store root   : {root}")
-    print(f"split        : {args.name}, frozen, {n_folds} outer folds over {count(len(held_out))} participants held "
+    print(f"dataset folder : {root}")
+    print(f"split          : {args.name}, frozen, {n_folds} outer folds over {count(len(held_out))} participants held "
           "out from pre-training")
-    print(f"task sets    : from whole folds, {splits.format_subset_mapping(used)}"
+    print(f"task sets      : from whole folds, {splits.format_subset_mapping(used)}"
           + ("  (the default mapping)" if mapping is None else ""))
     for name in splits.TASK_SETS:
         folds = f"fold{'s' if len(used[name]) > 1 else ''} " + ", ".join(str(f) for f in used[name])
@@ -274,9 +317,9 @@ def add_subsets(args: argparse.Namespace) -> int:
     if args.dry_run:
         try:  # every check the real run makes, nothing written: a dry run refuses what it would
             split_files.add_subsets(root, args.name, used, filesystem=filesystem, byte_budget=byte_budget,
-                                    overwrite=args.overwrite, dry_run=True)
+                                    force_full_read=args.force_full_read, overwrite=args.overwrite, dry_run=True)
         except ValueError as error:
-            print(f"REFUSED: {error}", file=sys.stderr)
+            print(_entry.refusal_words(error), file=sys.stderr)
             return 1
         print(f"\n--dry-run: nothing written. Re-run without it to add these task sets to splits/{args.name}.parquet "
               "and its freeze record.")
@@ -285,17 +328,18 @@ def add_subsets(args: argparse.Namespace) -> int:
         print(f"\nsplit {args.name!r} already holds these task sets ({new_hash}), frozen: nothing written")
         record = frozen.record
     else:
-        with run_marker.hold(root, command=_entry.command_line("split"), filesystem=filesystem):
+        with run_marker.hold(root, command=_entry.command_line("split"), filesystem=filesystem,
+                             writes=run_marker.parts(splits=[args.name])):
             try:
                 record = split_files.add_subsets(root, args.name, used, filesystem=filesystem, byte_budget=byte_budget,
-                                                 overwrite=args.overwrite)
+                                                 force_full_read=args.force_full_read, overwrite=args.overwrite)
             except ValueError as error:
-                print(f"REFUSED: {error}", file=sys.stderr)
+                print(_entry.refusal_words(error), file=sys.stderr)
                 return 1
         where = split_files.record_file_in_force(root, args.name, filesystem=filesystem)
         print(f"\nsplit {args.name!r}: task sets {record[split_files.SUBSET_RECORD_KEY]} frozen beside assignment "
               f"{record['assignment_hash']} and folds {record.get(split_files.FOLD_RECORD_KEY)}")
-        print(f"record       : splits/{where} (the previous record kept beside it)")
+        print(f"record         : splits/{where} (the previous record kept beside it)")
     _entry.report(split=args.name, assignment_hash=record["assignment_hash"],
                   fold_assignment_hash=record.get(split_files.FOLD_RECORD_KEY),
                   subset_assignment_hash=record.get(split_files.SUBSET_RECORD_KEY),
@@ -340,7 +384,7 @@ def _balance_record(frame, sources, *, column, cells) -> list[dict]:
 
 
 def draw(args: argparse.Namespace) -> int:
-    """Draw a split over the store's participants, balanced as asked, and freeze it (module docstring)."""
+    """Draw a split over the store's participants, balanced as asked, and freeze it (the notes at the top of this module)."""
     import pandas as pd
 
     from riseup.preprocessing import schema
@@ -351,8 +395,9 @@ def draw(args: argparse.Namespace) -> int:
     try:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    _refuse_if_held(root, args.name, filesystem)
     byte_budget = budget.budget_from_args(args)
     count = _count
 
@@ -360,7 +405,7 @@ def draw(args: argparse.Namespace) -> int:
         ids = store_participants(root, filesystem=filesystem, byte_budget=byte_budget,
                                  force_full_read=args.force_full_read)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 2
 
     sources: list[tuple[str, pd.Series]] = []
@@ -373,7 +418,7 @@ def draw(args: argparse.Namespace) -> int:
             labelling = labels.read_labelling(root, args.stratify_labelling, filesystem=filesystem,
                                               byte_budget=byte_budget, force_full_read=args.force_full_read)
         except (FileNotFoundError, ValueError) as error:
-            print(f"REFUSED: the labelling to stratify on cannot be read: {error}", file=sys.stderr)
+            print(_entry.refusal_words(error, lead="the labelling to stratify on cannot be read: "), file=sys.stderr)
             return 2
         if labelling.kind != "state":
             print(f"REFUSED: labels/{args.stratify_labelling}.parquet is a {labelling.kind} label file (a number per "
@@ -431,42 +476,42 @@ def draw(args: argparse.Namespace) -> int:
             excluded=excluded, strata=None if strata is None else {str(k): str(v) for k, v in strata.dropna().items()},
             classes=classes)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
 
     def mark(name: str) -> str:
         return " (default)" if name in args.defaults else ""
 
     held_out = frame.loc[splits.in_set(frame, splits.PRETRAIN_HELD_OUT)]
-    print(f"store root   : {root}")
-    print(f"participants : {count(len(ids))}" + (f", {count(len(excluded))} excluded by a missing value "
+    print(f"dataset folder : {root}")
+    print(f"participants   : {count(len(ids))}" + (f", {count(len(excluded))} excluded by a missing value "
                                                   "(in no set)" if excluded else ""))
-    print(f"draw         : seed {args.seed}{mark('seed')}, held-out fraction {args.pretrain_held_out_fraction:g}"
+    print(f"draw           : seed {args.seed}{mark('seed')}, held-out fraction {args.pretrain_held_out_fraction:g}"
           f"{mark('pretrain_held_out_fraction')}, pre-training selection fraction {args.pretrain_select_fraction:g}"
           f"{mark('pretrain_select_fraction')}")
     for name in splits.PRETRAIN_SETS:
         print(f"  {name:<17}: {count(int(splits.in_set(frame, name).sum()))}")
     if args.n_folds is not None:
         folds = frame[splits.TASK_FOLD_COLUMN].value_counts().sort_index()
-        print(f"outer folds  : {args.n_folds} over the held-out participants, {args.fold_rule}{mark('fold_rule')} ("
+        print(f"outer folds    : {args.n_folds} over the held-out participants, {args.fold_rule}{mark('fold_rule')} ("
               + ", ".join(f"fold {int(k)}: {count(int(n))}" for k, n in folds.items()) + ")")
     else:
-        print("outer folds  : none (no --n-folds: the task sets are drawn from fractions alone, so nothing "
+        print("outer folds    : none (no --n-folds: the task sets are drawn from fractions alone, so nothing "
               "cross-validates over parts)")
     if fractions is not None:
-        print(f"task sets    : drawn from fractions {splits.format_fractions(fractions)}, person by person"
+        print(f"task sets      : drawn from fractions {splits.format_fractions(fractions)}, person by person"
               + (" within each stratum" if sources else "") + f" (seed {args.seed} + 2)")
         for name in splits.TASK_SETS:
             print(f"  {name:<14}: {int((held_out[splits.TASK_SET_COLUMN] == name).sum())} participants")
     elif mapping is not None:
-        print(f"task sets    : {splits.format_subset_mapping(mapping)} (the default mapping)"
+        print(f"task sets      : {splits.format_subset_mapping(mapping)} (the default mapping)"
               f"{mark('subsets')}")
     else:
-        print("task sets    : none" + (" (--no-subsets)" if args.no_subsets else
+        print("task sets      : none" + (" (--no-subsets)" if args.no_subsets else
                                         " (made from whole folds, they need 3 folds or more)"))
     # Every value the record holds for each balancing source, printed.
     for i, record in enumerate(balanced_on):
-        lead = "balancing    : " if i == 0 else " " * 15
+        lead = "balancing      : " if i == 0 else " " * len("balancing      : ")
         if "labelling" in record:
             print(f"{lead}labels/{record['labelling']}.parquet, label_source_version {record['label_source_version']}")
             continue
@@ -580,7 +625,7 @@ def _dry_freeze(args, root, filesystem, frame, provenance, *, subsets_from, matc
                                           overwrite=args.overwrite, subsets_from=subsets_from,
                                           matched_sets=matched_sets, dry_run=True, report=done)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
     if done.get("unchanged"):
         print(f"\n--dry-run: split {args.name!r} is already frozen with this assignment ({record['assignment_hash']}), "
@@ -600,7 +645,8 @@ def _freeze(args, root, filesystem, frame, provenance, *, subsets_from, matched_
                              overwrite=args.overwrite, subsets_from=subsets_from, matched_sets=matched_sets,
                              dry_run=True)
     done: dict = {}
-    with run_marker.hold(root, command=_entry.command_line("split"), filesystem=filesystem):
+    with run_marker.hold(root, command=_entry.command_line("split"), filesystem=filesystem,
+                         writes=run_marker.parts(splits=[args.name])):
         record = split_files.freeze_split(root, args.name, frame, provenance=provenance, filesystem=filesystem,
                                           overwrite=args.overwrite, subsets_from=subsets_from,
                                           matched_sets=matched_sets, report=done)
@@ -614,7 +660,7 @@ def _freeze(args, root, filesystem, frame, provenance, *, subsets_from, matched_
                  if record.get(split_files.SUBSET_RECORD_KEY) else "")
               + (f", matched sets {record[split_files.MATCHING_RECORD_KEY]}"
                  if record.get(split_files.MATCHING_RECORD_KEY) else ""))
-        print(f"record       : splits/{split_files.frozen_record_file(args.name)}")
+        print(f"record         : splits/{split_files.frozen_record_file(args.name)}")
     _entry.report(split=args.name, assignment_hash=record["assignment_hash"],
                   fold_assignment_hash=record.get(split_files.FOLD_RECORD_KEY),
                   subset_assignment_hash=record.get(split_files.SUBSET_RECORD_KEY))
@@ -647,7 +693,7 @@ def _read_table(path: str):
 
 
 def supply(args: argparse.Namespace) -> int:
-    """``--from-file``: freeze a split a study supplies, with its matched sets when given (module docstring)."""
+    """``--from-file``: freeze a split a study supplies, with its matched sets when given (the notes at the top of this module)."""
     import hashlib
     import pathlib
 
@@ -660,8 +706,9 @@ def supply(args: argparse.Namespace) -> int:
     try:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    _refuse_if_held(root, args.name, filesystem)
     byte_budget = budget.budget_from_args(args)
     count = _count
     source = pathlib.Path(args.from_file)
@@ -687,23 +734,23 @@ def supply(args: argparse.Namespace) -> int:
         ids = store_participants(root, filesystem=filesystem, byte_budget=byte_budget,
                                  force_full_read=args.force_full_read)
     except (OSError, ValueError) as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 2
     try:  # a file in names RISE UP does not read is refused with their map before anything else is said of it
         split_files.refuse_old_names(frame, source.name)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
-    missing = [c for c in ("participant_id", splits.PRETRAIN_SET_COLUMN) if c not in frame.columns]
-    if missing:
-        print(f"REFUSED: {source.name} lacks the column(s) {missing}: a supplied split names each participant's "
-              f"pre-training set in {splits.PRETRAIN_SET_COLUMN} ({', '.join(splits.PRETRAIN_SETS)}, or empty for "
-              "none)", file=sys.stderr)
+    if "participant_id" not in frame.columns:
+        print(f"REFUSED: {source.name} lacks the column(s) ['participant_id']: a supplied split has one row per "
+              "participant, named in participant_id", file=sys.stderr)
         return 1
+    # A file without the column holds everyone it lists out of pre-training (the gate adds it so): said, never silent.
+    pretrain_set_given = splits.PRETRAIN_SET_COLUMN in frame.columns
     try:  # the split's gate, naming the user's file rather than the one it would be written to
         frame = split_files.check_split_frame(frame, where=source.name)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
     listed = set(frame["participant_id"].astype(str))
     outside = sorted(set(ids) - listed)
@@ -719,24 +766,27 @@ def supply(args: argparse.Namespace) -> int:
                              splits.PRETRAIN_SET_COLUMN: pd.array([pd.NA] * len(outside), dtype=schema.ID_DTYPE)})
         frame = pd.concat([frame, rows], ignore_index=True)
     frame = frame.sort_values("participant_id", kind="stable").reset_index(drop=True)
-    print(f"store root   : {root}")
-    print(f"supplied     : {source.name}, {count(len(listed))} participant(s) listed"
+    print(f"dataset folder : {root}")
+    print(f"supplied       : {source.name}, {count(len(listed))} participant(s) listed"
           + (f"; {count(len(beyond))} not in the store (kept, read by no task)" if beyond else ""))
+    if not pretrain_set_given:
+        print(f"{splits.PRETRAIN_SET_COLUMN:<15}: not in {source.name}, so everyone it lists is held out from "
+              "pre-training")
     if outside:
-        print(f"outside      : {count(len(outside))} store participant(s) the file does not list, written in no set "
+        print(f"outside        : {count(len(outside))} store participant(s) the file does not list, written in no set "
               "(--outside-split)")
     for name in splits.PRETRAIN_SETS:
         print(f"  {name:<17}: {count(int(splits.in_set(frame, name).sum()))}")
     if splits.TASK_FOLD_COLUMN in frame.columns:
         folds = frame[splits.TASK_FOLD_COLUMN].dropna().astype(int).value_counts().sort_index()
-        print("outer folds  : " + ", ".join(f"fold {int(k)}: {count(int(n))}" for k, n in folds.items()))
+        print("outer folds    : " + ", ".join(f"fold {int(k)}: {count(int(n))}" for k, n in folds.items()))
     if splits.TASK_SET_COLUMN in frame.columns:
         held = frame[splits.TASK_SET_COLUMN].dropna().value_counts()
-        print("task sets    : " + ", ".join(f"{k}: {count(int(held.get(k, 0)))}" for k in splits.TASK_SETS)
+        print("task sets      : " + ", ".join(f"{k}: {count(int(held.get(k, 0)))}" for k in splits.TASK_SETS)
               + " (supplied)")
     if matched is not None:
         n_sets = int(matched["set_id"].nunique()) if "set_id" in matched else 0
-        print(f"matched sets : {args.matched_sets}, {count(n_sets)} set(s) (supplied)")
+        print(f"matched sets   : {args.matched_sets}, {count(n_sets)} set(s) (supplied)")
     warned: list[str] = []
     warned_facts: list[dict] = []
     if beyond:
@@ -782,11 +832,14 @@ def supply(args: argparse.Namespace) -> int:
     try:
         return _freeze(args, root, filesystem, frame, provenance, subsets_from=None, matched_sets=matched)
     except ValueError as error:
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
 
 
 def run(args: argparse.Namespace) -> int:
+    missing = _entry.refuse_missing_folder(args.data_root)
+    if missing is not None:
+        return missing
     if args.add_subsets is not None:
         return add_subsets(args)
     if args.from_file is not None:
@@ -794,7 +847,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         return draw(args)
     except ValueError as error:  # freeze_split's refusals
-        print(f"REFUSED: {error}", file=sys.stderr)
+        print(_entry.refusal_words(error), file=sys.stderr)
         return 1
 
 
@@ -809,73 +862,75 @@ def build_parser() -> argparse.ArgumentParser:
     from riseup.preprocessing.io import budget
     from riseup.preprocessing.outcomes import splits
 
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-root", required=True, type=_entry.dataset_root, help="Store root, local or gs://.")
-    parser.add_argument("--name", required=True, help="The split's name: splits/<name>.parquet.")
+    parser = argparse.ArgumentParser(description=_entry.help_description(__doc__, "split"),
+                                     formatter_class=_entry.CommandHelpFormatter)
+    parser.add_argument("--data-root", required=True, type=_entry.dataset_root,
+                        help="The dataset folder: a local path or a gs:// address.")
+    parser.add_argument("--name", required=True, metavar="NAME",
+                        help="The split's name: it is written as splits/NAME.parquet.")
     draw_group = parser.add_argument_group(
-        "drawing: --n-folds, --fractions or both (neither has a default; every other default is recorded, and "
-        "printed '(default)')")
-    draw_group.add_argument("--pretrain-held-out-fraction", type=float, default=None,
-                            help=f"Share of all participants held out from pre-training (pretrain_held_out: the "
-                                 "people the task sets and parts are cut from), in (0, 1]. Default "
-                                 f"{DRAW_DEFAULTS['pretrain_held_out_fraction']:g}: everyone, so nobody is reserved "
-                                 "for pre-training.")
-    draw_group.add_argument("--pretrain-select-fraction", type=float, default=None,
-                            help="Share of all participants in pre-training's selection set (pretrain_select), in "
-                                 "[0, 1); the rest is the pre-training set (pretrain_fit). Default "
-                                 f"{DRAW_DEFAULTS['pretrain_select_fraction']:g}.")
+        "drawing a split", "Give --n-folds, --fractions or both. Every setting used is recorded with\n"
+                           "the split, the defaults included.")
+    draw_group.add_argument("--pretrain-held-out-fraction", type=float, default=None, metavar="F",
+                            help="The share of all participants held out from pre-training, above 0 and at most 1: "
+                                 "the people the folds and the analysis's sets are made of "
+                                 f"(default: {DRAW_DEFAULTS['pretrain_held_out_fraction']:g}, everyone, so nobody is "
+                                 "kept for pre-training a model).")
+    draw_group.add_argument("--pretrain-select-fraction", type=float, default=None, metavar="F",
+                            help="The share of all participants in pre-training's model-selection set, at least 0 "
+                                 "and below 1; the rest is pre-training's training set "
+                                 f"(default: {DRAW_DEFAULTS['pretrain_select_fraction']:g}).")
     draw_group.add_argument("--n-folds", type=int, default=None, metavar="K",
-                            help="Deal the participants held out from pre-training into K parts (outer folds, "
-                                 "task_fold), at least 2; no default. A state of "
-                                 "--stratify-labelling with K holders or more missing from a part is refused; one with "
-                                 "fewer, and a smaller stratum, are warned.")
+                            help="Deal the people held out from pre-training into K folds, at least 2. A draw that "
+                                 "leaves a category of --stratify-labelling out of a fold is refused when K people "
+                                 "or more hold it, and only warned about when fewer do.")
     draw_group.add_argument("--fractions", default=None, metavar="FRACTIONS",
-                            help="Draw the task sets (task_set) person by person from fractions of the participants "
-                                 "held out from pre-training, within each stratum: "
-                                 "fit=a,select=b,evaluate=c, summing to 1 (decimals, or ratios such as 1/3). Alone, "
-                                 "the split has no parts; with --n-folds the parts are dealt too and the task sets do "
-                                 "not follow them.")
+                            help="Draw one training, one model-selection and one evaluation set from the people held "
+                                 "out from pre-training, balanced as asked: fit=a,select=b,evaluate=c, each above 0, "
+                                 "summing to 1 (decimals, or ratios such as 1/3). Alone, the split has no folds; with "
+                                 "--n-folds it has both, and the sets do not follow the folds.")
     draw_group.add_argument("--seed", type=int, default=None,
-                            help=f"Seeds membership; the parts use seed + 1, the task sets from fractions seed + 2. "
-                                 f"Default {DRAW_DEFAULTS['seed']}.")
+                            help="The whole number that fixes the draw: the folds use the seed plus 1, and the sets "
+                                 f"from fractions the seed plus 2 (default: {DRAW_DEFAULTS['seed']}).")
     draw_group.add_argument("--fold-rule", choices=list(splits.FOLD_RULES), default=None,
-                            help="With --n-folds. dealt: part sizes within one person of each other, balanced on the "
-                                 "strata; hash: each person the part of their own hash, stable as the cohort grows. "
-                                 f"Default {DRAW_DEFAULTS['fold_rule']}.")
+                            help="With --n-folds. dealt: folds within one person of each other in size, and "
+                                 "balanced. hash: each person's fold from a number of their own, kept as people are "
+                                 f"added (default: {DRAW_DEFAULTS['fold_rule']}).")
     draw_group.add_argument("--stratify-labelling", default=None, metavar="L",
-                            help="Balance the folds on labels/L.parquet: each person's stratum is their set of states. "
-                                 "The first source given (this one, then each --stratify-column in order) is held "
-                                 "within one person per part, a later one only approximately: on a small cohort, at "
-                                 "most one column beside a labelling.")
+                            help="Balance on the categories each person holds in labels/L.parquet. The first thing "
+                                 "balanced on (this one, then each --stratify-column in order) is held within one "
+                                 "person per fold, a later one only roughly: in a small study, balance on at most one "
+                                 "column beside a label file.")
     draw_group.add_argument("--stratify-column", action="append", default=[], metavar="C[:BINS]",
-                            help="Balance on a per-person participants column (repeatable): a categorical one (with "
-                                 "Levels in participants.json; a text column is refused) as it is, a numeric one in "
-                                 "bins: C:q3 (quantiles over the people split) or C:1960,1975,1990 (cut points).")
+                            help="Balance on a column of the participants file with one value per person: categories "
+                                 "as they are, when participants.json lists them under Levels, and numbers in bins, "
+                                 "C:q3 for three of about equal size or C:1960,1975,1990 for cut points. Give it "
+                                 "again for more columns.")
     draw_group.add_argument("--missing", action="append", default=[], metavar="C=POLICY",
-                            help=f"What a missing value of a balancing column does: "
-                                 f"{'|'.join(splits.MISSING_POLICIES)} ({splits.DEFAULT_MISSING_POLICY} when not "
-                                 "given).")
+                            help="What a missing value of the balancing column C does: refuse stops the draw, stratum "
+                                 "makes a group of its own, exclude leaves the person out of the split (default: "
+                                 f"{splits.DEFAULT_MISSING_POLICY}).")
     draw_group.add_argument("--no-subsets", action="store_true",
-                            help="Without --fractions: freeze no task sets (by default they are made from whole "
-                                 "parts, 3 or more).")
+                            help="Without --fractions: make no training, model-selection and evaluation sets. By "
+                                 "default, from 3 folds up, they are made of whole folds.")
     supplied = parser.add_argument_group("a supplied split")
     supplied.add_argument("--from-file", default=None, metavar="PATH",
-                          help="Freeze this file (tsv, csv or parquet: participant_id, pretrain_set; optionally "
-                               "task_fold, task_set) instead of drawing.")
+                          help="Freeze this tsv, csv or parquet file instead of drawing. It holds participant_id, "
+                               "and optionally pretrain_set, task_fold and task_set; without pretrain_set, everyone "
+                               "it lists is held out from pre-training.")
     supplied.add_argument("--outside-split", action="store_true",
-                          help="With --from-file: write the store participants the file does not list in no set.")
+                          help="With --from-file: write the participants of the canonical tables that the file does "
+                               "not list in no set. Without it they are a reason to refuse.")
     supplied.add_argument("--matched-sets", default=None, metavar="PATH",
                           help="With --from-file: the study's matched sets, frozen with the split.")
     parser.add_argument("--add-subsets", nargs="?", const="", default=None, metavar="MAPPING",
-                        help="Instead of drawing: give the frozen split <name> its task sets, made from its outer "
-                             "folds, e.g. fit=2-4,select=1,evaluate=0; alone, the default (fold 0 evaluates, fold 1 "
-                             "selects, the rest fit). The mapping used is printed and recorded.")
+                        help="Instead of drawing: give the frozen split NAME its training, model-selection and "
+                             "evaluation sets, made of its folds, such as fit=2-4,select=1,evaluate=0. Without a "
+                             "mapping, fold 0 evaluates, fold 1 selects and the rest train.")
     parser.add_argument("--overwrite", action="store_true",
-                        help="Replace a split frozen under this name with another assignment "
-                             "(the previous record is kept).")
+                        help="Replace a split frozen under this name; its previous record is kept.")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Draw (or check) and print counts, making every check the real run makes, the freeze's "
-                             "included; write nothing.")
+                        help="Draw or check the split as a real run does, print every count, and write nothing.")
     budget.add_budget_arguments(parser)
     return parser
 

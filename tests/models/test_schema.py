@@ -639,3 +639,19 @@ def test_a_replicate_rungs_name_has_one_definition():
     spelled = [n.lineno for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Constant)
                and isinstance(n.value, str) and n.value.startswith("@seed")]
     assert not spelled, f"models/experiment.py spells the replicate suffix at lines {spelled}"
+
+
+def test_two_scores_tie_within_the_tolerance_absolutely_or_relative_to_their_size():
+    """One rule for a search's tie, the overall choice and a permutation draw reaching the real score: 1e-12, absolute
+    near 0 (where every bounded score lies), relative for a loss with no bound, elementwise over arrays."""
+    import numpy as np
+
+    assert schema.SCORE_TIE_TOLERANCE == 1e-12
+    assert bool(schema.scores_tie(0.5833333333333333, 0.5833333333333334))
+    assert bool(schema.scores_tie(0.0, 1e-13)) and not bool(schema.scores_tie(0.0, 1e-11))
+    assert bool(schema.scores_tie(1e6, 1e6 + 1e-10)) and not bool(schema.scores_tie(1e6, 1e6 + 1e-4))
+    assert bool(schema.scores_tie(float("inf"), float("inf"))) and not bool(schema.scores_tie(float("nan"), 0.5))
+    inf = float("inf")
+    assert not bool(schema.scores_tie(inf, 1.0)) and not bool(schema.scores_tie(inf, -inf))  # as math.isclose
+    assert not bool(schema.scores_tie(-inf, -1e300)) and bool(schema.scores_tie(-inf, -inf))
+    assert schema.scores_tie(np.array([0.5, 0.5 + 1e-13, 0.6]), 0.5).tolist() == [True, True, False]

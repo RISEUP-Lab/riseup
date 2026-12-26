@@ -79,7 +79,7 @@ def normalise_serial_suffix(value) -> str | None:
 def _visit_table(participants: pd.DataFrame) -> pd.DataFrame:
     missing = [c for c in VISIT_COLUMNS if c not in participants.columns]
     if missing:
-        raise ValueError(f"participants file lacks the visit columns {missing}")
+        raise ValueError(f"participants file lacks the visit columns {', '.join(missing)}")
     visits = participants.loc[:, list(VISIT_COLUMNS)].copy()
     visits["participant_id"] = visits["participant_id"].astype("string")
     visits["code"] = visits["session_id"].astype("string")

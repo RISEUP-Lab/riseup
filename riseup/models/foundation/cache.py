@@ -29,15 +29,18 @@ The run id is a content hash (``runs.compute_run_id``) of:
   of the same grid;
 - the **channels**, in order, the **epoch length**, the window shape, and,
   for a model that resamples every series to one length (Mantis), that
-  length and the method (``resampled_to``, ``resample``);
+  length and the method (``resampled_to``, ``resample``); for a model whose
+  adapter subtracts a value from each series before it (TimesFM 2.5: each
+  channel's first observed value in the window), the name of that step
+  (``shift``; ``base.Embedder.SHIFTS_BY``);
 - the **per-channel transform** applied before embedding (``normalisation``;
   ``cosinor.TRANSFORMS``: ``raw``, ``log1p``, ``log_mg_plus_1``). 🛑 No
   per-channel standardisation. Whether an embedder rescales each series by its
   own mean and spread is declared by its adapter (``base.Embedder.RESCALES_INPUT``,
-  from the model's code): Chronos-2 and MOMENT do, so a fixed affine
-  standardisation would change nothing for them; MantisV2 does not (it also
-  reads each patch's raw level and spread), and raw input is its reference
-  usage. A non-linear transform does change the input, so it is a required
+  from the model's code): Chronos-2, MOMENT and TimesFM do, so a fixed affine
+  standardisation would change nothing for them; MantisV2 and Chronos-3 do not
+  (they also read the raw level and spread: each patch's for MantisV2, each
+  series' for Chronos-3), and raw input is their reference usage. A non-linear transform does change the input, so it is a required
   setting with no default;
 - for an embedder that declares a **fitted input step**
   (``base.Embedder.FITTED_INPUT``: PAT's per-minute z-score across people),
@@ -46,12 +49,26 @@ The run id is a content hash (``runs.compute_run_id``) of:
   (``foundation/standardise.py``). Such a run is tied to one job's fit people
   (``models.experiment._job_fit_people``); every other run keeps
   ``"standardisation": "none"``, so its id never moved;
-- the cohort and the canonical build read.
+- the cohort and the canonical build read (a build that never recorded itself as finished under
+  ``unfinished_build_id``: ``runs.read_build``).
 
 Same spec, same directory: :func:`compute` on a complete run returns it
 untouched (a cache hit), resumes a crashed one at the part it died on, and
 refuses a live one; ``overwrite`` clears a complete or half-finished run and
 computes it again.
+
+What is recorded and not hashed
+-------------------------------
+Beside the code and package versions every run's manifest records
+(``runs.start_manifest``), an embedding run records the versions of the
+libraries that compute its numbers (``catalogue.LIBRARIES``, by distribution
+name, added to ``packages``; one not installed is left out, as every recorded
+package is), so a cached run reused under another release of one of them says
+so (``runs.version_drift``); and where its checkpoint came from
+(``weights``: ``foundation.weights.provenance``), unverified for a folder
+given by hand, and kept unverified by a resume of a run that began with one.
+Neither is in the id: the same spec is the same run, whichever copy of the
+pinned commit computed it.
 
 No torch until a window is embedded
 -----------------------------------
@@ -108,9 +125,9 @@ import numpy as np
 import pandas as pd
 
 from riseup.models import schema
-from riseup.models.foundation import base, catalogue, standardise
+from riseup.models.foundation import base, catalogue, standardise, weights
 from riseup.models.io import runs
-from riseup.preprocessing.io import budget, canonical, paths, run_marker
+from riseup.preprocessing.io import budget, paths, run_marker
 from riseup.preprocessing.windowing import dense
 from riseup.preprocessing.windowing.features.circadian import cosinor
 
@@ -363,6 +380,7 @@ def plan(
             raise base.EmbedderError(f"{embedder}: no fitter for the input step {model.FITTED_INPUT!r}")
         standardisation = {"method": standardise.METHOD, "weighting": standardise.WEIGHTING,
                            "fitted_on": runs.people_fingerprint(people)}
+    build = runs.read_build(root, filesystem=filesystem)
     spec = runs.RunSpec(
         verb="predict",
         model={"key": embedder, **model.params()},
@@ -376,10 +394,16 @@ def plan(
             # A model reading one fixed length (Mantis): the length and the method, so a change of either moves the id.
             **({"resampled_to": model.RESAMPLES_TO, "resample": model.RESAMPLE_METHOD}
                if model.RESAMPLES_TO is not None else {}),
+            # A model whose adapter shifts each series first (TimesFM 2.5): the shift, so a vector made without it is
+            # never read as one made with it. Absent for every other model, whose id does not move.
+            **({"shift": model.SHIFTS_BY} if model.SHIFTS_BY is not None else {}),
         },
         normalisation={"transforms": transforms, "standardisation": standardisation},
         cohort=cohort,
-        canonical_build_id=canonical.complete_build_id(root, filesystem=filesystem),
+        # The build read: a finished one's id, or, for one that never recorded itself as finished, its id under a field
+        # of its own, so an embedding run on a finished build keeps its id (runs.read_build).
+        canonical_build_id=build.canonical_build_id,
+        unfinished_build_id=build.unfinished_build_id,
         source={
             "output_kind": "embedding",
             "weights": {"repo_id": model.model_id, "revision": model.revision},
@@ -459,6 +483,13 @@ def _fit_statistics(plan_: EmbeddingPlan, assemble: Assembler, *,
         raise base.EmbedderError(f"{embedder.key}: {error}") from None
 
 
+def _cached(directory: paths.StorePath, filesystem) -> dict:
+    """A complete run read back as it is (``"cached"``), with a warning when it was made under other versions."""
+    manifest = runs.read_manifest(directory, filesystem=filesystem)
+    runs.warn_version_drift(manifest, reused="a cached embedding run")
+    return {**manifest, "run_dir": str(directory), "cached": True}
+
+
 def compute(
     plan_: EmbeddingPlan,
     *,
@@ -498,7 +529,11 @@ def compute(
         ``budget.BYTE_BUDGET_WARN`` (3 GiB). ``force`` lifts it.
     overwrite : bool
         Delete a complete or half-finished run of the same spec and compute
-        it again (a live one is still refused).
+        it again (a live one is still refused). The run is deleted only once
+        this call holds the run marker, after the budget is checked, and
+        only as the directory reads then (``runs.recorded_state``, re-read
+        under the marker; ``runs.clear_run_dir``): a refusal before that
+        point, or another run taking the marker first, leaves it whole.
 
     Returns
     -------
@@ -522,18 +557,11 @@ def compute(
         assemble = functools.partial(_default_assemble, byte_budget=byte_budget, force=force)
     root, filesystem = plan_.root, plan_.filesystem
     directory = runs.run_dir(root, plan_.run_id)
-    state = runs.run_state(directory, filesystem=filesystem)
-    if state == "complete" and not overwrite:
-        manifest = runs.read_manifest(directory, filesystem=filesystem)
-        runs.warn_version_drift(manifest, reused="a cached embedding run")
-        return {**manifest, "run_dir": str(directory), "cached": True}
+    if runs.run_state(directory, filesystem=filesystem) == "complete" and not overwrite:
+        return _cached(directory, filesystem)
     available, reason = catalogue.EMBEDDERS.availability(plan_.embedder.key)
     if not available:
         raise EmbedderUnavailable(catalogue.unavailable_words(plan_.embedder.key, reason))
-    if overwrite and state in ("complete", "resumable"):
-        # A half-finished run is cleared too: --overwrite starts the run again.
-        paths.remove_tree(directory, filesystem)
-        state = "absent"
     refused = budget.refusal(
         plan_.estimated_bytes,
         force=force,
@@ -542,21 +570,41 @@ def compute(
         force_flag="force=True",
         budget_flag="byte_budget",
         root=root,
+        writes=True,
     )
     if refused:
         raise EmbeddingsOverBudget(refused)
-    previous = runs.read_manifest(directory, filesystem=filesystem) if state == "resumable" else None
-    if previous is not None and previous.get("part_units") != plan_.part_units:
-        raise base.EmbedderError(
-            f"run {plan_.run_id} was started with part_units={previous.get('part_units')}; "
-            f"resume it with the same value, not {plan_.part_units}"
-        )
     paths.mkdir(directory, filesystem)
     embedder = plan_.embedder
     with run_marker.hold(directory, command=command or "embed", filesystem=filesystem):
+        # Read again under the marker, which no other run can now hold: what the directory holds now decides, so a
+        # run is discarded only by the run holding the marker, and one another run completed meanwhile is read back.
+        state = runs.recorded_state(directory, filesystem=filesystem)
+        if state == "complete" and not overwrite:
+            return _cached(directory, filesystem)
+        if overwrite or state == "absent":
+            # A half-finished run is cleared too: --overwrite starts the run again. With no manifest there is at most
+            # what a clear killed midway left, whose statistics would be read back below: the clear is finished.
+            runs.clear_run_dir(directory, filesystem=filesystem)
+            state = "absent"
+        previous = runs.read_manifest(directory, filesystem=filesystem) if state == "resumable" else None
+        if previous is not None and previous.get("part_units") != plan_.part_units:
+            raise base.EmbedderError(
+                f"run {plan_.run_id} was started with part_units={previous.get('part_units')}; "
+                f"resume it with the same value, not {plan_.part_units}"
+            )
+        # Where the checkpoint came from, and the versions of the libraries computing the numbers beside every
+        # run's packages: recorded, never hashed (weights.provenance, catalogue.LIBRARIES). Parts embedded before a
+        # resume from a folder given by hand keep the run unverified.
+        used = weights.provenance(embedder.key, weights_dir=weights_dir)
+        earlier = (previous or {}).get("weights") or {}
+        if earlier.get("verified") is False:
+            used = {**used, "verified": False, "from": earlier.get("from", weights.FROM_FOLDER)}
         manifest = runs.start_manifest(
             spec=plan_.spec,
             command=command,
+            packages=runs.package_versions(catalogue.libraries_for(embedder.key)),
+            weights=used,
             data_root=str(root),
             output_kind="embedding",
             embedder=embedder.describe(),

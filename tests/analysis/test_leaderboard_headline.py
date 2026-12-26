@@ -1,7 +1,13 @@
-"""``analysis.leaderboard.recorded_task_nodes`` and ``headline``: what the Results tab is picked by and shows first."""
+"""``analysis.leaderboard.recorded_task_nodes`` and ``headline``: what the Results tab is picked by and shows first.
+
+Also what every record reader refuses alike: a cloud location given without its filesystem (``paths.location``, the
+one definition), and a task folder ``runs/`` does not hold, by both views; and the one dtype convention of the
+leaderboard functions, their empty frames typed like full ones.
+"""
 
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
 from riseup.analysis import leaderboard
@@ -52,3 +58,50 @@ def test_a_metric_the_results_do_not_hold_has_no_headline(tree):
     results = results_io.read_experiment(root, recorded["first"]["analysis_id"]).results
     stratum, head = leaderboard.headline(results, metric="mae")
     assert stratum is None and head.empty
+
+
+def test_the_task_nodes_are_typed_as_the_views_type_their_text_found_or_none(tree, tmp_path):
+    """Pandas strings with ``<NA>`` where empty, as ``task_view`` and ``experiments_view`` type theirs; a folder with
+    no experiment gives the same columns and types."""
+    root, _ = tree
+    expected = {"task_node": "string", "labelling": "string", "split": "string", "n_experiments": "int64",
+                "analysis_ids": "object", "protocols": "object"}
+    found = leaderboard.recorded_task_nodes(root)
+    none = leaderboard.recorded_task_nodes(cr.write_choice_root(tmp_path / "root"))
+    assert {c: str(t) for c, t in found.dtypes.items()} == expected
+    assert {c: str(t) for c, t in none.dtypes.items()} == expected
+    assert isinstance(found["analysis_ids"].iloc[0], list)
+
+
+def test_a_metric_with_no_headline_gives_rows_typed_as_the_results_type_them(tree):
+    root, recorded = tree
+    results = results_io.read_experiment(root, recorded["first"]["analysis_id"]).results
+    _, found = leaderboard.headline(results, metric="auroc")
+    _, none = leaderboard.headline(results, metric="mae")
+    assert none.empty and list(none.columns) == list(found.columns)
+    pd.testing.assert_series_equal(none.dtypes, found.dtypes)
+
+
+def test_both_views_refuse_a_task_folder_runs_does_not_hold(tree):
+    root, _ = tree
+    absent = "task-group-0000000000000000"
+    with pytest.raises(FileNotFoundError, match="no task node"):
+        leaderboard.task_view(root, absent)
+    with pytest.raises(FileNotFoundError, match="no task node"):
+        leaderboard.experiments_view(root, absent)
+
+
+@pytest.mark.parametrize("read", [
+    lambda root: leaderboard.recorded_task_nodes(root),
+    lambda root: leaderboard.task_view(root, "task-group-0000000000000000"),
+    lambda root: leaderboard.experiments_view(root, "task-group-0000000000000000"),
+    lambda root: results_io.list_experiments(root),
+    lambda root: results_io.list_cluster_comparisons(root),
+    lambda root: results_io.read_experiment(root, "ex-0000000000000000"),
+    lambda root: results_io.read_cluster_comparison(root, "cc-0000000000000000"),
+], ids=["recorded_task_nodes", "task_view", "experiments_view", "list_experiments", "list_cluster_comparisons",
+        "read_experiment", "read_cluster_comparison"])
+def test_every_record_reader_refuses_a_cloud_location_given_without_its_filesystem(read):
+    """Never taken as a folder on the local disk, where it would list nothing and read nothing."""
+    with pytest.raises(ValueError, match="no filesystem"):
+        read("gs://riseup-nowhere/study")

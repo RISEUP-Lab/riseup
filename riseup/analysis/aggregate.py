@@ -43,6 +43,13 @@ plain mean that moved in its last bit with the number of units a person holds
 would let AUROC rank the people by it, so the floor would score other than 0.5.
 On any other group the two means differ in their last bits only.
 
+``majority_vote`` is the exception: its share is the count of the group's
+votes over its number of rows, *k* / *n*. Its rows are 0 and 1, whose sum is
+exact, so two groups with equal counts over equal rows have one share whatever
+the order of their rows, and AUROC ties them; the offset form would not (one
+vote of three is ``1 - 2/3`` when the first row voted, a different float from
+``1/3``). A constant vote is exactly 0 or 1 either way.
+
 A row whose ``value`` is ``NaN`` is a unit the rung could not score. It is left
 out of the person's score; **a person with no scorable row is not scored and is
 counted** (:func:`unscored`), never dropped in silence.
@@ -243,7 +250,12 @@ def aggregate(
     first = grouped["value"].transform("first").to_numpy(dtype="float64")
     offsets = scored.assign(value=scored["value"].to_numpy(dtype="float64") - first)
     out = offsets.groupby(keys, dropna=False, observed=True, sort=True)["value"].agg(["mean", "size"])
-    out["mean"] = grouped["value"].first().to_numpy(dtype="float64") + out["mean"].to_numpy(dtype="float64")
+    if aggregator.needs_threshold:
+        # A vote's share is its count over its rows, k / n (module docstring, *Exact constants*): equal counts are
+        # one value whatever the rows' order, where the offset form would leave 1 - 2/3 apart from 1/3.
+        out["mean"] = grouped["value"].sum().to_numpy(dtype="float64") / out["size"].to_numpy(dtype="float64")
+    else:
+        out["mean"] = grouped["value"].first().to_numpy(dtype="float64") + out["mean"].to_numpy(dtype="float64")
     out = out.rename(columns={"mean": "value", "size": "n_rows"})
     if carried:
         varying = grouped[carried].nunique(dropna=False)

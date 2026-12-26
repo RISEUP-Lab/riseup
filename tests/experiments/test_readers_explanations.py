@@ -1,13 +1,13 @@
 """``riseup.experiments.readers`` on explanations, and what ``riseup.run.explain --dry-run`` reports for a page.
 
-The Results tab lists the explanation runs of a
+The Explain tab lists the explanation runs of a
 kept model, draws a chosen one, and plans a new one by the runner's own dry run. On the
 supervised root of :mod:`tests.experiments._analyse_roots` (``hgb``, ``logreg``, the floor):
 
 - ``explanations`` lists ``runs/explain-*`` from their manifests, newest first, filtered by the kept model;
 - ``explanation`` reads one back (its tables gated, its score), and refuses one not complete;
-- an in-sample explanation carries the mark ``models.explanations.IN_SAMPLE``, the other none;
-- ``explain_methods`` is ``models.explanations.methods_for`` on a ``kept.json``;
+- an in-sample explanation carries the mark ``models.explain.explanations.IN_SAMPLE``, the other none;
+- ``explain_methods`` is ``models.explain.explanations.methods_for`` on a ``kept.json``;
 - the dry run's outcome record says on whom, whether in sample, the scoring and the cost, and writes nothing.
 """
 
@@ -18,7 +18,8 @@ import json
 import pytest
 
 from riseup.experiments import readers
-from riseup.models import explanations as explanations_mod
+from riseup.preprocessing.io import run_marker
+from riseup.models.explain import explanations as explanations_mod
 from riseup.run import _entry
 from tests.experiments import _analyse_roots as ar
 
@@ -58,7 +59,7 @@ def test_explanations_are_listed_from_their_manifests_and_filtered_by_kept_model
     assert every[0].created_utc >= every[1].created_utc  # newest first
     [hgb] = readers.explanations(root, kept_id=kept["hgb"]["kept_id"])
     assert hgb.kept == f"{analysis_id}/hgb" and hgb.model == "hgb" and hgb.subset == "evaluate"
-    assert set(hgb.methods) == {"permutation", "shap"} and hgb.n_people == 12 and hgb.n_units
+    assert set(hgb.methods) == {"permutation", "shap", "ale"} and hgb.n_people == 12 and hgb.n_units
     assert not hgb.in_sample and hgb.mark is None
     assert readers.explanations(root, kept_id=kept["prior"]["kept_id"]) == []
 
@@ -92,9 +93,10 @@ def test_an_explanation_not_complete_is_listed_but_not_read(explained):
     original = path.read_text(encoding="utf-8")
     try:
         path.write_text(json.dumps({**json.loads(original), "status": "running"}), encoding="utf-8", newline="\n")
-        assert any(r.status == "running" for r in readers.explanations(root))
-        with pytest.raises(FileNotFoundError, match="not complete"):
-            readers.explanation(root, run.run_id)
+        with run_marker.hold(path.parent, command="explain"):  # this process: a live run
+            assert any(r.status == "running" for r in readers.explanations(root))
+            with pytest.raises(FileNotFoundError, match="not complete"):
+                readers.explanation(root, run.run_id)
     finally:
         path.write_text(original, encoding="utf-8", newline="\n")
 
@@ -102,8 +104,8 @@ def test_an_explanation_not_complete_is_listed_but_not_read(explained):
 def test_the_methods_offered_are_c2s_for_the_kept_model(made):
     root, analysis_id = made
     kept = readers.kept_records(root, analysis_id)
-    assert readers.explain_methods(kept["hgb"]) == ("permutation", "shap")
-    assert readers.explain_methods(kept["logreg"]) == ("permutation", "linear")
+    assert readers.explain_methods(kept["hgb"]) == ("permutation", "shap", "ale")
+    assert readers.explain_methods(kept["logreg"]) == ("permutation", "linear", "ale")
     assert readers.explain_methods(kept["prior"]) == ("permutation",)
     assert readers.explain_subsets() is explanations_mod.SUBSETS  # the gate's own list, not a copy of it
 
@@ -119,7 +121,7 @@ def test_the_dry_run_reports_on_whom_how_and_at_what_cost_and_writes_nothing(mad
     assert outcome["exit_code"] == 0 and outcome["run_id"].startswith("explain-")
     assert outcome["kept"] == f"{analysis_id}/hgb" and outcome["model"] == "hgb" and outcome["subset"] == "select"
     assert outcome["in_sample"] is True and outcome["in_sample_reason"]
-    assert outcome["methods"] == ["permutation", "shap"] and outcome["n_people"] == 12
+    assert outcome["methods"] == ["permutation", "shap", "ale"] and outcome["n_people"] == 12
     assert outcome["scoring"]["metric"] == "auroc" and outcome["scoring"]["n_repeats"] >= 10
     assert {"n_predictions", "n_metric_evaluations", "n_attribution_rows"} <= set(outcome["estimate"])
     assert isinstance(outcome["notes"], list) and isinstance(outcome["warnings"], list)

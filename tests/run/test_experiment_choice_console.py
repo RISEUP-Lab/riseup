@@ -41,6 +41,26 @@ def test_a_metric_on_the_representative_sample_is_printed_from_it(capsys):
     assert any(line.split()[:2] == ["floor", "reference"] for line in out.splitlines())
 
 
+def test_each_score_in_b_is_printed_with_its_interval_where_the_results_hold_one(capsys):
+    """``ci_low`` to ``ci_high`` beside each score; a row with no interval (a mean over seeds) prints its score
+    alone, and a table with none says nothing of intervals."""
+    rows = [{**_row("a", "all", s, v, choice="chosen"), "ci_low": lo, "ci_high": hi}
+            for s, v, lo, hi in (("task_select", 0.1, 0.05, 0.15), ("task_evaluate", 0.2, 0.12, 0.31))]
+    rows += [_row("a_shuffled@seeds", "all", s, 0.25, role="control", choice="not_competing")
+             for s in ("task_select", "task_evaluate")]
+    results = pd.DataFrame(rows)[schema.EXPERIMENT_RESULT_COLUMNS].astype(schema.EXPERIMENT_RESULT_DTYPES)
+    runner._print_choice({"overall_choice": None, "results": results}, _spec())
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("leaderboard (b)") and line.endswith("; each score [its 95 % interval]")
+               for line in lines), lines
+    assert any(line.split()[:1] == ["a"] and line.endswith("0.100 [0.050, 0.150] / 0.200 [0.120, 0.310]")
+               for line in lines), lines
+    assert any(line.split()[:1] == ["a_shuffled@seeds"] and line.endswith("0.250 / 0.250") for line in lines), lines
+    no_interval = results.assign(ci_low=float("nan"), ci_high=float("nan"))
+    runner._print_choice({"overall_choice": None, "results": no_interval}, _spec())
+    assert "interval" not in capsys.readouterr().out
+
+
 def _choice(chosen="median"):
     return {"chosen": chosen, "score": 0.12, "target": {"name": "improvement_over_chance"},
             "selection_data": "task_fit+task_select", "among": ["median", "season"], "per_round": [], "says": []}
@@ -52,7 +72,7 @@ def test_a_novelty_records_overall_choice_is_labelled_as_across_detectors(capsys
     from riseup.experiments import novelty
     from riseup.models.novelty import experiment as novelty_experiment
 
-    spec = types.SimpleNamespace(**vars(_spec()), novelty={"refractory": 90})
+    spec = types.SimpleNamespace(**vars(_spec()), novelty={"quiet_period": 90})
     runner._print_choice({"overall_choice": _choice(), "results": None}, spec)
     line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("overall choice"))
     assert line == ("overall choice   : median (across detectors, while each detector is read on its own choice), "

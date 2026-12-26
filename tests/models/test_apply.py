@@ -37,6 +37,11 @@ signals, the same configuration. What it pins:
   applies each, scores where labels exist (its results find the signal), resolves
   ``<analysis_id>/<rung>`` on its own root, plans and writes nothing under ``--dry-run``,
   and on a root without labels writes predictions only;
+- **whom the ``apply`` protocol scores**: on another cohort than the model's, everyone
+  labelled; on the cohort the model was kept on, only the people its experiment held out
+  for evaluation (a ``single_split`` model's ``task_evaluate``; nobody for ``nested_cv``'s
+  final round, with the reason on the console and in the record), the application written
+  whole either way, and the experiment's id unmoved by it;
 - **the byte budget**: an application and the ``apply`` protocol refuse their reads over the
   budget before reading any (the coverage table, the label file).
 
@@ -224,11 +229,20 @@ def test_a_final_model_of_nested_cv_applies_too(source, other_cohort):
 
 
 def test_an_application_to_the_cohort_the_model_was_kept_on_says_so(source, other_cohort, applied, capsys):
-    """Provisional: applied to its own cohort, a kept model's scores estimate nothing, since the
-    target may hold people it was chosen and fitted on. Said in the plan, printed by the runner and recorded in the
-    manifest; nothing is refused, and another cohort gets no such sentence."""
+    """Applied to its own cohort, the dataset folder may hold people the model was chosen and fitted on, so its
+    scores may be read only over the people its experiment held out for evaluation (the application's rows hold
+    everyone), where they are the experiment's own estimate. Said in the plan, printed by the runner and recorded in
+    the manifest; nothing is refused, and another cohort gets no such sentence."""
     from riseup.models import apply as apply_mod
 
+    # The sentence says where the scores are read, and names no developer's word for the folder.
+    assert "held out for evaluation" in apply_mod.SAME_COHORT and "own estimate" in apply_mod.SAME_COHORT
+    # ... as a reading the user makes: the rows hold everyone, and nothing scores them for the user
+    assert "may be read only over" in apply_mod.SAME_COHORT and "rows hold everyone" in apply_mod.SAME_COHORT
+    assert "repeat" not in apply_mod.SAME_COHORT and "are read only" not in apply_mod.SAME_COHORT
+    # a nested_cv final round or a descriptive model held nobody out: the note claims no scores for those
+    assert "if it held any out" in apply_mod.SAME_COHORT
+    assert "root" not in apply_mod.SAME_COHORT and "no estimate" not in apply_mod.SAME_COHORT
     reference = f"{source.single_id}/hgb"
     assert apply_mod.plan(source.root, reference).same_cohort == apply_mod.SAME_COHORT
     assert apply_mod.plan(other_cohort, reference, kept_root=source.root).same_cohort is None
@@ -240,6 +254,62 @@ def test_an_application_to_the_cohort_the_model_was_kept_on_says_so(source, othe
     own = _directory(_apply(source.root, reference))
     assert json.loads((own / "manifest.json").read_text(encoding="utf-8"))["same_cohort"] == apply_mod.SAME_COHORT
     assert json.loads((applied / "manifest.json").read_text(encoding="utf-8"))["same_cohort"] is None
+
+
+def _files(directory: pathlib.Path) -> dict[str, bytes]:
+    """Every file of a run directory but its run marker, with its bytes."""
+    from riseup.preprocessing.io import run_marker
+
+    return {p.relative_to(directory).as_posix(): p.read_bytes()
+            for p in directory.rglob("*") if p.is_file() and p.name != run_marker.MARKER}
+
+
+def test_an_overwrite_discards_a_complete_application_only_once_it_holds_the_marker(source, unlabelled, tmp_path,
+                                                                                    monkeypatch):
+    """Another run taking the marker while this one predicts leaves the complete application whole, and the other
+    run's marker too; holding the marker, the overwrite discards all of it."""
+    from riseup.models import apply as apply_mod
+    from riseup.preprocessing.io import run_marker
+
+    target, reference = _target_copy(unlabelled, tmp_path), f"{source.single_id}/prior"
+    directory = _directory(_apply(target, reference, kept_root=source.root))
+    stray = directory / "left-over-from-before.txt"
+    stray.write_text("x", encoding="utf-8", newline="\n")
+    before = _files(directory)
+    real, taken = apply_mod._predict_table, []
+
+    def another_run_starts(*args, **kwargs):
+        held = run_marker.hold(directory, command="another run")
+        held.__enter__()
+        taken.append(held)
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(apply_mod, "_predict_table", another_run_starts)
+        with pytest.raises(run_marker.RunInProgress):
+            _apply(target, reference, kept_root=source.root, overwrite=True)
+    assert _files(directory) == before
+    assert run_marker.read_marker(directory)["command"] == "another run"
+    taken[0].__exit__(None, None, None)
+
+    again = _apply(target, reference, kept_root=source.root, overwrite=True)
+    assert again.state == "applied" and not stray.exists()
+    assert not (directory / run_marker.MARKER).exists()
+
+
+def test_an_application_completed_before_this_one_held_the_marker_is_read_back(source, unlabelled, tmp_path,
+                                                                               monkeypatch):
+    """What the directory holds under the marker decides: one another process completed after this one first looked
+    is never written again without ``overwrite``."""
+    from riseup.models.io import runs
+
+    target, reference = _target_copy(unlabelled, tmp_path), f"{source.single_id}/prior"
+    directory = _directory(_apply(target, reference, kept_root=source.root))
+    before = _files(directory)
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "run_state", lambda *args, **kwargs: "absent")  # the first look, before it was complete
+        assert _apply(target, reference, kept_root=source.root).state == "skipped"
+    assert _files(directory) == before
 
 
 # --- the model, its normalisation and its decision rule travel with it --------------------------------
@@ -260,6 +330,41 @@ def test_a_kept_model_applied_to_its_own_root_gives_its_rounds_predictions(sourc
     assert joined["value_applied"].notna().all(), "the application lacks units the round scored"
     assert np.allclose(joined["value_applied"], joined["value_round"], rtol=0.0, atol=tolerance), \
         float(np.max(np.abs(joined["value_applied"] - joined["value_round"])))
+
+
+def _no_cuda(monkeypatch) -> None:
+    """This computer, as one without an NVIDIA GPU, whatever it has (the device rule reads torch's answer)."""
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def test_a_kept_network_on_a_device_this_computer_lacks_is_refused_before_anything_is_read(
+        source, tmp_path_factory, tmp_path, monkeypatch, capsys):
+    """Resolved once the application is planned, as the network's run resolves it, so the refusal comes before the
+    epochs are read and before an apply experiment's first application is written; a kept table model reads no
+    device and takes any."""
+    _no_cuda(monkeypatch)
+    target = _target(tmp_path_factory, "apply-device", seed=11, acronym="kept_fixture_device")
+    with pytest.raises(RuntimeError, match="device 'cuda' was asked for and no CUDA device is available"):
+        _apply(target, f"{source.single_id}/mlp", kept_root=source.root, representative="all", device="cuda")
+    assert not kr.applications(target), "an application was written before the device was refused"
+    # The command, its dry run included: refused in one line, exit 1, nothing written.
+    for dry_run in (("--dry-run",), ()):
+        assert kr.run_apply("--data-root", target, "--kept", f"{source.single_id}/mlp", "--kept-root", source.root,
+                            "--representative", "all", "--device", "cuda", *dry_run) == 1
+        assert "REFUSED: device 'cuda' was asked for and no CUDA device is available" in capsys.readouterr().err
+    assert not kr.applications(target)
+    # The apply protocol, the network listed after a table model: refused at planning, dry run included.
+    path = kr.apply_spec(tmp_path, kept={"hgb_d": source.kept("hgb").path, "mlp_d": source.kept("mlp").path},
+                         name="device.json")
+    for dry_run in (("--dry-run",), ()):
+        assert kr.run_experiment(target, path, "--device", "cuda", *dry_run) == 1
+        err = capsys.readouterr().err
+        assert "REFUSED: device 'cuda' was asked for and no CUDA device is available: rung(s) ['mlp_d']" in err
+    assert not kr.applications(target) and not kr.analysis_ids(target)
+    tables_only = kr.apply_spec(tmp_path, kept={"hgb_d": source.kept("hgb").path}, name="tables.json")
+    assert kr.run_experiment(target, tables_only, "--device", "cuda", "--dry-run") == 0
 
 
 def _dicts(value) -> list[dict]:
@@ -607,6 +712,10 @@ def test_the_apply_protocol_scores_each_kept_rung_on_a_labelled_root(source, pro
         assert len(auroc) and (auroc > 0.8).all(), (rung, auroc.tolist())
     assert len(kr.applications(protocol_target)) == 2, "one application per kept rung"
     assert not kr.tree(protocol_target), "the apply protocol fitted something"
+    # Another cohort than the models': everyone labelled is scored, an external check.
+    everyone = {"labelled": True, "same_cohort": False, "scoring": "external_check", "n_people_scored": kr.N_PEOPLE,
+                "reason": None}
+    assert kr.record(protocol_target, analysis_id)["scored_on"] == {"hgb_a": everyone, "mlp_a": everyone}
 
 
 def test_the_apply_protocols_leaderboard_b_marks_each_rung_by_its_kept_model(source, tmp_path_factory, tmp_path,
@@ -630,16 +739,165 @@ def test_the_apply_protocols_leaderboard_b_marks_each_rung_by_its_kept_model(sou
     assert marks == {"hgb_m": {("learner", "no_choice")}, "prior_m": {("reference", "no_choice")}}, marks
 
 
-def test_the_apply_protocol_resolves_a_reference_on_its_own_root(source, tmp_path, capsys):
-    before = kr.analysis_ids(source.root)
-    path = kr.apply_spec(tmp_path, kept={"again": f"{source.nested_id}/hgb_n"})
-    assert kr.run_experiment(source.root, path) == 0
+def _held_out_for_evaluation(root: pathlib.Path) -> set[str]:
+    """The split's ``task_evaluate`` people, read from the frozen split."""
+    from riseup.preprocessing.outcomes import split_files
+
+    subsets = split_files.read_frozen_split(root, kr.SPLIT).task_sets
+    return set(subsets.index[subsets.astype(str) == "task_evaluate"].astype(str))
+
+
+def _own_copy(source, tmp_path) -> pathlib.Path:
+    """The source root, copied: the cohort the models were kept on, where nothing written reaches another test."""
+    root = tmp_path / "own"
+    shutil.copytree(source.root, root)
+    return root
+
+
+def test_on_its_models_own_cohort_the_apply_protocol_scores_task_evaluate_only(source, tmp_path, capsys):
+    """A ``single_split`` model applied by an experiment to the cohort it was kept on is scored over the people its
+    experiment held out for evaluation and nobody else: the rule the reader of ``riseup.run.apply``'s applications
+    keeps (``models.apply.whom_scored``). The reference resolves on the experiment's own root."""
+    from riseup.analysis.io import results as results_store
     from riseup.models.apply import SAME_COHORT
 
-    assert f"note: {SAME_COHORT}" in capsys.readouterr().out, "the plan says the target is the model's own cohort"
-    (analysis_id,) = kr.analysis_ids(source.root) - before
-    results = _results(source.root, analysis_id)
-    assert (results["rung"] == "again").any()
+    root = _own_copy(source, tmp_path)
+    held_out = _held_out_for_evaluation(root)
+    assert len(held_out) == kr.N_PEOPLE // kr.N_PARTS
+    path = kr.apply_spec(tmp_path, kept={"own": f"{source.single_id}/hgb"})
+    run = experiments.run(root, path, progress=False)
+    scored = set(run.outcome.rows["participant_id"].astype(str))
+    assert scored == held_out, f"scored outside task_evaluate: {len(scored - held_out)} people"
+    assert kr.run_experiment(root, path, "--dry-run") == 0
+    planned = capsys.readouterr().out
+    assert f"note: {SAME_COHORT}" in planned, "the plan says the target is the model's own cohort"
+    assert f"scored on: {len(held_out)} labelled people, those the kept model's experiment held out" in planned
+    record = kr.record(root, run.scored["analysis_id"])
+    assert record["scored_on"] == {"own": {"labelled": True, "same_cohort": True, "scoring": "held_out",
+                                           "n_people_scored": len(held_out), "reason": None}}
+    # The application is written whole: everyone predicted, everyone labelled in its scored rows.
+    (application,) = record["applications"]
+    (held,) = _scored_rows(pathlib.Path(application))
+    assert set(held["participant_id"].astype(str)) == set(kr.people())
+    # Whom it is scored over is outside the identity: the question and the units are the same.
+    assert results_store.compute_experiment_id({k: v for k, v in record.items() if k != "scored_on"}) \
+        == run.scored["analysis_id"]
+    results = _results(root, run.scored["analysis_id"])
+    assert (results["rung"] == "own").any() and results["value"].notna().any()
+
+
+def test_on_its_own_cohort_a_final_round_of_nested_cv_is_scored_over_nobody_and_the_run_says_why(source, tmp_path,
+                                                                                                capsys):
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept
+
+    root = _own_copy(source, tmp_path)
+    before = kr.analysis_ids(root)
+    reference = f"{source.nested_id}/hgb_n"
+    _, reason = apply_mod.scored_on(root, kept.resolve(reference, target_root=root).record)
+    assert "fitted on every part" in reason and "outer rounds" in reason
+    path = kr.apply_spec(tmp_path, kept={"again": reference})
+    assert kr.run_experiment(root, path) == 0
+    out = capsys.readouterr().out
+    assert f"scored on: nobody: {reason}" in out, "the plan says why nobody is scored"
+    assert f"scored on        : rung again: nobody: {reason}" in out, "the run says why nobody is scored"
+    assert "nothing scored, no experiment recorded" in out and "no labels on this root" not in out
+    assert kr.analysis_ids(root) == before, "an experiment was recorded with nobody scored"
+    run = experiments.run(root, path, progress=False)  # the application read back
+    assert run.outcome.rows.empty and run.scored["analysis_id"] is None
+    # The application is written whole all the same.
+    (application,) = run.scored["applications"]
+    (held,) = _scored_rows(pathlib.Path(application))
+    assert set(held["participant_id"].astype(str)) == set(kr.people())
+    assert run.outcome.record["scored_on"] == {"again": {"labelled": True, "same_cohort": True, "scoring": None,
+                                                         "n_people_scored": None, "reason": reason}}
+
+
+def test_a_rung_scored_over_nobody_leaves_the_others_scored_and_the_record_says_why(source, tmp_path):
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept
+
+    root = _own_copy(source, tmp_path)
+    reference = f"{source.nested_id}/hgb_n"
+    _, reason = apply_mod.scored_on(root, kept.resolve(reference, target_root=root).record)
+    path = kr.apply_spec(tmp_path, kept={"single": f"{source.single_id}/hgb", "final": reference})
+    run = experiments.run(root, path, progress=False)
+    assert set(run.outcome.rows["rung"].astype(str)) == {"single"}
+    assert set(run.outcome.rows["participant_id"].astype(str)) == _held_out_for_evaluation(root)
+    record = kr.record(root, run.scored["analysis_id"])
+    assert record["scored_on"]["final"] == {"labelled": True, "same_cohort": True, "scoring": None,
+                                            "n_people_scored": None, "reason": reason}
+    assert record["scored_on"]["single"]["scoring"] == "held_out"
+    assert set(_results(root, run.scored["analysis_id"])["rung"].astype(str)) == {"single"}
+    assert len(record["applications"]) == 2, "both models were applied"
+
+
+def test_an_apply_records_scored_rows_read_back_as_the_rows_its_results_came_from(source, protocol_target, tmp_path):
+    """``readers.scored_rows`` on an ``apply`` record: each rung's application's rows over the people the rung was
+    scored on (everyone labelled on another cohort; ``task_evaluate`` on the model's own; a rung scored over nobody
+    has none)."""
+    from riseup.experiments import readers
+
+    root = _own_copy(source, tmp_path)
+    path = kr.apply_spec(tmp_path, kept={"single": f"{source.single_id}/hgb", "final": f"{source.nested_id}/hgb_n"})
+    run = experiments.run(root, path, progress=False)
+    rows = readers.scored_rows(root, run.scored["analysis_id"])
+    assert set(rows["rung"].astype(str)) == {"single"}
+    assert set(rows["participant_id"].astype(str)) == _held_out_for_evaluation(root)
+    order = ["participant_id", "output"]
+    handed = run.outcome.rows.sort_values(order).reset_index(drop=True)
+    back = rows.sort_values(order).reset_index(drop=True)[list(handed.columns)]
+    pd.testing.assert_frame_equal(back, handed, check_dtype=False)
+    assert readers.scored_rows(root, run.scored["analysis_id"], rungs=["final"]).empty
+    # Another cohort: everyone labelled.
+    other = _target_copy(protocol_target, tmp_path)
+    run = experiments.run(other, kr.apply_spec(tmp_path, kept={"hgb_r": source.kept("hgb").path}, name="read.json"),
+                          progress=False)
+    rows = readers.scored_rows(other, run.scored["analysis_id"])
+    assert set(rows["rung"].astype(str)) == {"hgb_r"}
+    assert set(rows["participant_id"].astype(str)) == set(kr.people())
+
+
+def _target_copy(root: pathlib.Path, tmp_path) -> pathlib.Path:
+    copy = tmp_path / "target"
+    shutil.copytree(root, copy)
+    return copy
+
+
+def test_overwriting_an_apply_experiment_now_scored_over_nobody_removes_its_record(source, tmp_path, capsys):
+    """An experiment id recorded with results, whose every rung is now scored over nobody: without a flag it is
+    refused as already recorded; ``--rescore`` and ``--overwrite`` remove the record, so none contradicts the run."""
+    from riseup.analysis.io import results as results_store
+    from riseup.experiments import pipeline
+    from riseup.run import _entry
+
+    root = _own_copy(source, tmp_path)
+    path = kr.apply_spec(tmp_path, kept={"again": f"{source.nested_id}/hgb_n"})
+    run = experiments.run(root, path, progress=False)
+    assert run.scored["analysis_id"] is None
+    # The record an earlier run of this experiment left: the same id, results over everyone labelled.
+    analysis_id = pipeline.experiment_id(run.outcome)
+    stale = pathlib.Path(results_store.analysis_dir(root, analysis_id))
+    stale.mkdir(parents=True)
+    (stale / results_store.RECORD).write_text(json.dumps(run.outcome.record), encoding="utf-8", newline="\n")
+    (stale / results_store.RESULTS).write_bytes(b"stale")
+    assert analysis_id in kr.analysis_ids(root)
+    assert kr.run_experiment(root, path) == _entry.EXIT_ALREADY_COMPLETE
+    assert analysis_id in kr.analysis_ids(root), "refused, so nothing is removed"
+    capsys.readouterr()
+    assert kr.run_experiment(root, path, "--rescore") == 0
+    out = capsys.readouterr().out
+    assert analysis_id not in kr.analysis_ids(root) and not stale.exists(), "the stale record survived"
+    assert f"removed          : the record of {analysis_id}" in out and "no experiment recorded" in out
+
+
+def test_the_apply_protocol_and_the_reader_of_applications_share_one_rule():
+    """One definition, two users: the reader's names are ``models.apply``'s."""
+    from riseup.experiments import readers
+    from riseup.models import apply as apply_mod
+
+    assert readers._Whom is apply_mod.Whom
+    assert (readers.HELD_OUT, readers.EXTERNAL_CHECK) == (apply_mod.HELD_OUT, apply_mod.EXTERNAL_CHECK)
 
 
 def test_the_apply_protocols_dry_run_writes_nothing(source, protocol_target, tmp_path):
@@ -710,11 +968,40 @@ def test_an_apply_experiment_records_no_off_record_count(source, protocol_target
 def test_an_application_refuses_its_reads_over_the_budget_before_reading_any(source, protocol_target, monkeypatch):
     from riseup.models import apply as apply_mod
 
+    from riseup.preprocessing.io import budget
+
     byte_budget = _between(source, protocol_target)
     reads = _spy_reads(monkeypatch)
-    with pytest.raises(ValueError, match="budget"):
+    # The experiment's own error for its budget (a ValueError too), so a caller catches one type for both.
+    with pytest.raises(budget.OverBudget, match="budget"):
         apply_mod.plan(protocol_target, str(source.kept("hgb").path), byte_budget=byte_budget)
     assert reads == [], f"read {reads} before refusing them over the byte budget"
+
+
+def test_the_runner_says_the_reads_over_the_budget_and_exits_two(source, protocol_target, capsys):
+    from riseup.preprocessing.io import budget
+
+    gib = _between(source, protocol_target) / 1024**3
+    code = kr.run_apply("--data-root", protocol_target, "--kept", source.kept("hgb").path, "--byte-budget-gib", gib)
+    assert code == 2 and "budget" in capsys.readouterr().err
+    assert issubclass(budget.OverBudget, ValueError)
+
+
+def test_the_runner_exits_two_when_the_run_meets_the_byte_budget_reading_the_inputs(source, protocol_target,
+                                                                                     monkeypatch, capsys):
+    """A read refused over the budget while the inputs are read exits as one refused at planning: the same code for
+    the same refusal, never 1 as a refused input."""
+    from riseup.models import apply as apply_mod
+    from riseup.preprocessing.io import budget
+
+    def over(*args, **kwargs):
+        raise budget.OverBudget("reading the inputs would read 9.0 GiB, over the byte budget of 3.0 GiB")
+
+    monkeypatch.setattr(apply_mod, "run", over)
+    code = kr.run_apply("--data-root", protocol_target, "--kept", source.kept("hgb").path, "--representative", "all",
+                        "--overwrite")
+    err = capsys.readouterr().err
+    assert code == 2 and "over the byte budget" in err and "REFUSED" not in err
 
 
 @pytest.mark.parametrize("rung, task, named", [
@@ -877,3 +1164,116 @@ def test_the_answer_is_refused_where_the_kept_studys_holds_or_is_not_one(source)
         apply_mod.plan(source.root, reference, representative="some")
     with pytest.raises(apply_mod.RecruitmentError, match="apply experiment"):
         apply_mod.plan(source.root, reference, task=own.task, representative="all")
+
+
+def test_a_kept_model_reading_embeddings_is_refused_on_any_folder_saying_it_cannot_be_applied_yet(tmp_path):
+    """Refused on every dataset folder, the model's own included, so the refusal names no other folder."""
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept as kept_mod
+
+    root = tmp_path / "own"
+    root.mkdir()
+    (root / "dataset_description.json").write_text(json.dumps({"Name": "own", "Acronym": "own"}), encoding="utf-8",
+                                                   newline="\n")
+    record = {"inputs": {"kind": "table", "sources": ["embeddings:chronos2"]}}
+    with pytest.raises(kept_mod.KeptRefused, match="cannot be applied yet, on any dataset folder") as refused:
+        apply_mod.check_inputs(root, record, None, filesystem=None)
+    assert "another root" not in str(refused.value)
+
+
+# --- a kept per-person detector, and the words of each refusal -------------------------------------------------
+
+
+def _per_person_models() -> list[str]:
+    from riseup.models import registry
+
+    return sorted(k for k in registry.MODELS.keys() if not registry.MODELS.get(k).spec.fits_across_people)
+
+
+def _hand_kept(tmp_path, model: str, kind: str = "stream"):
+    """A hand-made kept round of ``model``: the record's learner and inputs, all ``plan`` reads before refusing."""
+    from riseup.models import kept as kept_mod
+
+    directory = tmp_path / "round"
+    directory.mkdir(exist_ok=True)
+    record = {"learner": {"model": model, "input_kind": kind}, "inputs": {"kind": kind}}
+    return kept_mod.KeptModel(root=tmp_path, round_id="round", directory=directory, record=record, reference="round")
+
+
+def _own_folder(tmp_path) -> pathlib.Path:
+    root = tmp_path / "own"
+    root.mkdir()
+    (root / "dataset_description.json").write_text(json.dumps({"Name": "own", "Acronym": "own"}), encoding="utf-8",
+                                                   newline="\n")
+    return root
+
+
+def test_the_per_person_detectors_are_the_registrys_models_that_fit_nothing_across_people():
+    from riseup.models import apply as apply_mod
+
+    detectors = _per_person_models()
+    assert detectors, "the registry holds no per-person detector: the refusal below tests nothing"
+    for model in detectors:
+        assert apply_mod.is_per_person({"learner": {"model": model}})
+    assert not apply_mod.is_per_person({"learner": {"model": "logreg"}})
+
+
+@pytest.mark.parametrize("model", _per_person_models())
+def test_a_kept_per_person_detector_is_refused_when_apply_plans_on_any_folder(tmp_path, model):
+    """Refused before anything is read or written, on every dataset folder, the model's own included."""
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept as kept_mod
+
+    root = _own_folder(tmp_path)
+    with pytest.raises(kept_mod.KeptRefused, match="a model of online novelty detection") as refused:
+        apply_mod.plan(root, _hand_kept(tmp_path, model))
+    assert "on any dataset folder" in str(refused.value) and model in str(refused.value)
+    assert not (root / "runs").exists()
+
+
+def test_the_runner_refuses_a_kept_per_person_detector_and_exits_one(tmp_path, monkeypatch, capsys):
+    from riseup.models import kept as kept_mod
+
+    root = _own_folder(tmp_path)
+    found = _hand_kept(tmp_path, "median_forecaster")
+    monkeypatch.setattr(kept_mod, "resolve", lambda *args, **kwargs: found)
+    assert kr.run_apply("--data-root", root, "--kept", "ex-0000000000000000/detector", "--dry-run") == 1
+    assert "REFUSED: the kept model 'median_forecaster' is a model of online novelty detection" in capsys.readouterr().err
+
+
+def test_a_kept_model_the_registry_does_not_hold_is_refused_when_apply_plans(tmp_path, monkeypatch, capsys):
+    """Refused with the reason, never a ``KeyError`` traceback, and before a dry run prints a plan no run could carry
+    out."""
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept as kept_mod
+
+    root = _own_folder(tmp_path)
+    found = _hand_kept(tmp_path, "no_such_model", kind="table")
+    with pytest.raises(kept_mod.KeptRefused, match="'no_such_model' is not one this version of riseup holds"):
+        apply_mod.plan(root, found)
+    monkeypatch.setattr(kept_mod, "resolve", lambda *args, **kwargs: found)
+    assert kr.run_apply("--data-root", root, "--kept", "ex-0000000000000000/gone", "--dry-run") == 1
+    out = capsys.readouterr()
+    assert "REFUSED: the kept model 'no_such_model' is not one" in out.err and "dataset folder   :" not in out.out
+
+
+def test_a_kept_ward_model_is_refused_naming_the_dataset_folder(tmp_path):
+    from riseup.models import apply as apply_mod
+    from riseup.models import kept as kept_mod
+
+    with pytest.raises(kept_mod.KeptRefused, match="cannot score another dataset folder") as refused:
+        apply_mod.plan(_own_folder(tmp_path), _hand_kept(tmp_path, "ward", kind="table"))
+    assert "root" not in str(refused.value)
+
+
+def test_every_reason_an_application_prints_says_dataset_folder_never_root():
+    """The reasons ``riseup.run.apply`` prints are a user's words: the folder is a dataset folder."""
+    from riseup.models import apply as apply_mod
+
+    reasons = {name: getattr(apply_mod, name) for name in dir(apply_mod)
+               if name.startswith("NOBODY_") or name in {"SAME_COHORT", "PER_PERSON_REFUSED", "UNKNOWN_MODEL_REFUSED"}}
+    assert {"NOBODY_NESTED_CV", "NOBODY_SPLIT_DIFFERS", "NOBODY_UNLABELLED", "PER_PERSON_REFUSED",
+            "UNKNOWN_MODEL_REFUSED"} <= set(reasons)
+    for name, text in reasons.items():
+        assert not re.search(r"\broots?\b", text), (name, text)
+    assert "expected performance" not in apply_mod.NOBODY_NESTED_CV

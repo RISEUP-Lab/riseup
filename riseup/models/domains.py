@@ -67,6 +67,24 @@ a search keeps a conditional setting with its choice in an ``@one_of``
 alternative), and by the domain's own validator (``model_fields_set``), so a
 setting that would be silently ignored never reaches a run.
 
+Settings read above a count only
+--------------------------------
+One setting is read by the size of the network rather than by a choice: an
+LSTM's ``dropout``, which torch's ``nn.LSTM`` applies to the output of every
+stacked layer but the last, so not at all with one layer. Its field says so in
+its JSON Schema, ``read_above`` (``{"n_layers": 1}``), collected by
+:func:`reads_above`. Its default depends on that count: with one layer it is
+0, the value that does nothing; above, 0.1, a regularisation that stacked
+layers read (``default_above``). :func:`count_defaults` gives the default a
+setting takes for a given count: ``fit.resolve_params`` writes it into the
+settings a round records and hashes, and the builder takes the same, so a
+round's identity holds the value it ran with. :func:`unread_by_count` refuses a
+value other than the one-layer default where
+the count can never pass the threshold: fixed with ``n_layers`` 1, or searched
+while ``n_layers`` is held at 1. A search drawing the count and the setting
+together is allowed, since its trials above the threshold read the setting.
+The gate and the domain's own validator hold it as they hold ``read_when``.
+
 Not here: what a pair of values allows together (a transformer's ``d_model``
 divisible by ``n_heads``; ``patch_len`` dividing a day's epochs, which depends
 on the data; Nesterov's momentum needing a momentum above 0) -- the model
@@ -122,8 +140,11 @@ __all__ = [
     "kinds",
     "kind_adapter",
     "reads",
+    "count_defaults",
+    "reads_above",
     "resolve",
     "unread",
+    "unread_by_count",
 ]
 
 # --- the value types ---------------------------------------------------------------
@@ -288,6 +309,8 @@ class KMeans(Parameters):
 
     n_clusters: Clusters = Field(description="Clusters; scikit-learn: [1, inf), at least 2 here (one cluster "
                                              "finds no group). No default.")
+    # A count, never scikit-learn's default "auto" (one run from the k-means++ start): the record says how many runs
+    # were made.
     n_init: Count = Field(10, description="Runs from different centroid seeds, the best kept; scikit-learn: [1, "
                                           "inf) (its 'auto' not offered: the count is recorded).")
     max_iter: Count = Field(300, description="Lloyd iterations per run; scikit-learn: [1, inf).")
@@ -298,6 +321,8 @@ class GaussianMixture(Parameters):
 
     n_clusters: Clusters = Field(description="Mixture components (scikit-learn's n_components); at least 2 here. "
                                              "No default.")
+    # Two of scikit-learn's four: "spherical" is close to k-means, which `kmeans` offers already, and "tied" forces one
+    # shape on every cluster.
     covariance_type: t.Literal["diag", "full"] = Field(
         "full", description="Each component's covariance: 'full' (scikit-learn's default) or 'diag'; 'tied' and "
                             "'spherical' are not offered.")
@@ -322,6 +347,16 @@ NETWORK_CHOICES: tuple[str, ...] = ("optimiser", "scheduler", "loss")
 def _read_when(choice: str, *values: str) -> dict[str, t.Any]:
     """A field's ``json_schema_extra``: it is read only when ``choice`` is one of ``values`` (module docstring)."""
     return {"read_when": {choice: list(values)}}
+
+
+def _read_above(count: str, threshold: int, *, default_above: t.Any = None) -> dict[str, t.Any]:
+    """A field's ``json_schema_extra``: it is read only when ``count`` is above ``threshold``, and, with
+    ``default_above``, defaults to that value there and to the field's own default at or below it (module
+    docstring)."""
+    extra: dict[str, t.Any] = {"read_above": {count: threshold}}
+    if default_above is not None:
+        extra["default_above"] = default_above
+    return extra
 
 
 class _Training(Parameters):
@@ -364,6 +399,8 @@ class _Training(Parameters):
     gamma: Positive = Field(0.1, description="What the step schedule multiplies the rate by every step_epochs "
                                              "epochs (torch's StepLR gamma); above 0, a rate is never negative.",
                             json_schema_extra=_read_when("scheduler", "step"))
+    # 0.5 and 2, not torch's ReduceLROnPlateau defaults (factor 0.1, patience 10): with a patience of 10 the schedule
+    # would never act before early stopping's patience of 5 ends training.
     plateau_factor: OpenShare = Field(
         0.5, description="What the plateau schedule multiplies the rate by when the score early stopping reads has "
                          "not improved for plateau_patience epochs; torch: below 1, and above 0 here (0 stops "
@@ -375,9 +412,11 @@ class _Training(Parameters):
 
     @model_validator(mode="after")
     def _every_setting_set_is_read(self) -> "_Training":
-        """Refuse a setting the user set (``model_fields_set``) that its choice does not read (:func:`unread`)."""
+        """Refuse a setting the user set (``model_fields_set``) that its choice does not read (:func:`unread`), or
+        that its count never lets be read (:func:`unread_by_count`)."""
         values = {name: [getattr(self, name)] for name in NETWORK_CHOICES if name in self.model_fields_set}
         refusals = unread(type(self), self.model_fields_set, values)
+        refusals += unread_by_count(type(self), {name: [getattr(self, name)] for name in self.model_fields_set})
         if refusals:
             raise ValueError("; ".join(refusals))
         return self
@@ -432,7 +471,12 @@ class _CNNSizes(_Training):
 class _LSTMSizes(_Training):
     hidden_dim: Count = Field(64, description="LSTM units.")
     n_layers: Count = Field(1, description="Stacked LSTM layers.")
-    dropout: Probability = _dropout()
+    # torch's nn.LSTM applies its dropout between stacked layers only: 0 with one layer, the value that does nothing,
+    # and 0.1 between stacked layers (module docstring).
+    dropout: Probability = Field(
+        0.0, description="Dropout between stacked LSTM layers, as torch's nn.LSTM applies it, so read only when "
+                         "n_layers is above 1; 0 with one layer and 0.1 above by default; torch: [0, 1].",
+        json_schema_extra=_read_above("n_layers", 1, default_above=0.1))
     patch_len: Count | None = _patch()
 
 
@@ -450,7 +494,9 @@ class _SequenceLSTMSizes(_Training):
     kernel_size: Count = Field(5, description="Slots per trunk kernel.")
     d_model: Count = Field(32, description="Width across units.")
     seq_layers: Count = Field(1, description="LSTM layers across units.")
-    dropout: Probability = _dropout()
+    dropout: Probability = Field(
+        0.1, description="Dropout probability, in the trunk at any depth; the LSTM across units applies it only "
+                         "between its stacked layers, as torch's nn.LSTM does; torch: [0, 1].")
     batch_size: Count = Field(16, description="Sequences per optimiser step.")
 
 
@@ -582,9 +628,32 @@ class DirectionalContrast(_Stream):
 
 
 class PopulationReference(Parameters):
-    """``population_reference``: the population comparator. Its one setting is the direction the planner
-    writes from the experiment's; its table's settings are the experiment's ``population_reference`` field."""
+    """``population_reference``: the population comparator. A rung gives nothing, or the days averaged into one score,
+    both together; the direction the planner writes from the experiment's, and its table's settings are the experiment's
+    ``population_reference`` field."""
 
+    recent_days: Count | None = Field(None, description="The days averaged into one score: the last recent_days, today "
+                                                        "included. Not given: one day at a time.")
+    min_recent: Count | None = Field(None, description="The fewest valid days among them for a score; given with "
+                                                       "recent_days, and only then.")
+    direction: dict[str, Direction] | None = Field(None, description="Each one-sided feature's direction, written "
+                                                                     "from the experiment's direction.")
+
+
+class RecentChange(Parameters):
+    """``recent_change``: one feature's recent days against the person's usual ones. Every value decides the scores, so
+    each is required; the builder checks them together (the stretches never overlap, and can hold the days asked)."""
+
+    recent_days: Count = Field(description="The recent days: the last recent_days, today included. Required.")
+    usual_ends: Count = Field(description="How many days ago the usual days end; at least recent_days, so that a change "
+                                          "in progress has not entered them. Required.")
+    usual_days: Count | None = Field(description="How long the usual stretch is; null for everything since the "
+                                                 "detector last learned afresh. Required.")
+    min_recent: Count = Field(description="The fewest valid days among the recent ones for a score. Required.")
+    min_usual: Count = Field(description="The fewest valid days among the usual ones for a score. Required.")
+    compare: t.Literal["places", "averages"] = Field(
+        description="The recent days' average place among the usual ones, or the difference of the two averages in the "
+                    "feature's units. Required.")
     direction: dict[str, Direction] | None = Field(None, description="Each one-sided feature's direction, written "
                                                                      "from the experiment's direction.")
 
@@ -762,6 +831,81 @@ def unread(model: type[BaseModel], set_names: t.Iterable[str],
                             f"{'is' if len(possible) == 1 else 'may be'} {ignored[0]!r} here"
                             f"{' (its default)' if default else ''}: leave {name} out, or set {choice} to one of "
                             f"those{'' if default or len(possible) == 1 else ' in its own one_of alternative'}")
+    return refusals
+
+
+def reads_above(model: type[BaseModel]) -> dict[str, tuple[str, int]]:
+    """Each setting of ``model`` read only above a count, and which: ``{name: (count, threshold)}``.
+
+    Collected from the fields' ``read_above`` (module docstring), the one declaration; torch-free.
+    """
+    out: dict[str, tuple[str, int]] = {}
+    for name, field in model.model_fields.items():
+        extra = field.json_schema_extra if isinstance(field.json_schema_extra, dict) else {}
+        above = extra.get("read_above")
+        if above:
+            ((count, threshold),) = above.items()
+            out[name] = (count, int(threshold))
+    return out
+
+
+def count_defaults(model: type[BaseModel], given: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
+    """The default of each setting of ``model`` that depends on a count, for the values ``given``: ``{name: value}``.
+
+    For a field declaring ``default_above`` (module docstring) that ``given`` leaves out: that value where the count
+    (given, or its own default) is above the threshold, the field's own default where it is not. A setting given is
+    not returned. ``fit.resolve_params`` writes these into the settings a round records and hashes, and the builders
+    take the same, so one declaration decides both; torch-free.
+    """
+    out: dict[str, t.Any] = {}
+    for name, field in model.model_fields.items():
+        extra = field.json_schema_extra if isinstance(field.json_schema_extra, dict) else {}
+        if name in given or "default_above" not in extra:
+            continue
+        ((count, threshold),) = extra["read_above"].items()
+        value = given.get(count, model.model_fields[count].get_default(call_default_factory=True))
+        try:
+            above = int(value) > int(threshold)
+        except (TypeError, ValueError):
+            above = False  # a count outside its domain: the domain check refuses it, naming the count
+        out[name] = extra["default_above"] if above else field.get_default(call_default_factory=True)
+    return out
+
+
+def unread_by_count(model: type[BaseModel], values: t.Mapping[str, t.Iterable[t.Any]]) -> list[str]:
+    """Why each setting given a value its count never lets be read is refused: one sentence each, none when all are.
+
+    Parameters
+    ----------
+    model : type
+        A domain (a ``Parameters`` subclass).
+    values : mapping
+        For each parameter the user set, every value it may take: one when
+        fixed, a search's list when searched, a range's two ends; a parameter
+        not given takes its default.
+
+    Returns
+    -------
+    list of str
+        A setting read only above a count (:func:`reads_above`) is refused
+        where it may take a value other than its default (the value that does
+        nothing) and **no** value the count may take is above the threshold.
+        Unlike :func:`unread`, a search drawing the count and the setting
+        together passes: its trials above the threshold read the setting.
+    """
+    refusals = []
+    for name, (count, threshold) in sorted(reads_above(model).items()):
+        if name not in values:
+            continue
+        default = model.model_fields[name].get_default(call_default_factory=True)
+        if all(value == default for value in values[name]):
+            continue
+        counts = list(values.get(count, [model.model_fields[count].get_default(call_default_factory=True)]))
+        if any(c > threshold for c in counts):
+            continue
+        held = f"{count} is {counts[-1]!r} here" + ("" if count in values else " (its default)")
+        refusals.append(f"{name} is read only when {count} is above {threshold}, and {held}: leave {name} at "
+                        f"{default!r}, or let {count} be above {threshold} (a search may draw the two together)")
     return refusals
 
 

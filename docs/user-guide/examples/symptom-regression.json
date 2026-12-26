@@ -1,0 +1,27 @@
+{
+  "description": "symptom-regression",
+  "task": {
+    "task": "trait_supervised",
+    "target_kind": "value",
+    "labelling": "symptom_score",
+    "labelling_mode": "session",
+    "level": "session",
+    "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 1, "max_gap_days": 1},
+    "split": "by_group_5folds",
+    "representative": "all"
+  },
+  "protocol": "single_split",
+  "weighting": "per_person",
+  "level_aggregation": {"units": "mean_value", "blocks": "length_weighted"},
+  "rungs": {
+    "baseline": {"model": "dummy_mean", "sources": []},
+    "ridge_steps": {
+      "model": "ridge",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"]
+    }
+  },
+  "selection": {"metric": "mae", "level": "person"},
+  "metrics": {"report": ["mae", "rmse", "r2"], "threshold_policy": null},
+  "bootstrap": {"n": 1000, "seed": 0},
+  "seed": 0
+}

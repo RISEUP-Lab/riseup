@@ -33,6 +33,14 @@ def test_check_tables_passes_with_no_warning(episodic_root):
     assert not re.search(r"\[(fail|warn)", result.stdout, flags=re.IGNORECASE), result.stdout
 
 
+def test_the_users_files_go_to_a_copy_and_the_written_root_keeps_only_the_writers(episodic_root,
+                                                                                    episodic_prepared_root):
+    """So a test reading the written root sees what the demo writer wrote, whichever test ran first."""
+    made = {"features", "labels", "splits"}
+    assert episodic_prepared_root != episodic_root and made <= {p.name for p in episodic_prepared_root.iterdir()}
+    assert not made & {p.name for p in episodic_root.iterdir()}
+
+
 def test_the_feature_sets_label_files_and_split_are_made(episodic_prepared_root, episodic_demo):
     for signal in episodic.FEATURE_SIGNALS:
         store = episodic_prepared_root / "features" / f"E60_L1_S1_{signal}"

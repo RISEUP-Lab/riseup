@@ -45,11 +45,11 @@ def test_a_dry_run_prints_rows_participants_and_range_and_writes_nothing(tmp_pat
     root, _ = _root(tmp_path)
     assert runner.main(["--data-root", str(root), *ARGV, "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "session mode, a value file" in out and "value        : total, a number per session (label_value)" in out
-    assert "label file   : 5 label row(s), one per session, of 5 participant(s)" in out
-    assert "values       : 12 to 30" in out
+    assert "session mode, a value file" in out and "value          : total, a number per session (label_value)" in out
+    assert "label file     : 5 label row(s), one per session, of 5 participant(s)" in out
+    assert "values         : 12 to 30" in out
     assert "1 row(s) of 1 participant(s) hold no value of 'total': no row" in out
-    assert "units        : none recorded" in out
+    assert "units          : none recorded" in out
     assert not (root / "labels").exists()
 
 
@@ -107,7 +107,7 @@ def test_a_sessions_table_places_values_and_gives_occasions(tmp_path, capsys):
                           participants_timestamp=pd.Timestamp("2026-01-01 10:00")).astype(schema.SESSIONS_DTYPES)
     canonical.write_canonical_tables({"sessions": mapped}, root)
     assert runner.main(["--data-root", str(root), *ARGV]) == 0
-    assert "occasions    : 5 occasion(s)" in capsys.readouterr().out
+    assert "occasions      : 5 occasion(s)" in capsys.readouterr().out
     read = labels.read_labelling(root, "total")
     assert read.kind == "value" and set(read.rows["occasion_id"]) == {"occasion-01"}
     assert read.entry["built_from"]["placed_by"] == labels.PLACED_BY_SESSIONS_TABLE
@@ -120,7 +120,7 @@ def test_on_a_root_declaring_a_floor_the_counts_and_the_range_are_exact(tmp_path
     (root / "dataset_description.json").write_text(json.dumps({**description, "DisclosureFloor": 20}), encoding="utf-8", newline="\n")
     assert runner.main(["--data-root", str(root), *ARGV, "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "values       : 12 to 30" in out
+    assert "values         : 12 to 30" in out
     assert re.search(r"\d+ label row\(s\), one per session, of \d+ participant\(s\)", out), out
     assert "<20" not in out
 

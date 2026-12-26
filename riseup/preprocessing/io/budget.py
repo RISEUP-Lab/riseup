@@ -45,12 +45,14 @@ SHARD_SELECTIONS: tuple[str, ...] = ("spread", "prefix")
 
 
 class OverBudget(ValueError):
-    """A read refused over the byte budget, or because it could not be priced; the message is the refusal.
+    """The error raised when a read is over the byte budget, or cannot be priced; the message says which.
 
-    A ``ValueError``, so a caller refusing any bad input refuses it too; a
-    runner catches it by name, so the same refusal exits with one code
-    whichever read met it first.
+    The byte budget is the most RISE UP reads at once without being asked to:
+    3 GiB, unless the caller gives another. It is a ``ValueError``, so a caller
+    that catches ``ValueError`` catches it too.
     """
+
+    # A runner catches it by name, so the same refusal exits with one code whichever read met it first.
 
 
 def table_bytes(
@@ -296,8 +298,14 @@ def refusal(
     force_flag: str = "--force-full-read",
     budget_flag: str = "--byte-budget-gib",
     root: StorePath | None = None,
+    writes: bool = False,
 ) -> str | None:
     """The message to print when a read is over budget, or ``None`` to proceed.
+
+    The same budget prices what a run would write (``writes=True``): the
+    vectors a foundation model's run stores, for instance. The refusal is the
+    same; its words say "write", and an unpriced write says what was not
+    priced ("how much it would write is unknown") on every root.
 
     The refusal is the same on every root; its **words** follow the root's kind.
     Only a ``gs://`` root is read "through the VM" of a governed workspace, so
@@ -317,6 +325,8 @@ def refusal(
     hint : str
         One line naming the cheaper alternative, e.g.
         ``"python -m riseup.run.check_tables --data-root <root> --shards 25"``.
+        Empty where there is none: the message then says only how to allow the
+        read.
     budget : int, optional
         ``None`` (default) reads :data:`BYTE_BUDGET_WARN` **at call time**, so a
         test can lower the module constant and every runner sees it.
@@ -328,6 +338,9 @@ def refusal(
         The root being read, which chooses the wording: a ``gs://`` URI, or
         ``None`` (the kind is not known), keeps the platform sentence; any other
         root drops it.
+    writes : bool, optional
+        Whether ``estimated`` is what the run would write rather than read.
+        Default ``False``.
 
     Returns
     -------
@@ -342,24 +355,28 @@ def refusal(
         return None
     governed = root is None or paths.is_gcs(root)
     over = "" if estimated is None else f" (budget {human(budget)})"
+    verb, noun = ("write", "write") if writes else ("read", "read")
     if governed:
-        volume = "could not be priced" if estimated is None else f"would read about {human(estimated)}"
+        volume = "could not be priced" if estimated is None else f"would {verb} about {human(estimated)}"
+        unknown = ": how much it would write is unknown" if estimated is None and writes else ""
         why = (
-            f"error: this run {volume} through the VM{over}.\n"
-            "       A read this large through the VM is one a governed platform may\n"
+            f"error: this run {volume} through the VM{over}{unknown}.\n"
+            f"       A {noun} this large through the VM is one a governed platform may\n"
             "       flag: make it deliberately.\n\n"
         )
+    elif estimated is None and writes:
+        why = "error: this run could not be priced: how much it would write is unknown.\n\n"
     elif estimated is None:
         why = (
             "error: this run could not be priced: the store's listing holds no such table,\n"
             "       so how much it would read is unknown.\n\n"
         )
     else:
-        why = f"error: this run would read about {human(estimated)}{over}.\n\n"
+        why = f"error: this run would {verb} about {human(estimated)}{over}.\n\n"
     return (
         why
-        + f"       A smaller read answers the same question:\n           {hint}\n\n"
-        f"       If you really want this read, raise {budget_flag} or add {force_flag}."
+        + (f"       A smaller {noun} answers the same question:\n           {hint}\n\n" if hint else "")
+        + f"       If you really want this {noun}, raise {budget_flag} or add {force_flag}."
     )
 
 
@@ -385,10 +402,12 @@ def add_budget_arguments(parser: "argparse.ArgumentParser | argparse._ArgumentGr
     lifts it entirely. Unset, the budget is :data:`BYTE_BUDGET_WARN`, read at
     call time by :func:`refusal`.
     """
+    # Written into the help, in the form ``run._entry``'s formatters give a default: the option's own default is
+    # ``None`` (the budget is read when the command runs), for which they show nothing.
     default_gib = BYTE_BUDGET_WARN / _GIB
     parser.add_argument(
         "--byte-budget-gib", type=_positive_gib, default=None, metavar="GIB",
-        help=f"Refuse a read above this many GiB (default {default_gib:g}).",
+        help=f"Refuse a read above this many GiB (default: {default_gib:g}).",
     )
     parser.add_argument(
         "--force-full-read", action="store_true",

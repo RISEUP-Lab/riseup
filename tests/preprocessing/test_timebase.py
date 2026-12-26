@@ -7,6 +7,8 @@ transitions *at* local midnight (the case that breaks naive implementations),
 and a zone with no DST at all.
 """
 
+import math
+import re
 from zoneinfo import ZoneInfoNotFoundError
 
 import numpy as np
@@ -212,15 +214,136 @@ def test_fewer_than_two_samples_has_no_interval_and_so_no_break():
         assert breaks["max_gap_s"] == pytest.approx(1.5 / 4.0)
 
 
-@pytest.mark.parametrize("fs", [0, -1])
-def test_a_non_positive_rate_is_refused(fs):
+@pytest.mark.parametrize("fs", [0, -1, float("nan"), float("inf")])
+def test_a_rate_that_is_not_positive_and_finite_is_refused(fs):
     with pytest.raises(ValueError, match="fs must be positive"):
         timebase.find_breaks(_axis(10), fs=fs)
 
 
-def test_a_non_positive_max_gap_s_is_refused():
+@pytest.mark.parametrize("max_gap_s", [0.0, -1.0, float("nan")])
+def test_a_non_positive_max_gap_s_is_refused(max_gap_s):
     with pytest.raises(ValueError, match="max_gap_s must be positive"):
-        timebase.find_breaks(_axis(10), fs=4.0, max_gap_s=0.0)
+        timebase.find_breaks(_axis(10), fs=4.0, max_gap_s=max_gap_s)
+
+
+def test_a_tolerance_below_one_sampling_interval_is_refused():
+    # At 4 Hz consecutive samples are 0.25 s apart: a tolerance of 0.2 s made
+    # every one of the 399 intervals a break, so nothing was continuous.
+    with pytest.raises(ValueError, match=r"at least 0\.248757 s at 4 Hz, got 0\.2: .* one sampling interval, "
+                                         r"1/fs = 0\.25 s"):
+        timebase.find_breaks(_axis(400), fs=4.0, max_gap_s=0.2)
+
+
+def _block(n, *, fs):
+    """One block of ``n`` samples placed on its own measured rate ``fs``, as the EmbracePlus adapter places each."""
+    offsets_ns = np.round(np.arange(n) * (1e9 / fs)).astype("int64")
+    return (np.datetime64("2026-01-01T00:00:00", "ns") + offsets_ns.astype("timedelta64[ns]"))
+
+
+def test_a_tolerance_of_one_declared_interval_holds_a_block_whose_clock_runs_slow():
+    # A block at a nominal 1 Hz and measured at 0.9951 Hz, a little slower than
+    # the slowest block measured on EmbracePlus recordings: its samples lie
+    # 1.0049 s apart, within a 1 s tolerance and its margin, so a tolerance of
+    # one nominal interval cuts nowhere inside the block.
+    breaks = timebase.find_breaks(_block(1800, fs=0.9951), fs=0.9951, max_gap_s=1.0)
+    assert breaks["index"].size == 0
+    # The record states the tolerance as given; the margin is the rule's.
+    assert breaks["max_gap_s"] == 1.0
+    timebase.check_max_gap_s(1.0, fs=0.99999)
+
+
+def test_a_gap_past_the_tolerance_and_its_margin_is_a_break():
+    axis = _axis(400, step_ms=1000, gap_at=199, gap_s=0.006)  # one interval of 1.006 s
+    breaks = timebase.find_breaks(axis, fs=1.0, max_gap_s=1.0)
+    np.testing.assert_array_equal(breaks["index"], [199])
+    within = _axis(400, step_ms=1000, gap_at=199, gap_s=0.004)  # 1.004 s, within 1 s and its 0.5 %
+    assert timebase.find_breaks(within, fs=1.0, max_gap_s=1.0)["index"].size == 0
+
+
+def test_a_tolerance_short_of_one_interval_by_more_than_the_margin_is_refused():
+    with pytest.raises(ValueError, match=r"at least 0\.995025 s at 1 Hz, got 0\.99: with the 0\.5 % added"):
+        timebase.check_max_gap_s(0.99, fs=1.0)
+    assert timebase.shortest_max_gap_s(1.0) == pytest.approx(1.0 / (1.0 + timebase.GAP_TOLERANCE_MARGIN))
+    # The shortest value the refusal names, as it prints it, is accepted.
+    timebase.check_max_gap_s(0.995025, fs=1.0)
+
+
+def test_a_declared_rate_holds_a_tolerance_to_the_plain_interval():
+    # A command checks the rates the device records skin conductance at before
+    # any recording is read. 0.999 s passes at a measured 1 Hz (with
+    # its margin it reaches 1 s), but a block 0.45 % slow inside a session whose
+    # median rate is 1 Hz, well within the margin, is then cut at every
+    # interval: the tolerance has spent the margin meant for the clock. One
+    # second holds the same block.
+    slow = _block(600, fs=0.9955)
+    assert timebase.find_breaks(slow, fs=1.0, max_gap_s=0.999)["index"].size == 599
+    assert timebase.find_breaks(slow, fs=1.0, max_gap_s=1.0)["index"].size == 0
+    timebase.check_max_gap_s(0.999, fs=1.0)
+    with pytest.raises(ValueError, match=r"at least one sampling interval, 1/fs = 1 s at 1 Hz, "
+                                         r"got 0\.999"):
+        timebase.check_max_gap_s(0.999, fs=1.0, declared=True)
+    timebase.check_max_gap_s(1.0, fs=1.0, declared=True)
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("fs", [1.0, 2.0, 3.0, 4.0, 0.99999, 64.0])
+def test_the_shortest_value_a_refusal_names_is_accepted(fs, declared):
+    # The value is rounded up where it is printed, so a user typing it back is
+    # never refused: at 4 Hz the shortest is 0.24875621... s, printed 0.248757.
+    with pytest.raises(ValueError) as refused:
+        timebase.check_max_gap_s(1e-6, fs=fs, declared=declared)
+    named = float(re.search(r"(?:at least|1/fs =) ([0-9.]+) s at", str(refused.value)).group(1))
+    timebase.check_max_gap_s(named, fs=fs, declared=declared)
+
+
+def test_any_tolerance_accepted_at_a_measured_rate_cuts_no_interval_of_a_uniform_axis():
+    # One expression for the margin, in the axis's unit: whatever rate is
+    # worked out from a uniform axis of whole nanoseconds, its shortest
+    # accepted tolerance is accepted and cuts none of its intervals, and a
+    # hair less is refused.
+    rng = np.random.default_rng(0)
+    for step_ns in rng.integers(1_000_000, 10_000_000_000, size=2000):
+        axis = np.datetime64("2026-01-01T00:00:00", "ns") + (np.arange(50) * int(step_ns)).astype("timedelta64[ns]")
+        fs = timebase.infer_sampling_rate(axis)
+        shortest = timebase.shortest_max_gap_s(fs)
+        timebase.check_max_gap_s(shortest, fs=fs)
+        for tolerance in (shortest, shortest * 1.001, 1.0 / fs):
+            assert timebase.find_breaks(axis, fs=fs, max_gap_s=tolerance)["index"].size == 0, (step_ns, tolerance)
+        with pytest.raises(ValueError):
+            timebase.check_max_gap_s(math.nextafter(shortest, 0.0), fs=fs)
+
+
+def test_the_default_tolerance_takes_no_margin():
+    # 1.5 intervals at the measured rate is the default's rule, unchanged by
+    # the margin a given tolerance takes: at 4 Hz an interval of 0.376 s,
+    # 1 ms past 0.375 s, is a break, as it was before the margin existed.
+    axis = _axis(400, gap_at=199, gap_s=0.126)
+    breaks = timebase.find_breaks(axis, fs=4.0)
+    np.testing.assert_array_equal(breaks["index"], [199])
+    assert breaks["max_gap_s"] == pytest.approx(0.375)
+
+
+def test_a_tolerance_of_exactly_one_sampling_interval_is_accepted():
+    breaks = timebase.find_breaks(_axis(400), fs=4.0, max_gap_s=0.25)
+    assert breaks["index"].size == 0
+    assert breaks["max_gap_s"] == 0.25
+
+
+def test_the_default_tolerance_passes_the_check_at_any_rate():
+    # 1.5 sampling intervals is above one at every rate, so no caller that
+    # leaves the tolerance to the default can be refused by the rule.
+    for fs in (0.5, 1.0, 4.0, 32.0, 64.0, 100.0):
+        assert timebase.find_breaks(_axis(10), fs=fs)["max_gap_s"] == pytest.approx(1.5 / fs)
+
+
+def test_check_max_gap_s_without_a_rate_checks_only_the_sign():
+    timebase.check_max_gap_s(None)
+    timebase.check_max_gap_s(0.001)
+    timebase.check_max_gap_s(None, fs=4.0)
+    with pytest.raises(ValueError, match="max_gap_s must be positive"):
+        timebase.check_max_gap_s(0.0)
+    with pytest.raises(ValueError, match="one sampling interval"):
+        timebase.check_max_gap_s(0.001, fs=4.0)
 
 
 # --- session_spans: where a participant's recording starts and stops --------
@@ -315,3 +438,78 @@ def test_an_empty_table_has_no_spans():
     spans = timebase.session_spans(_session_epochs(("s", "2026-01-01", "2026-01-01")).iloc[0:0], 60)
     assert spans.empty
     assert list(spans.columns) == timebase.SESSION_SPAN_COLUMNS
+
+
+# --- overlapping spans ------------------------------------------------------
+
+
+def _spans(rows):
+    return pd.DataFrame(rows, columns=["who", "start", "end"],
+                        index=[f"s{i}" for i in range(len(rows))]).astype({"start": "datetime64[ns]",
+                                                                         "end": "datetime64[ns]"})
+
+
+def test_spans_that_overlap_by_any_amount_are_paired_and_spans_that_touch_are_not():
+    t = pd.Timestamp("2026-03-01")
+    h = pd.Timedelta(hours=1)
+    spans = _spans([
+        ("a", t, t + 5 * h),            # s0
+        ("a", t + 5 * h, t + 9 * h),    # s1 touches s0
+        ("a", t + 8 * h, t + 10 * h),   # s2 starts inside s1
+        ("b", t, t + 48 * h),           # s3
+        ("b", t + 2 * h, t + 3 * h),    # s4 inside s3
+        ("b", t + 40 * h, t + 50 * h),  # s5 inside s3, which ends after s4
+        ("c", t, t + h),                # s6 another person, at the same time
+    ])
+    found = timebase.overlapping_spans(spans, group="who", start="start", end="end")
+    assert found.values.tolist() == [["a", "s1", "s2"], ["b", "s3", "s4"], ["b", "s3", "s5"]]
+
+
+def test_no_overlap_and_a_missing_time_give_no_pair():
+    t = pd.Timestamp("2026-03-01")
+    spans = _spans([("a", t, t + pd.Timedelta(hours=1)), ("a", pd.NaT, pd.NaT),
+                    ("a", t + pd.Timedelta(hours=2), pd.NaT)])
+    found = timebase.overlapping_spans(spans, group="who", start="start", end="end")
+    assert found.empty and list(found.columns) == ["who", *timebase.OVERLAP_COLUMNS]
+
+
+# --- check_naive_times ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        pd.Series(pd.date_range("2025-02-03", periods=3, freq="min")),
+        pd.date_range("2025-02-03", periods=3, freq="min"),
+        pd.date_range("2025-02-03", periods=3, freq="min").to_numpy(),
+        list(pd.date_range("2025-02-03", periods=3, freq="min")),
+        np.array([None, pd.Timestamp("2025-02-03")], dtype=object),
+        np.array([], dtype=object),
+        np.arange(3.0),
+        ["2025-02-03T08:00:00", None],
+        pd.Series(["2025-02-03 08:00"], dtype="string"),
+        ["not a time"],
+        pd.Series(pd.date_range("2025-02-03", periods=2, freq="min")).astype("timestamp[ns][pyarrow]"),
+    ],
+)
+def test_check_naive_times_accepts_times_without_a_zone(times):
+    timebase.check_naive_times(times, name="time")
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        pd.Series(pd.date_range("2025-02-03", periods=3, freq="min", tz="Europe/London")),
+        pd.date_range("2025-02-03", periods=3, freq="min", tz="UTC"),
+        list(pd.date_range("2025-02-03", periods=3, freq="min", tz="Europe/Rome")),
+        np.array([pd.NaT, pd.Timestamp("2025-02-03", tz="UTC")], dtype=object),
+        pd.Series(pd.date_range("2025-02-03", periods=2, freq="min", tz="UTC")).astype(
+            "timestamp[ns, tz=UTC][pyarrow]"
+        ),
+        [None, "2025-02-03T08:00:00+01:00"],
+        pd.Series(["2025-02-03T08:00:00Z"], dtype="string"),
+    ],
+)
+def test_check_naive_times_refuses_a_zone_and_names_it(times):
+    with pytest.raises(ValueError, match=r"the 'timestamp' column: the times carry a time zone \(.+\)"):
+        timebase.check_naive_times(times, name="the 'timestamp' column")

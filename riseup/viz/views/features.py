@@ -504,7 +504,7 @@ def feature_windows(
     ends = pd.to_datetime(frame["window_end"]) if len(frame) else pd.Series(dtype="datetime64[ns]")
     joined = np.zeros(len(frame), dtype=bool)
     if len(frame) > 1:
-        same_step = (starts.diff() == pd.Timedelta(days=step)).to_numpy()
+        same_step = (starts.diff() == pd.Timedelta(step, "D")).to_numpy()
         same_session = (sessions.fillna("") == sessions.fillna("").shift()).to_numpy()
         joined = same_step & same_session
         joined[0] = False
@@ -589,7 +589,7 @@ def window_table(view: FeatureWindows, chosen: t.Sequence[FeaturePanel]) -> pd.D
     w = view.windows
     table = pd.DataFrame({
         "First day": w["window_start"].dt.strftime("%a %d %b %Y"),
-        "Last day": (w["window_end"] - pd.Timedelta(days=1)).dt.strftime("%a %d %b %Y"),
+        "Last day": (w["window_end"] - pd.Timedelta(1, "D")).dt.strftime("%a %d %b %Y"),
         "Rhythm checks": [reasons_words(r) for r in w["reasons"]],
     })
     if view.windows["session_id"].notna().any():

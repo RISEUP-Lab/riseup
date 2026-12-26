@@ -449,7 +449,7 @@ def _pick_dates(rec: recording_view.Recording, session: str | None, long_others)
     if not n_days:
         return None, None
     first = pd.Timestamp(start)
-    return n_days, (first, first + pd.Timedelta(days=n_days))
+    return n_days, (first, first + pd.Timedelta(n_days, "D"))
 
 
 # --- Actigram -------------------------------------------------------------------

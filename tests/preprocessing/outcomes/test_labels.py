@@ -804,6 +804,159 @@ def test_a_supplied_table_of_another_format_is_refused(tmp_path):
         labels.read_label_table(path)
 
 
+# --- a label file's dates: ISO 8601 text, or a date type; anything else named by its rows -----------------------
+
+_SPAN_HEADER = "participant_id,label_start,label_end,label_state\n"
+
+
+def _supplied(tmp_path, lines, suffix=".csv"):
+    path = tmp_path / f"mine{suffix}"
+    text = _SPAN_HEADER + "".join(f"{line}\n" for line in lines)
+    path.write_text(text.replace(",", "\t") if suffix == ".tsv" else text, encoding="utf-8", newline="\n")
+    return path
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".tsv"])
+def test_a_supplied_date_in_iso_basic_form_is_read_as_that_day(tmp_path, suffix):
+    """``20250218`` is the 18th of February 2025, not a number read as nanoseconds after 1970."""
+    read = labels.read_label_table(_supplied(tmp_path, ["p1,20250218,2025-02-20,episode"], suffix))
+    assert str(read["label_start"].dtype) == "datetime64[ns]"
+    assert read["label_start"].tolist() == [pd.Timestamp("2025-02-18")]
+    labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True)
+
+
+@pytest.mark.parametrize("written", ["03/04/2025", "2025/04/03", "2025", "3 April 2025", "2025-04-03T00:00:00Z"])
+def test_a_supplied_date_in_another_form_is_left_as_written_and_refused_with_its_row(tmp_path, written):
+    """Never read as a day it might not be (``03/04/2025`` was read month first, as the 4th of March): the reader
+    leaves the column as written, and the gate names the column and the row."""
+    from riseup.preprocessing import schema
+
+    read = labels.read_label_table(_supplied(tmp_path, ["p1,2025-02-18,2025-02-20,episode",
+                                                        f"p2,{written},2025-04-05,episode"]))
+    assert read["label_start"].tolist() == ["2025-02-18", written]
+    assert str(read["label_end"].dtype) == "datetime64[ns]"
+    with pytest.raises(schema.SchemaError) as refused:
+        labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True)
+    message = str(refused.value)
+    assert message.startswith("label file 'mine': 'label_start' holds a value that is not a calendar date in ISO "
+                              "8601 without a time zone on 1 row(s): ")
+    assert f"row 2 ({written!r}), counting the first row of values as row 1" in message
+    assert "'label_end'" not in message
+
+
+def test_the_first_five_rows_at_fault_are_named_and_the_rest_counted(tmp_path):
+    from riseup.preprocessing import schema
+
+    read = labels.read_label_table(_supplied(tmp_path, [f"p{i},0{i}/04/2025,2025-05-01,episode"
+                                                        for i in range(1, 9)]))
+    with pytest.raises(schema.SchemaError, match=r"on 8 row\(s\): row 1 \('01/04/2025'\), .*row 5 \('05/04/2025'\), "
+                                                 r"and 3 more, counting"):
+        labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True)
+
+
+def test_a_column_mixing_dates_and_date_times_is_read_whole_and_the_time_refused(tmp_path):
+    """Read by ``format="ISO8601"``, so the second value is not misread by the format of the first; the time of
+    day is then refused by the gate's midnight check, never dropped."""
+    read = labels.read_label_table(_supplied(tmp_path, ["p1,2025-02-18,2025-02-20,episode",
+                                                        "p2,2025-03-01 09:30,2025-03-05,episode"]))
+    assert read["label_start"].tolist() == [pd.Timestamp("2025-02-18"), pd.Timestamp("2025-03-01 09:30")]
+    with pytest.raises(Exception, match="time component"):
+        labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True)
+
+
+@pytest.mark.parametrize("store", ["date32", "timestamp_us"])
+def test_a_supplied_parquet_files_dates_are_still_restored(tmp_path, store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    days = (STATE["label_start"].dt.date.tolist(), STATE["label_end"].dt.date.tolist())
+    columns = ([pa.array(d, pa.date32()) for d in days] if store == "date32" else
+               [pa.array(STATE[c], pa.timestamp("us")) for c in ("label_start", "label_end")])
+    pq.write_table(pa.table({"participant_id": STATE["participant_id"].astype(str).tolist(),
+                             "label_start": columns[0], "label_end": columns[1],
+                             "label_state": STATE["label_state"].astype(str).tolist()}), tmp_path / "mine.parquet")
+    read = labels.read_label_table(tmp_path / "mine.parquet")
+    pd.testing.assert_frame_equal(read, STATE)
+    assert labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True) == \
+        labeling.label_source_version(STATE)
+
+
+@pytest.mark.parametrize("arrow_type", ["date32", "timestamp_us"])
+def test_dates_in_pyarrows_own_types_are_restored_and_keep_their_version(tmp_path, arrow_type):
+    """A frame of ``pd.ArrowDtype`` dates saved with ``to_parquet`` reads back in pyarrow's types
+    (``date32[day][pyarrow]``), as polars and ``dtype_backend="pyarrow"`` give them: restored as before, so a file
+    sealed so reads as the labelling it was, with the same version."""
+    import pyarrow as pa
+
+    def arrow(column):
+        if arrow_type == "date32":
+            return pd.array(list(STATE[column].dt.date), dtype=pd.ArrowDtype(pa.date32()))
+        return STATE[column].astype(pd.ArrowDtype(pa.timestamp("us")))
+
+    frame = STATE.assign(label_start=arrow("label_start"), label_end=arrow("label_end"))
+    frame.to_parquet(tmp_path / "mine.parquet", index=False)
+    assert isinstance(pd.read_parquet(tmp_path / "mine.parquet")["label_start"].dtype, pd.ArrowDtype)
+    read = labels.read_label_table(tmp_path / "mine.parquet")
+    pd.testing.assert_frame_equal(read, STATE)
+    (tmp_path / "labels").mkdir()
+    frame.to_parquet(tmp_path / "labels" / "fever_state.parquet", index=False)
+    got = labels.read_labelling(tmp_path, "fever_state")
+    assert got.label_source_version == labeling.label_source_version(STATE)
+    pd.testing.assert_frame_equal(got.rows, STATE)
+
+
+def test_a_pyarrow_timestamp_with_a_time_zone_is_refused_with_its_rows(tmp_path):
+    import pyarrow as pa
+
+    from riseup.preprocessing import schema
+
+    zoned = STATE["label_start"].astype(pd.ArrowDtype(pa.timestamp("us", tz="UTC")))
+    with pytest.raises(schema.SchemaError, match=r"'label_start' holds a value .* on 4 row\(s\): row 1 \("):
+        labels.write_label_file(tmp_path, "fever_state", STATE.assign(label_start=zoned), mode="span", dry_run=True)
+
+
+def test_a_number_in_a_date_column_is_never_read_as_a_date(tmp_path):
+    """A parquet file that stores ``20250218`` as an integer is refused with its rows, not read as a day nor as
+    nanoseconds after 1970."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from riseup.preprocessing import schema
+
+    pq.write_table(pa.table({"participant_id": ["p1"], "label_start": [20250218], "label_end": [20250220],
+                             "label_state": ["episode"]}), tmp_path / "mine.parquet")
+    read = labels.read_label_table(tmp_path / "mine.parquet")
+    assert str(read["label_start"].dtype) == "int64"
+    with pytest.raises(schema.SchemaError, match=r"'label_start' holds a value that is not a calendar date .* "
+                                                 r"row 1 \('20250218'\); 'label_end' .* a number is never read"):
+        labels.write_label_file(tmp_path, "mine", read, mode="span", dry_run=True)
+
+
+def test_a_python_frame_of_iso_text_dates_is_written_as_its_dates_and_other_text_refused(tmp_path):
+    """``write_label_file`` restores a caller's frame as a reader restores a file: the same version as the frame
+    of dates, and a date in another form refused with its row."""
+    from riseup.preprocessing import schema
+
+    text = STATE.assign(label_start=STATE["label_start"].dt.strftime("%Y-%m-%d"),
+                        label_end=STATE["label_end"].dt.strftime("%Y%m%d"))
+    assert labels.write_label_file(tmp_path, "fever_state", text, mode="span") == \
+        labeling.label_source_version(STATE)
+    pd.testing.assert_frame_equal(labels.read_labelling(tmp_path, "fever_state").rows, STATE)
+    other = text.assign(label_end=["20/01/2022", "2022-01-31", "2022-02-10", "2022-03-01"])
+    with pytest.raises(schema.SchemaError, match=r"'label_end' .* on 1 row\(s\): row 1 \('20/01/2022'\)"):
+        labels.write_label_file(tmp_path, "fever_state", other, mode="span", overwrite=True)
+
+
+def test_a_stored_file_with_dates_as_text_in_another_form_is_refused_on_reading(tmp_path):
+    from riseup.preprocessing import schema
+
+    (tmp_path / "labels").mkdir()
+    STATE.assign(label_start=["2022-01-01", "21/01/2022", "2022-02-01", "2022-01-01"]).to_parquet(
+        tmp_path / "labels" / "fever_state.parquet")
+    with pytest.raises(schema.SchemaError, match=r"label file 'fever_state': 'label_start' .* row 2 \('21/01/2022'\)"):
+        labels.read_labelling(tmp_path, "fever_state")
+
+
 def test_a_dry_run_write_makes_every_check_and_writes_nothing(tmp_path):
     """What the label command's ``--dry-run`` asks of the writer: the version it would seal, and every refusal the
     write would make, the file's existence included, with nothing written."""
@@ -823,3 +976,153 @@ def test_a_dry_run_write_makes_every_check_and_writes_nothing(tmp_path):
     labels.write_label_file(tmp_path, "fever_state", STATE.iloc[:2], mode="span", overwrite=True, dry_run=True)
     assert (tmp_path / "labels" / labels.CATALOGUE_FILENAME).read_bytes() == before
     assert len(pd.read_parquet(tmp_path / "labels" / "fever_state.parquet")) == len(STATE)
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(lambda root: labels.read_catalogue(root), id="read_catalogue"),
+    pytest.param(lambda root: labels.list_labellings(root), id="list_labellings"),
+    pytest.param(lambda root: labels.read_labelling(root, "fever_state"), id="read_labelling"),
+    pytest.param(lambda root: labels.read_labelling(root), id="read_labelling-participants"),
+    pytest.param(lambda root: labels.read_events(root, "fever_state", role="anchors"), id="read_events"),
+    pytest.param(lambda root: labels.read_states(root, "fever_state"), id="read_states"),
+    pytest.param(lambda root: labels.write_catalogue(root, {"fever_state": {"family": "infection"}}),
+                 id="write_catalogue"),
+    pytest.param(lambda root: labels.read_label_table(f"{root}/fever_state.parquet"), id="read_label_table"),
+    pytest.param(lambda root: labels.write_label_file(root, "fever_state", STATE, mode="span",
+                                                      entry={"family": "infection"}), id="write_label_file"),
+    pytest.param(lambda root: labels.write_label_file(root, "fever_state", STATE, mode="span", dry_run=True),
+                 id="write_label_file-dry_run"),
+    pytest.param(lambda root: labels.write_states_file(root, "detector", _rows([
+        ("p1", "2022-01-01", "2022-01-20", "burn_in"), ("p1", "2022-01-21", "2022-01-31", "ready")]), entry=None),
+                 id="write_states_file"),
+])
+def test_a_cloud_location_without_its_filesystem_is_refused_by_every_label_function(tmp_path, monkeypatch, call):
+    """Taken as a path of this computer, ``gs://`` names a folder ``gs:`` in the current one, which would read as
+    empty and be written to. ``pd.read_parquet`` would look for the bucket itself, so it is stood in for here."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pd, "read_parquet", lambda *a, **k: pytest.fail("reached for the cloud location"))
+    with pytest.raises(ValueError, match="is a URI but no filesystem= was given"):
+        call("gs://bucket/study")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_cloud_location_with_its_filesystem_is_written_and_read(tmp_path, monkeypatch):
+    from pyarrow import fs
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bucket").mkdir()
+    bucket = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+    root = "gs://bucket/study"
+    version = labels.write_label_file(root, "fever_state", STATE, mode="span", entry={"family": "infection"},
+                                      filesystem=bucket)
+    assert labels.list_labellings(root, filesystem=bucket)["name"].tolist() == ["fever_state"]
+    assert labels.read_labelling(root, "fever_state", filesystem=bucket).label_source_version == version
+    assert [p.name for p in tmp_path.iterdir()] == ["bucket"]
+
+
+# --- every refusal comes before a byte is written, and a dry run makes every one ----------------------------
+
+
+def _tree(root) -> dict:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _too_large(monkeypatch):
+    monkeypatch.setattr(labels.budget, "BYTE_BUDGET_WARN", 100)
+
+
+@pytest.mark.parametrize("entry, prepare, error, match", [
+    pytest.param({labels.OTHER_EVENTS_KEY: "mood"}, None, ValueError, "only an other-events table's entry carries",
+                 id="another-kind-of-entry"),
+    pytest.param({"description": "a mood"}, "catalogue", ValueError, "is not valid JSON", id="a-broken-catalogue"),
+    pytest.param(None, "catalogue", ValueError, "is not valid JSON", id="a-broken-catalogue-and-no-entry"),
+    pytest.param({"description": "a mood"}, "size", labels.budget.OverBudget, "would be .*, above the byte budget of",
+                 id="too-large"),
+    pytest.param({"selections": ["main"]}, None, ValueError, "declares selections that cannot be read: 'selections' is "
+                 "a list", id="selections-that-cannot-be-read"),
+])
+def test_a_dry_run_and_the_write_refuse_alike_and_nothing_is_written(root, monkeypatch, entry, prepare, error, match):
+    """These came after the label file was written, which stayed without its entry, and a dry run made none of them."""
+    if prepare == "catalogue":
+        (root / "labels" / labels.CATALOGUE_FILENAME).write_text("{not json", encoding="utf-8", newline="\n")
+    elif prepare == "size":
+        _too_large(monkeypatch)
+    before = _tree(root)
+    refusals = []
+    for dry_run in (True, False):
+        with pytest.raises(error, match=match) as refused:
+            labels.write_label_file(root, "mood", SESSIONS, mode="session", entry=entry, dry_run=dry_run)
+        refusals.append(str(refused.value))
+        assert _tree(root) == before
+    assert refusals[0] == refusals[1]
+
+
+def test_what_a_dry_run_accepts_the_write_accepts_and_seals_with_the_same_version(root):
+    entry = {"description": "a mood", "selections": {"main": {"states": ["low"]}}}
+    before = _tree(root)
+    version = labels.write_label_file(root, "mood", SESSIONS, mode="session", entry=entry, dry_run=True)
+    assert _tree(root) == before
+    assert labels.write_label_file(root, "mood", SESSIONS, mode="session", entry=entry) == version
+    assert labels.read_labelling(root, "mood").label_source_version == version
+
+
+# --- a malformed catalogue is refused with its reason, and one bad entry hides no other file ----------------
+
+
+@pytest.mark.parametrize("text, match", [
+    ("{not json", "labels/_CATALOGUE.json is not valid JSON"),
+    ("[]", "labels/_CATALOGUE.json is a list, and a catalogue is a JSON object holding a 'files' mapping"),
+    ("{}", "labels/_CATALOGUE.json has no 'files' mapping"),
+    ('{"files": []}', "labels/_CATALOGUE.json has no 'files' mapping"),
+])
+def test_a_malformed_catalogue_is_refused_with_the_reason(root, text, match):
+    (root / "labels" / labels.CATALOGUE_FILENAME).write_text(text, encoding="utf-8", newline="\n")
+    for read in (lambda: labels.list_labellings(root), lambda: labels.read_labelling(root, "fever_state"),
+                 lambda: labels.write_label_file(root, "mood", SESSIONS, mode="session")):
+        with pytest.raises(ValueError, match=match):
+            read()
+
+
+@pytest.mark.parametrize("change, reason", [
+    pytest.param({"selections": {"main": {"role": "primary"}}}, "selection 'main' has no 'states'", id="no-states"),
+    pytest.param({"selections": ["main"]}, "'selections' is a list", id="selections-a-list"),
+    pytest.param({"selections": {"main": "hot_a"}}, "selection 'main' has no 'states'", id="a-selection-a-text"),
+    pytest.param({"selections": {"main": {"states": "hot_a"}}}, "the 'states' of selection 'main' is a text",
+                 id="states-a-text"),
+    pytest.param({"selections": {"main": {"states": [1]}}}, r"the 'states' of selection 'main' holds \[1\]",
+                 id="states-numbers"),
+    pytest.param({"control_states": 3}, "'control_states' is a number", id="controls-a-number"),
+    pytest.param({"control_states": ["cold"], "selections": {"main": {"states": ["cold"]}}},
+                 "selections name control states", id="a-control-selected"),
+])
+def test_one_bad_entry_is_named_and_hides_no_other_file(root, change, reason):
+    files = _entries()
+    files["fever_state.parquet"].pop("selections")
+    files["fever_state.parquet"].update(change)
+    _catalogue(root, files)
+    with pytest.warns(UserWarning, match=f"the entry of fever_state.parquet cannot be read as it stands.*{reason}"):
+        listed = labels.list_labellings(root).set_index("name")
+    assert list(listed.index) == ["anxiety_trait", "fever_state"]
+    assert listed.loc["fever_state", "selections"] == [] and listed.loc["fever_state", "family"] == "infection"
+    assert listed.loc["anxiety_trait", "selections"] == ["main", "strict"]
+    assert labels.read_labelling(root, "anxiety_trait", selection="main").selection == "main"
+    # The file itself still reads whole; only a selection of it, which the entry cannot give, is refused.
+    assert len(labels.read_labelling(root, "fever_state").rows) == len(STATE)
+    with pytest.raises(ValueError, match=f"selection 'main' cannot be applied.*fever_state.parquet.*{reason}"):
+        labels.read_labelling(root, "fever_state", selection="main")
+
+
+def test_an_entry_that_is_no_object_refuses_its_own_file_only(root):
+    _catalogue(root, {**_entries(), "fever_state.parquet": "a fever"})
+    with pytest.warns(UserWarning, match="the entry of fever_state.parquet"):
+        listed = labels.list_labellings(root).set_index("name")
+    assert listed.loc["fever_state", "in_catalogue"] and listed.loc["fever_state", "label_source_version"] is None
+    assert len(labels.read_labelling(root, "anxiety_trait").rows) == len(TRAIT)
+    with pytest.raises(ValueError, match="entry of fever_state.parquet is a text, and an entry is an object"):
+        labels.read_labelling(root, "fever_state")
+
+
+def test_states_recorded_with_their_counts_are_read_by_their_names(root):
+    """A mapping whose keys are the states is a list of states too, as it always was read."""
+    entry = {"control_states": ["cold"], "states": {"cold": 2, "hot_a": 1}, "selections": {"main": {"states": ["hot_a"]}}}
+    assert labels.selections_of(entry)["main"] == (frozenset({"hot_a"}), frozenset({"hot_a"}))

@@ -39,11 +39,26 @@ a caller of :func:`run` in its own process does first.
 ``run_rounds``     every (rung, round) fitted, with ``analysis``'s functions lent to ``models``
 ``record``         the scored rows handed to ``analysis``, and the record written
 =================  ===========================================================
+
+The package is also where a user reads back what experiments wrote, so that one import serves the
+whole route: it re-exports the record readers of ``analysis.io.results`` (``list_experiments``,
+``read_experiment``, ``list_cluster_comparisons``, ``read_cluster_comparison``), the leaderboards of
+``analysis.leaderboard`` (``recorded_task_nodes``, ``task_view``, ``experiments_view``, ``headline``),
+``models.apply.apply``, which applies a kept model to a dataset folder, and
+``readers.read_application``, which reads an application's scores back. A caller of :func:`run` builds
+its options and catches a paused search through the same import: ``models.experiment.ExperimentOptions``
+and ``models.search.SearchPaused`` are re-exported as ``ExperimentOptions`` and ``SearchPaused``
+(``tests/experiments/test_public_api.py`` holds the list).
 """
 
+from riseup.analysis.io.results import (
+    list_cluster_comparisons,
+    list_experiments,
+    read_cluster_comparison,
+    read_experiment,
+)
+from riseup.analysis.leaderboard import experiments_view, headline, recorded_task_nodes, task_view
 from riseup.experiments.pipeline import (
-    NO_BALANCE_REPORT,
-    UNDECIDED_VOTE,
     AlreadyRecorded,
     ExperimentRun,
     NothingChosen,
@@ -60,23 +75,37 @@ from riseup.experiments.pipeline import (
     run_rounds,
     score_and_record,
 )
+from riseup.experiments.readers import read_application
+from riseup.models.apply import apply
+from riseup.models.experiment import ExperimentOptions
+from riseup.models.search import SearchPaused
 
 __all__ = [
     "AlreadyRecorded",
+    "ExperimentOptions",
     "ExperimentRun",
-    "NO_BALANCE_REPORT",
     "NothingChosen",
     "NotScored",
     "RescoreRefused",
+    "SearchPaused",
     "SpecRefused",
-    "UNDECIDED_VOTE",
+    "apply",
     "check_rescore",
     "check_scoring",
     "experiment_id",
+    "experiments_view",
+    "headline",
+    "list_cluster_comparisons",
+    "list_experiments",
     "load",
     "prepare",
+    "read_application",
+    "read_cluster_comparison",
+    "read_experiment",
     "record",
+    "recorded_task_nodes",
     "run",
     "run_rounds",
     "score_and_record",
+    "task_view",
 ]

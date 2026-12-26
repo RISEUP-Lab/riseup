@@ -8,8 +8,9 @@ point, which is an ordinary function that has to return an exit code.
 **The tabs are in the order the work happens in**, and the order a study is
 designed and reported in: a dataset
 is opened, processed and looked at; then the question is decided (Study design),
-the models that can answer it chosen (Models), and only then what they found read
-(Results).
+the models that can answer it chosen (Models), then what they found read
+(Results), and what a kept model relies on (Explain, marked experimental, and
+drawn only where ``viz.views.model.explain_shown`` says so).
 
 The page's appearance comes from :mod:`riseup.dashboard.style` and nothing is
 styled inline, so a change of look is one module and not a sweep through every
@@ -26,6 +27,7 @@ from riseup.dashboard import state
 from riseup.dashboard import style
 from riseup.dashboard.tabs import contact as contact_tab
 from riseup.dashboard.tabs import dataset as dataset_tab
+from riseup.dashboard.tabs import explain as explain_tab
 from riseup.dashboard.tabs import explore as explore_tab
 from riseup.dashboard.tabs import home as home_tab
 from riseup.dashboard.tabs import models as models_tab
@@ -35,7 +37,7 @@ from riseup.dashboard.tabs import study_design as study_design_tab
 
 st.set_page_config(page_title="RISE UP", page_icon="🌅", layout="wide")
 
-#: The function drawing each tab, in the order of ``navigation.TAB_TITLES``.
+#: The function drawing each tab, in the order of ``navigation.TAB_TITLES``, shown or not.
 RENDERERS = dict(zip(navigation.TAB_TITLES, (
     home_tab.render,
     dataset_tab.render,
@@ -44,6 +46,7 @@ RENDERERS = dict(zip(navigation.TAB_TITLES, (
     study_design_tab.render,
     models_tab.render,
     results_tab.render,
+    explain_tab.render,
     contact_tab.render,
 ), strict=True))
 
@@ -54,7 +57,8 @@ style.header()
 # on every rerun, visible or not, so a read in a hidden tab would repeat on
 # every click elsewhere. With `on_change="rerun"` the strip tracks which tab is
 # open, and only that tab's body runs.
-tabs = st.tabs(list(navigation.TAB_TITLES), key=navigation.TAB_KEY, on_change="rerun")
+titles = navigation.shown_titles()
+tabs = st.tabs(list(titles), key=navigation.TAB_KEY, on_change="rerun")
 
 # A run the app launched may have ended since the last draw, with no page
 # watching it: what the tabs cached of its dataset is dropped once, so every tab
@@ -62,7 +66,7 @@ tabs = st.tabs(list(navigation.TAB_TITLES), key=navigation.TAB_KEY, on_change="r
 if state.has_root():
     cache.forget_root_after_runs(str(state.root()))
 
-for tab, title in zip(tabs, navigation.TAB_TITLES):
+for tab, title in zip(tabs, titles, strict=True):
     if not tab.open:
         continue
     with tab:

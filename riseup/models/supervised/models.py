@@ -20,7 +20,7 @@ cannot drift) and one linear output, its sizes and defaults the classifier's,
 and a loss of values (``loss``, ``huber_delta``) in place of a loss of classes
 (``loss``, ``focal_gamma``). A key of its own, never a widened
 classifier: a key names what the model is, and a registry entry is hashed
-(``docs/models/developer-guide/target-kinds.md``).
+(``docs/developer/models/developer-guide/target-kinds.md``).
 
 Each class's ``__init__`` names the input shape and its sizes, and passes every
 training setting on as ``**training`` (the learning rate, the optimiser, the
@@ -36,12 +36,9 @@ names ``batch_size`` itself: its default is 16, not 64.
 | ``lstm_regressor`` | :class:`LSTMRegressor` |
 | ``transformer_regressor`` | :class:`TransformerRegressor` |
 
-The two sequence models have no regressor: a sequence takes its one target
-from its units through ``data.arrays.attach_targets``, whose reduction
-(``arrays._constant_per``) is written for a class and refuses a value task's
-number, so ``seq_lstm_regressor`` and ``seq_transformer_regressor`` are a later
-item (registered and tested, or not
-registered at all).
+The two sequence models have no regressor: ``seq_lstm_regressor`` and
+``seq_transformer_regressor`` are a later item (registered and tested, or not
+registered at all), so a value task is scored by unit-level rungs.
 """
 
 from __future__ import annotations
@@ -50,6 +47,7 @@ import typing as t
 
 from torch import nn
 
+from riseup.models import domains
 from riseup.models.supervised import networks
 from riseup.models.supervised.base import SupervisedArrayModel, SupervisedArrayRegressor
 
@@ -103,15 +101,26 @@ class CNNClassifier(SupervisedArrayModel):
 
 
 class LSTMClassifier(SupervisedArrayModel):
-    """``lstm``: an LSTM of ``hidden_dim`` over tokens of ``patch_len`` slots (default one hour)."""
+    """``lstm``: an LSTM of ``hidden_dim`` over tokens of ``patch_len`` slots (default one hour).
+
+    ``dropout`` is torch's ``nn.LSTM`` dropout, applied to the output of every stacked layer but the last
+    (:class:`~riseup.models.supervised.networks.LSTMEncoder`), so it is read only when ``n_layers`` is above 1; left
+    out, it is 0 with one layer and 0.1 above (``models.domains.count_defaults``, the one declaration, which
+    ``fit.resolve_params`` records). A dropout above 0 that one layer would ignore is refused before a run, fixed or
+    searched (``models.domains.unread_by_count``); a search that draws ``n_layers`` and ``dropout`` together is
+    allowed, since its trials with more than one layer read the dropout.
+    """
 
     level = "unit"
 
     def __init__(self, n_channels: int, *, epochs_per_day: int, window_len: int, hidden_dim: int = 64,
-                 n_layers: int = 1, dropout: float = 0.1, patch_len: int | None = None, **training: t.Any) -> None:
+                 n_layers: int = 1, dropout: float | None = None, patch_len: int | None = None,
+                 **training: t.Any) -> None:
         super().__init__(n_channels, epochs_per_day=epochs_per_day, window_len=window_len, **training)
         self.hidden_dim = int(hidden_dim)
         self.n_layers = int(n_layers)
+        if dropout is None:  # left out: 0 with one layer, 0.1 above (the domain's declaration)
+            dropout = domains.count_defaults(domains.LSTM, {"n_layers": self.n_layers})["dropout"]
         self.dropout = float(dropout)
         self.patch_len = None if patch_len is None else int(patch_len)
 
@@ -166,7 +175,12 @@ class _SequenceClassifier(SupervisedArrayModel):
 
 
 class SequenceLSTMClassifier(_SequenceClassifier):
-    """``seq_lstm``: the CNN trunk per unit, then an LSTM of ``d_model`` across a block's units in time order."""
+    """``seq_lstm``: the CNN trunk per unit, then an LSTM of ``d_model`` across a block's units in time order.
+
+    ``dropout`` is read by the trunk whatever ``seq_layers`` is; the LSTM across units applies it only between its
+    stacked layers, as torch's ``nn.LSTM`` does, so not at ``seq_layers`` 1
+    (:class:`~riseup.models.supervised.networks.SequenceNetwork`).
+    """
 
     MIXER = "lstm"
 
@@ -226,16 +240,19 @@ class CNNRegressor(SupervisedArrayRegressor):
 
 
 class LSTMRegressor(SupervisedArrayRegressor):
-    """``lstm_regressor``: :class:`LSTMClassifier`'s network with one linear output."""
+    """``lstm_regressor``: :class:`LSTMClassifier`'s network with one linear output, and its ``dropout`` rule."""
 
     level = "unit"
     _encoder = LSTMClassifier._encoder
 
     def __init__(self, n_channels: int, *, epochs_per_day: int, window_len: int, hidden_dim: int = 64,
-                 n_layers: int = 1, dropout: float = 0.1, patch_len: int | None = None, **training: t.Any) -> None:
+                 n_layers: int = 1, dropout: float | None = None, patch_len: int | None = None,
+                 **training: t.Any) -> None:
         super().__init__(n_channels, epochs_per_day=epochs_per_day, window_len=window_len, **training)
         self.hidden_dim = int(hidden_dim)
         self.n_layers = int(n_layers)
+        if dropout is None:  # left out: 0 with one layer, 0.1 above (the domain's declaration)
+            dropout = domains.count_defaults(domains.LSTMRegressor, {"n_layers": self.n_layers})["dropout"]
         self.dropout = float(dropout)
         self.patch_len = None if patch_len is None else int(patch_len)
 

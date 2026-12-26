@@ -210,11 +210,13 @@ DESIGN_WORDS: dict[str, str] = {
 #: The captions. A model chosen learns again from the people it was chosen with before it is evaluated (the
 #: ``refit``, which ``nested_cv`` always does and ``single_split`` does unless a ``tuned`` threshold turns it off:
 #: ``models.experiment._refit``; the Models tab's cut-off chosen on the model-selection set);
-#: ``nested_cv``'s final round, fitted on every fold, is its kept model (the one Explain reads). Under ``nested_cv``, choosing by inner
-#: cross-validation is advised on a small dataset. Under ``descriptive`` the number of clusters
-#: is the one typed on the Models tab: nothing chooses it (``models.experiment._check_descriptive``); a
-#: comparison with labels there is made on the people clustered, so it describes and does not test
-#: (``models.experiment.DESCRIPTIVE_MARK``, no permutation control under ``descriptive``).
+#: ``nested_cv``'s final round, fitted on every fold, is its kept model (the one Explain reads). Under ``nested_cv``,
+#: choosing by inner cross-validation is said to be steadier and nothing more, as the Models tab says it
+#: (``models_view.INNER_ADVICE``, with the literature behind it): averaging over several folds is steadier than
+#: choosing on one. Under ``descriptive`` the number of clusters is the one typed on the Models tab: nothing chooses
+#: it (``models.experiment._check_descriptive``); a comparison with labels there is made on the people clustered, so
+#: it describes and does not test (``models.experiment.DESCRIPTIVE_MARK``, no permutation control under
+#: ``descriptive``).
 #: Nested cross-validation's kept model starts a paragraph of its own (a blank line: a radio's caption is Markdown,
 #: its paragraphs drawn on lines of their own), and its caption ends on its trade-off, as Hold-out's does.
 #: A clustering has no groups and no cut-off, so its Hold-out caption leaves the clause on the cut-off out
@@ -228,10 +230,9 @@ _HOLD_OUT_EVALUATED: str = (", and it is evaluated once on the evaluation set. S
 DESIGN_CAPTIONS: dict[str, str] = {
     HOLD_OUT: _HOLD_OUT_CHOSEN + _HOLD_OUT_CUTOFF + _HOLD_OUT_EVALUATED,
     NESTED: ("People are dealt into folds. In each round one fold is the evaluation set, models are chosen on another "
-             "fold (or by cross-validation over the rest, chosen on the Models tab: on a small dataset, the more "
-             "reliable of the two) and learn from the remaining "
-             "folds, and the best learns again from every fold but the evaluation set. The rounds rotate until "
-             "everyone has been evaluated once.\n\n"
+             "fold (or by cross-validation over the rest, chosen on the Models tab: the steadier of the two) and "
+             "learn from the remaining folds, and the best learns again from every fold but the evaluation set. The "
+             "rounds rotate until everyone has been evaluated once.\n\n"
              "Then a final model learns from everyone, with the hyperparameters that "
              "scored best on the rounds' model-selection folds (or, with cross-validation over the rest, chosen by one "
              "more cross-validation over every fold), and that model is kept. It costs one training per round, but "
@@ -589,7 +590,8 @@ SPREAD_COLUMNS_LABEL: str = "Also show the spread of participants columns"
 SPREAD_COLUMNS_CAPTION: str = (
     "Age, sex and other participants columns are not adjusted for here. Check their spread over the split above, "
     "balance the split on them when you make one, and on the Models tab add a model that reads age and sex alone: if "
-    "the models reading the wearable data do no better, they add nothing beyond age and sex.")
+    "the models reading the wearable data do no better, they have not shown that the wearable data add anything beyond "
+    "age and sex.")
 
 #: What a spread table counts, said under it: until the study's windows are
 #: known, every person dealt into the split; once they are, only the people with a window in the study, the people it
@@ -750,25 +752,35 @@ _HOLD_OUT_WARNINGS: dict[str, str] = {
 _NESTED_WARNING: str = ("Group *{group}* has nobody in fold {fold}. Nested cross-validation needs every group in every "
                         "fold, so this study would be refused when planned.")
 
-#: Fewer people of a group than this in a set or fold, and the page warns: a model chosen, or a score measured, on so
-#: few people of a group is unreliable (a conservative reading of Riley et al. 2020, BMJ 368:m441).
-#: A warning only: it refuses and hides nothing, so it is no disclosure floor.
+#: Fewer people of a group than this in a set or fold, and the page warns. 10 is RISE UP's own rule of thumb for
+#: drawing the reader's attention to a small group, not a published threshold, so the warnings state the count and
+#: never call 10 a published limit. A warning only: it refuses, hides and changes nothing, and it is no disclosure
+#: floor. How each round chooses its model under nested cross-validation is asked on Models ①, with the same advice
+#: for every study of labels or values (``models_view.INNER_ADVICE``); Results' warning on a small category reads the
+#: same number (``results.FEW_PEOPLE_WORDS``).
 FEW_PEOPLE: int = 10
 
-#: What few people of a group in one of the three sets costs (Hold-out), by the set.
+#: What few people of a group in one of the three sets costs (Hold-out), by the set, said below :data:`FEW_PEOPLE`
+#: (RISE UP's rule of thumb, not a published threshold): the direction of each cost, never a claim about 10 itself;
+#: the model-selection set's in ``models_view.INNER_ADVICE``'s terms (the choice depends heavily on who the few people
+#: are). Each warning ends on what puts more people of the group in that set.
 _HOLD_OUT_FEW: dict[str, str] = {
     PLACE_WORDS[splits.TASK_FIT]: "models learn this group from few examples",
-    PLACE_WORDS[splits.TASK_SELECT]: "the best model is chosen on few people of this group, and the choice is unreliable",
+    PLACE_WORDS[splits.TASK_SELECT]: ("the best model is chosen on few people of this group, so the choice depends "
+                                      "heavily on who they are"),
     PLACE_WORDS[splits.TASK_EVALUATE]: "its scores are measured on few people of this group, and are uncertain",
 }
 _HOLD_OUT_FEW_WARNING: str = ("Group *{group}* has {n} in the {place}, fewer than {few}: {cost}. Put categories "
                               "together in ②, or make a split that puts more people in that set.")
 
-#: What few people of a group in a fold costs (Nested cross-validation): choosing on one such fold.
-_NESTED_FEW_WARNING: str = ("Group *{group}* has fewer than {few} people in {where}. A model chosen on one such fold "
-                            "is chosen on few people of this group, and the choice is unreliable: choose by "
-                            "cross-validation over the remaining folds on the Models tab, make a split with fewer "
-                            "folds, or put categories together in ②.")
+#: Said where a group has some people, but fewer than :data:`FEW_PEOPLE`, in folds (Nested cross-validation): only
+#: the count, fold by fold, and where it matters: step ① of the Models tab asks how each round chooses its model
+#: (``models_view.INNER_QUESTION``) and says how many people of each group one fold holds
+#: (``models_view.fold_sizes_words``). No published threshold ties a way of choosing a model to a fold's size, so the
+#: warning advises none; ①'s advice is the same for every study of labels or values (``models_view.INNER_ADVICE``).
+_NESTED_FEW_WARNING: str = ("Group *{group}* has fewer than {few} people in {where}. Step ① of the Models tab, which "
+                            "asks how each round chooses its model, shows how many people of each group one fold "
+                            "holds.")
 
 
 def _and(items: t.Sequence[str]) -> str:
@@ -780,9 +792,12 @@ def spread_warnings(table: pd.DataFrame | None, protocol: str) -> list[str]:
     :data:`FEW_PEOPLE` people in one, the warnings, in the table's order. **Pure.**
 
     First a group missing from one of the three sets (Hold-out), or from a fold (Nested cross-validation), which the
-    library refuses when the study is planned. Then a group with some people, but fewer than :data:`FEW_PEOPLE`, in a
-    set (Hold-out: one warning per set) or in folds (Nested cross-validation: one warning per group, naming its
-    folds), which nothing refuses. Describe holds nobody out, so nothing is said there.
+    library refuses when the study is planned. Then a group with some people, but fewer than :data:`FEW_PEOPLE` (RISE
+    UP's rule of thumb, not a published threshold), in a set (Hold-out: one warning per set, saying what few people
+    there cost and what puts more of them in that set) or in folds (Nested cross-validation: one warning per group,
+    naming its folds with their counts and pointing to step ① of the Models tab, which asks how each round chooses
+    its model; it advises no way of choosing), which nothing refuses. Describe holds nobody out, so nothing is said
+    there.
     """
     if table is None or protocol not in (SINGLE_SPLIT, NESTED_CV):
         return []
@@ -1002,10 +1017,11 @@ STILL_NEEDS_WORDS: str = "The new split still needs: {missing}."
 #: (``splits.PRETRAIN_HELD_OUT``) as the file holds them; the three task sets in the page's words
 #: (:data:`PLACE_WORDS`). A split by site or by period is a split of one's own: RISE UP draws neither (``splits``),
 #: and a file giving each person's fold passes the same gate (internal-external validation).
-FILE_CAPTION: str = (f"Your file says each person's `{splits.PRETRAIN_SET_COLUMN}` and, if you wish, each "
+FILE_CAPTION: str = (f"Your file lists each person and, if you wish, their `{splits.PRETRAIN_SET_COLUMN}` and each "
                      f"`{splits.PRETRAIN_HELD_OUT}` person's fold and whether they are in the training, "
-                     "model-selection or evaluation set. RISE UP checks it, then saves it as it is. A split by site or "
-                     "by period (each site its own fold, say) is made this way: give each person's fold in the file.")
+                     "model-selection or evaluation set. RISE UP checks it, then saves it, changing none of its "
+                     "values. A split by site or by period (each site its own fold, say) is made this way: give each "
+                     "person's fold in the file.")
 CHECK_FIRST_FILE_WORDS: str = "Check first: the people in each set and fold are shown before the split is saved."
 
 

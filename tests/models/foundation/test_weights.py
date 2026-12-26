@@ -82,7 +82,8 @@ def test_a_download_that_leaves_the_checkpoint_missing_says_the_download_failed(
     with pytest.raises(weights.WeightsUnavailable) as refused:
         weights.download("pat_medium")
     said = str(refused.value)
-    assert said == (f"the 'pat_medium' checkpoint ({pinned.repo_id} at {pinned.revision[:12]}, 4 MB) could not be "
+    assert said == (f"the 'pat_medium' checkpoint ({pinned.repo_id} at {pinned.revision[:12]}, "
+                    f"{weights._human(pinned.size_bytes)}) could not be "
                     "downloaded: the Hub could not be reached, or did not serve one of its files (a lost connection, "
                     "a server error, or a file this account may not read). Check the connection and try again; if the "
                     "repository is private or gated, log in with `hf auth login` using an account that can read it, "
@@ -96,10 +97,21 @@ def test_not_downloading_a_checkpoint_not_cached_still_names_the_download(monkey
     calls: list = []
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         _raising(errors.LocalEntryNotFoundError("not cached"), calls))
-    with pytest.raises(weights.WeightsUnavailable, match="is not in the local cache") as refused:
+    with pytest.raises(weights.WeightsNotCached, match="is not in the local cache") as refused:
         weights.resolve("pat_small")
+    # One unit, the one every size RISE UP prints is in.
+    pinned = catalogue.weights_for("pat_small")
+    assert f", {weights._human(pinned.size_bytes)}) is not in the local cache" in str(refused.value)
+    assert " MB)" not in str(refused.value)
     assert str(refused.value).endswith("Download it with riseup.models.foundation.weights.download('pat_small'), or "
                                        "pass download=True.")
     assert "hf auth login" not in str(refused.value) and calls[0]["local_files_only"] is True
     assert weights.weights_available("pat_small") is False
 
+
+@pytest.mark.parametrize("n_bytes", [0, 1, 1_100_616, 455.8 * 1024**2, 1024**3 - 1, 1024**3, 1.29 * 1024**3])
+def test_a_checkpoints_size_is_printed_as_every_other_size(n_bytes):
+    """weights._human repeats budget.human's rule, kept apart so that this module loads no preprocessing."""
+    from riseup.preprocessing.io import budget
+
+    assert weights._human(n_bytes) == budget.human(n_bytes)

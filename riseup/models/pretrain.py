@@ -13,10 +13,10 @@ and what it *is*, before it reads anything:
 **A run is addressed by what it is.** The same configuration on the same cohort
 hashes to the same directory, so running it twice is not a new run: a complete
 one is refused (:class:`RunComplete`, exit 3 in the runner) unless
-``overwrite_run`` discards it, a crashed or stopped one is resumed from its
-latest checkpoint (one that wrote none trains from step 0, the scalar record
-and event files it left removed), and a live one is a conflict the run marker
-reports.
+``overwrite_run`` discards it (under the run marker), a crashed or stopped one is
+resumed from its latest checkpoint, its record kept up to the checkpoint's step
+(one that wrote none trains from step 0, the scalar record and event files it
+left removed), and a live one is a conflict the run marker reports.
 
 **The people held out from pre-training (``pretrain_held_out``) are never
 read**: not by the normalisation pass, not by the training or validation
@@ -94,6 +94,18 @@ def _split_words(description: t.Mapping[str, t.Any]) -> str:
     return f"{which}: {sizes}" if sizes else which
 
 
+def dataset_reads(planned: Plan) -> dict[str, t.Any]:
+    """What a run of ``planned`` reads of its dataset, for its registration (``run_marker.reading``).
+
+    The canonical tables, and the frozen split it is drawn from, by name; a split drawn by a rule reads no split file
+    (``models.experiment.dataset_reads``, the one list every model runner registers from).
+    """
+    from riseup.models import experiment as experiment_mod
+
+    split = planned.split
+    return experiment_mod.dataset_reads(splits=[split.get("name")] if split.get("strategy") == "frozen" else ())
+
+
 def plan(
     reader_config: reader.ReaderConfig,
     *,
@@ -112,14 +124,22 @@ def plan(
 
     A root declaring no ``Acronym`` is refused first, before the index is read
     (``runs.require_cohort`` raises ``runs.NoCohort``, a ``ValueError``): the
-    run records its cohort.
+    run records its cohort. So is an epochs table still being built
+    (``canonical.unfinished_epochs``), unless the reader allows one, and a store
+    with no epochs table, as a stopped rebuild can leave it.
     """
     root, filesystem = paths.resolve(reader_config.data_root)
     # The run records its cohort; a root declaring none is refused before any read.
     cohort = runs.require_cohort(root, filesystem=filesystem)
-    shard_index = reader.cohort_shards(
-        root, epoch_length_s=reader_config.epoch_length_s, filesystem=filesystem
-    )
+    unfinished = canonical.unfinished_epochs(root, epoch_length_s=reader_config.epoch_length_s, filesystem=filesystem)
+    if reader_config.require_complete and unfinished is not None:
+        raise ValueError(unfinished)
+    try:
+        shard_index = reader.cohort_shards(
+            root, epoch_length_s=reader_config.epoch_length_s, filesystem=filesystem
+        )
+    except FileNotFoundError as error:  # no epochs table at this resolution
+        raise ValueError(str(error)) from error
     shard_index = shard_index.assign(participant_id=shard_index["participant_id"].astype(str))
     resolved = reader.resolve_split(
         reader_config, shard_index["participant_id"].tolist(), root=root, filesystem=filesystem
@@ -131,8 +151,9 @@ def plan(
         raise ValueError(
             f"the split puts nobody in pretrain_fit, the pre-training set ({_split_words(resolved.description)}): "
             "pre-training fits on that set, so this split has nothing to pre-train on. A split drawn with "
-            "--pretrain-held-out-fraction 1 reserves nobody for pre-training and is for the supervised tasks only; "
-            "pre-train with a split that keeps a pre-training set"
+            "--pretrain-held-out-fraction 1, or supplied in a file without a pretrain_set column, reserves nobody "
+            "for pre-training and is for the supervised tasks only; pre-train with a split that keeps a "
+            "pre-training set"
         )
     n_shards = int(shard_index["shard_idx"].nunique())
 
@@ -259,6 +280,12 @@ def selection_spec(train_config: TrainConfig, planned: Plan) -> dict[str, t.Any]
     }
 
 
+def _run_complete(run_id: str, directory: paths.StorePath, filesystem) -> RunComplete:
+    """The refusal of a complete run without ``overwrite_run``, naming the code version its manifest records."""
+    existing = runs.read_manifest(directory, filesystem=filesystem) or {}
+    return RunComplete(run_id, directory, existing.get("code_version"))
+
+
 def _ship_best(model, trainer, directory, *, filesystem) -> dict[str, t.Any]:
     """Load the best-validation weights into ``model`` when there are any; say which ship.
 
@@ -321,82 +348,48 @@ def make_loader(reader_config, ids, planned: Plan, *, batch_size, num_workers, p
     )
 
 
-def pretrain(
-    reader_config: reader.ReaderConfig,
-    train_config: TrainConfig,
-    planned: Plan,
-    *,
-    batch_size: int,
-    num_workers: int = 0,
-    output_dir: paths.StorePath | None = None,
-    resume_run_id: str | None = None,
-    overwrite_run: bool = False,
-    overwrite_normalisation: bool = False,
-    tensorboard: bool = True,
-    wandb: t.Mapping[str, t.Any] | None = None,
-    command: str | None = None,
-    progress: bool = True,
-    byte_budget: int | None = None,
-    context: t.Any = None,
-) -> dict[str, t.Any]:
-    """Pre-train one model and write its run directory and artifact.
+def _build_objective(train_config: TrainConfig) -> t.Any:
+    """The run's objective, built from the registry with the parameters it consumes."""
+    return registry.OBJECTIVES.build(
+        train_config.objective,
+        **registry.OBJECTIVES.consumed(train_config.objective, train_config.objective_params),
+    )
 
-    Parameters
-    ----------
-    planned : Plan
-        :func:`plan`'s result for the same ``reader_config``.
-    output_dir : Path or str, optional
-        Where ``runs/`` goes. Defaults to the dataset root, so on the Workbench
-        a run lands in the bucket beside the data it was computed from.
-    resume_run_id : str, optional
-        The id the caller expects this configuration to hash to, read from an
-        existing run's manifest. A mismatch is refused: the configuration no
-        longer describes that run. Resuming needs no flag otherwise -- a
-        resumable directory of the same spec is continued from ``latest.pt``.
-    overwrite_run : bool
-        Discard a complete run of this spec and redo it. Without it, a
-        complete run raises :class:`RunComplete`.
-    wandb : mapping, optional
-        ``{"project": ..., "group": ...}`` to also export scalars, each over at
-        least 20 participants (``train/logging/wandb_sink.py``). Off when ``None``.
-    byte_budget : int, optional
-        The byte budget the run was allowed (``io/budget.budget_in_force``),
-        ``None`` when it was lifted. Recorded in the manifest as
-        ``byte_budget_bytes``; not hashed, since it bounds what may be read
-        rather than what a run computes.
-    context : TrialContext, optional
-        Handed to the engine, which reports every optimiser step to it
-        (``train/context.py``; a search's trial context, for one). ``None``:
-        nothing reported. Hashed nowhere: it watches, it changes nothing.
 
-    Returns
-    -------
-    dict
-        The finished manifest, plus ``"run_dir"``.
+def check_configuration(reader_config: reader.ReaderConfig, train_config: TrainConfig, planned: Plan) -> None:
+    """Refuse a model, objective, reader and plan that do not fit together, before anything is read.
+
+    Every rule reads the configurations and the plan alone, so ``riseup.run.pretrain``
+    asks it right after planning, its dry run included (bad configuration, exit 2),
+    and :func:`pretrain` asks it first; a dry run never names a run the real one
+    would refuse. The rules:
+
+    - the model is trained under the objective (its registry declaration's
+      ``objectives``);
+    - an objective that forecasts a target (``needs_target``) has one configured
+      (``target_gap_days``, ``target_horizon_days``), and a target is configured only
+      for such an objective: the reader drops every window without a target, so
+      one nothing reads would drop windows for nothing;
+    - ``patience`` only with a validation sample (``pretrain_select`` participants)
+      to be patient about;
+    - with a validation sample, an objective that emits a per-window error
+      (``objectives.per_window_error``), which the validation loss is averaged from;
+    - the statistics the objective reads (``statistic``) are the ones planned, and
+      the flag columns it reads (``needs_flags``) the ones the reader carries;
+    - a model declaring a window length (``window_days``) gets windows of that length.
 
     Raises
     ------
-    RunComplete
-        The run exists and is complete, and ``overwrite_run`` is False.
-    run_marker.RunInProgress
-        A live run holds the directory, or one on another machine does.
+    ValueError
+        The rule broken, naming the model or the objective.
     """
-    from riseup.models.train import checkpoint
-    from riseup.models.train import device as devices
-    from riseup.models.train.engine import Trainer
-    from riseup.models.train.logging.local import LocalLogger
-
-    entry = registry.MODELS.get(train_config.model)
-    spec_ = entry.spec
+    spec_ = registry.MODELS.get(train_config.model).spec
     if spec_ is not None and train_config.objective not in spec_.objectives:
         raise ValueError(
             f"model {train_config.model!r} is not trained under objective "
             f"{train_config.objective!r}; it supports {list(spec_.objectives)}"
         )
-    objective = registry.OBJECTIVES.build(
-        train_config.objective,
-        **registry.OBJECTIVES.consumed(train_config.objective, train_config.objective_params),
-    )
+    objective = _build_objective(train_config)
     # A target changes what the reader yields -- a window without one is dropped
     # -- so an objective and the reader must agree on whether there is one.
     needs_target = bool(getattr(objective, "needs_target", False))
@@ -442,6 +435,82 @@ def pretrain(
             f"configured for {reader_config.window_len}"
         )
 
+
+def pretrain(
+    reader_config: reader.ReaderConfig,
+    train_config: TrainConfig,
+    planned: Plan,
+    *,
+    batch_size: int,
+    num_workers: int = 0,
+    output_dir: paths.StorePath | None = None,
+    resume_run_id: str | None = None,
+    overwrite_run: bool = False,
+    overwrite_normalisation: bool = False,
+    tensorboard: bool = True,
+    wandb: t.Mapping[str, t.Any] | None = None,
+    command: str | None = None,
+    progress: bool = True,
+    byte_budget: int | None = None,
+    context: t.Any = None,
+) -> dict[str, t.Any]:
+    """Pre-train one model and write its run directory and artifact.
+
+    Parameters
+    ----------
+    planned : Plan
+        :func:`plan`'s result for the same ``reader_config``.
+    output_dir : Path or str, optional
+        Where ``runs/`` goes. Defaults to the dataset root, so on the Workbench
+        a run lands in the bucket beside the data it was computed from.
+    resume_run_id : str, optional
+        The id the caller expects this configuration to hash to, read from an
+        existing run's manifest. A mismatch is refused: the configuration no
+        longer describes that run. Resuming needs no flag otherwise -- a
+        resumable directory of the same spec is continued from ``latest.pt``.
+    overwrite_run : bool
+        Discard a complete run of this spec and redo it. Without it, a
+        complete run raises :class:`RunComplete`. The run is discarded only
+        once this call holds the run marker, after the normalisation, and
+        only if the directory still holds a complete run then: a refusal or
+        failure before that point leaves it whole.
+    wandb : mapping, optional
+        ``{"project": ..., "group": ...}`` to also export scalars, each over at
+        least 20 participants (``train/logging/wandb_sink.py``). Off when ``None``.
+    byte_budget : int, optional
+        The byte budget the run was allowed (``io/budget.budget_in_force``),
+        ``None`` when it was lifted. Recorded in the manifest as
+        ``byte_budget_bytes``; not hashed, since it bounds what may be read
+        rather than what a run computes.
+    context : TrialContext, optional
+        Handed to the engine, which reports every optimiser step to it
+        (``train/context.py``; a search's trial context, for one). ``None``:
+        nothing reported. Hashed nowhere: it watches, it changes nothing.
+
+    Returns
+    -------
+    dict
+        The finished manifest, plus ``"run_dir"``.
+
+    Raises
+    ------
+    ValueError
+        A configuration :func:`check_configuration` refuses, checked first.
+    RunComplete
+        The run exists and is complete, and ``overwrite_run`` is False.
+    run_marker.RunInProgress
+        A live run holds the directory, or one on another machine does.
+    """
+    from riseup.models.train import checkpoint
+    from riseup.models.train import device as devices
+    from riseup.models.train.engine import Trainer
+    from riseup.models.train.logging.local import LocalLogger
+
+    check_configuration(reader_config, train_config, planned)
+    spec_ = registry.MODELS.get(train_config.model).spec
+    objective = _build_objective(train_config)
+    statistic = getattr(objective, "statistic", "moments")
+
     root, filesystem = planned.root, planned.filesystem
     if output_dir is None:
         base, base_filesystem = root, filesystem
@@ -457,16 +526,10 @@ def pretrain(
             "record no longer describes the run it came from, so it is not resumed"
         )
     directory = runs.run_dir(base, run_id)
-    state = runs.run_state(directory, filesystem=base_filesystem)
-    if state == "complete":
-        if not overwrite_run:
-            existing = runs.read_manifest(directory, filesystem=base_filesystem) or {}
-            raise RunComplete(run_id, directory, existing.get("code_version"))
-        paths.remove_tree(directory, base_filesystem)
-        state = "absent"
-    resume = state == "resumable"
+    if runs.run_state(directory, filesystem=base_filesystem) == "complete" and not overwrite_run:
+        raise _run_complete(run_id, directory, base_filesystem)
 
-    # Before the run directory exists: a refused normalisation leaves nothing behind.
+    # Before the run directory is touched: a refused normalisation leaves nothing behind, a complete run included.
     load_or_fit = normalise.load_or_fit
     statistic_settings = {}
     if statistic == "robust":
@@ -492,6 +555,16 @@ def pretrain(
     paths.mkdir(directory, base_filesystem)
 
     with run_marker.hold(directory, command=command or "pretrain", filesystem=base_filesystem):
+        # Read again under the marker, which no other run can now hold: what the directory holds now decides, so a
+        # complete run is discarded only by the run holding the marker, never while another run writes it.
+        state = runs.recorded_state(directory, filesystem=base_filesystem)
+        if state == "complete" and not overwrite_run:
+            raise _run_complete(run_id, directory, base_filesystem)
+        if state != "resumable":
+            # A complete run is discarded; one with no manifest holds at most what a clear killed midway left, and a
+            # checkpoint among it would be resumed from, were this run stopped before its own first one.
+            runs.clear_run_dir(directory, filesystem=base_filesystem)
+        resume = state == "resumable"
         device = devices.resolve_device(train_config.device)
         precision = devices.resolve_precision(train_config.precision, device)
         devices.seed_everything(train_config.seed, deterministic=train_config.deterministic)
@@ -587,6 +660,9 @@ def pretrain(
             context=context,
         )
         resumed = resume and trainer.resume()
+        if resumed:
+            # The steps after the checkpoint are trained and logged again: the record continues from it.
+            loggers[0].continue_from(trainer.step)
 
         manifest = runs.start_manifest(
             spec=spec,
@@ -651,6 +727,7 @@ __all__ = [
     "RunComplete",
     "TRAINED_SPLITS",
     "build_run_spec",
+    "check_configuration",
     "data_description",
     "make_loader",
     "make_validation",

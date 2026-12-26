@@ -51,6 +51,8 @@ def test_a_gap_is_filled_by_a_straight_line_and_an_edge_is_held_flat():
     series = np.array([[np.nan, 2.0, np.nan, np.nan, 8.0, np.nan]], dtype=np.float32)
     observed = ~np.isnan(series)
     np.testing.assert_array_equal(mantis.fill_linear(series, observed), [[2.0, 2.0, 4.0, 6.0, 8.0, 8.0]])
+    # ... which is the edge rule the adapter declares, and the Models tab words (``base.facts``' ``gap_edges``).
+    assert mantis.MantisV2Embedder.GAP_EDGES == "held" == base.facts("mantis_v2")["gap_edges"]
 
 
 def test_mantis_reads_any_length_by_resampling_to_512():
@@ -61,6 +63,15 @@ def test_mantis_reads_any_length_by_resampling_to_512():
         embedder = found(n_channels=1, epochs_per_day=epochs_per_day, window_len=window_len,
                          pooling="cls", gap_fill="linear")
         assert embedder.series_length == window_len * epochs_per_day
+
+
+def test_the_module_says_512_is_the_pre_training_length_and_riseups_choice_not_the_librarys_only_one():
+    """mantis-tsfm 1.1.0 takes any multiple of 32; 512 is the length it was pre-trained on, which RISE UP resamples
+    to."""
+    said = " ".join(mantis.__doc__.split())
+    assert "exactly" not in said.split("How a window is fed")[0]
+    assert "any length that is a multiple of 32" in said and "pre-trained on series of **512** values" in said
+    assert mantis.SEQ_LEN == 512 and mantis.SEQ_LEN % 32 == 0
 
 
 def test_the_network_reads_each_channel_filled_and_resampled_to_512():

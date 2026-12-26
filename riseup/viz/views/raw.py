@@ -37,6 +37,7 @@ import pandas as pd
 
 from riseup.preprocessing import rawsignal
 from riseup.preprocessing import timebase
+from riseup.preprocessing.provenance import ParticipantRefused
 from riseup.viz.views import preprocess as preprocess_view
 from riseup.viz.views import qc_record as qc_record_view
 from riseup.viz.views import recording as recording_view
@@ -249,6 +250,12 @@ def _e4_sessions(root, participant_id: str) -> list[RawSession]:
         # The end is the start plus the file's measured length, so the page
         # offers only the days this session ran, not the participant's others.
         header = fetch.read_stream(directory, "ACC", start=None, duration=0.0)
+        if header["t0_unix"] is None:
+            # An empty file states no start (one holding its header alone does, and
+            # is listed from it with no length): listed with no dates, as a session
+            # without the file is.
+            out.append(RawSession(session_id, None, None, None))
+            continue
         timezone = str(row["timezone"])
         seconds = fetch.measure_duration_hours(directory) * 3600.0
         out.append(RawSession(
@@ -383,31 +390,104 @@ def read_session(root, pathway: str, participant_id: str, session_id: str) -> Ra
     session = found[0]
     # The reader's frame is let go once the adapter has made the table from it,
     # so the two are not both held while the rate and the breaks are found.
-    adapted = adapt.adapt_session(fetch.fetch_session(session["raw_path"], session["sidecar_path"],
-                                                      session_id=str(session_id)))
+    try:
+        adapted = adapt.adapt_session(fetch.fetch_session(session["raw_path"], session["sidecar_path"],
+                                                          session_id=str(session_id)))
+    except ParticipantRefused as refused:  # the adapter's own refusal, as the build would give it
+        raise RawNotReadable(str(refused)) from refused
     return _assemble(participant_id, session_id, pathway, adapted)
 
 
-def recorded_min_block_s(root) -> float | None:
-    """The ``min_block_s`` this root's EmbracePlus tables were built with, or ``None``.
+#: What the pane says where no ``min_block_s`` is known for an EmbracePlus root's tables (:func:`blocks_kept`).
+BLOCKS_UNBUILT_WORDS: str = ("The original recordings can be shown once this dataset's canonical tables have been "
+                             "built on **Preprocess ▸ Canonical tables**: the shortest stretch of recording that was "
+                             "kept is a setting of that run, and it is needed to show the same samples here.")
 
-    Read from the run record the EmbracePlus runner leaves in the store
-    (``fetch.RECONCILIATION_NAME`` of the EmbracePlus pathway). It decides which
-    blocks the pipeline consumed, so the pane must draw with the store's own value: with
-    another, it would show samples the canonical tables beneath were never
-    computed from. ``None`` where there is no record -- never a guess.
+
+def blocks_disagree_words(recorded: float, written: float) -> str:
+    """What the pane says where an unfinished build was started with another ``min_block_s`` than the one the last
+    run that reached its end wrote (:func:`blocks_kept`). **Pure.**"""
+    return (f"The original recordings cannot be shown yet. The shortest stretch of recording kept is a setting of the "
+            f"build, and this dataset's last build, which did not finish, was started with {recorded:g} s, while the "
+            f"last run to reach its end was made with {written:g} s, so RISE UP cannot tell which the tables hold. Finish "
+            "or rebuild the tables on **Preprocess ▸ Canonical tables**.")
+
+
+@dataclasses.dataclass(frozen=True)
+class BlocksKept:
+    """The ``min_block_s`` an EmbracePlus root's tables were built with, as :func:`blocks_kept` reads it.
+
+    Attributes
+    ----------
+    value : float or None
+        The seconds, or ``None`` where it is not known.
+    words : str or None
+        Where ``value`` is ``None``, why, in the pane's words.
+    """
+
+    value: float | None
+    words: str | None = None
+
+
+def _seconds(value: t.Any) -> float | None:
+    """A number of seconds read from a file, or ``None`` where it is not one."""
+    import math
+
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def blocks_kept(root) -> BlocksKept:
+    """The ``min_block_s`` this root's EmbracePlus tables were built with, or why it is not known.
+
+    It decides which blocks the pipeline consumed, so the pane must draw with the store's own value: with another, it
+    would show samples the canonical tables beneath were never computed from. Two files say it: the build record
+    (``canonical.last_build``), whose ``settings`` hold every resolved setting of the last build begun, and the
+    reconciliation file the EmbracePlus runner writes at the end of each run (``fetch.RECONCILIATION_NAME`` of the
+    EmbracePlus pathway), which an ``--overwrite`` build keeps until its own run ends.
+
+    - A **finished** build's record says it.
+    - An **unfinished** build's record says it where the file says the same, or nothing (no run of any build reached
+      its end). Where the file says otherwise, the build may have stopped before replacing the tables, which are then
+      the earlier build's, or after, which are then its own: ``None``, never a guess, with words saying why.
+    - A record that states no settings (tables built before records held them), or none: the file.
+
+    ``None`` with :data:`BLOCKS_UNBUILT_WORDS` where neither says it.
     """
     import json
 
     from riseup.preprocessing.io import canonical
     from riseup.preprocessing.datasets.eplus import fetch
 
-    path = canonical.qc_dir(pathlib.Path(root)) / fetch.RECONCILIATION_NAME
     try:
-        value = json.loads(path.read_text(encoding="utf-8")).get("min_block_s")
+        last = canonical.last_build(root)
+    except (ValueError, OSError):  # a record that cannot be read, or a folder that cannot be listed
+        last = canonical.LastBuild(canonical.BUILD_UNRECORDED)
+    settings = (last.record or {}).get("settings")
+    recorded = _seconds(settings.get("min_block_s")) if isinstance(settings, dict) else None
+    if recorded is not None and last.state == canonical.BUILD_FINISHED:
+        return BlocksKept(recorded)
+    try:
+        written_file = json.loads((canonical.qc_dir(pathlib.Path(root)) / fetch.RECONCILIATION_NAME)
+                                  .read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    return None if value is None else float(value)
+        written_file = None
+    written = _seconds(written_file.get("min_block_s")) if isinstance(written_file, dict) else None
+    if recorded is None:
+        return BlocksKept(written) if written is not None else BlocksKept(None, BLOCKS_UNBUILT_WORDS)
+    if written is None or written == recorded:
+        return BlocksKept(recorded)
+    return BlocksKept(None, blocks_disagree_words(recorded, written))
+
+
+def recorded_min_block_s(root) -> float | None:
+    """The ``min_block_s`` this root's EmbracePlus tables were built with, or ``None``: :func:`blocks_kept`'s value."""
+    return blocks_kept(root).value
 
 
 def read_window(
@@ -590,7 +670,7 @@ def eda_unusable_note(
 
     Shown only when the device recorded skin conductance here and every stored
     epoch's usable share (``eda_valid_fraction``) is zero. The hour's raw
-    samples are set against the thresholds the recording's QC record says the
+    samples are set against the thresholds the participant's quality record says the
     quality rules ran with (Kleckner et al. 2018): the plausible level
     (``eda_range_us``) and, where that rule ran, the skin temperature
     (``temperature_range_c``). A rule is named when it flags more than
@@ -670,6 +750,10 @@ __all__ = [
     "read_session",
     "read_window",
     "recorded_min_block_s",
+    "BLOCKS_UNBUILT_WORDS",
+    "BlocksKept",
+    "blocks_disagree_words",
+    "blocks_kept",
     "sessions",
     "slice_frames",
     "supports_windowed_read",

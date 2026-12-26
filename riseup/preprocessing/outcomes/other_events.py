@@ -246,11 +246,12 @@ def write_other_events(root: paths.StorePath, name: str, frame: pd.DataFrame, *,
         The file exists and ``overwrite`` is not set (raised last).
     ValueError
         A bad name; rows the gate refuses; an entry that is not JSON, sets a key the writer sets, or holds a
-        :data:`SETTINGS_KEY` that is not a non-empty string.
+        :data:`SETTINGS_KEY` that is not a non-empty string; a cloud ``root`` without ``filesystem``.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    root = paths.location(root, filesystem)
     _check_name(name)
     description = dict(entry or {})
     reserved = sorted({"label_source_version", labels.OTHER_EVENTS_KEY, "windows"} & set(description))
@@ -276,10 +277,21 @@ def write_other_events(root: paths.StorePath, name: str, frame: pd.DataFrame, *,
                                            WINDOWS_METADATA_KEY: _windows_json(windows).encode("utf-8")})
     buffer = _io.BytesIO()
     pq.write_table(table, buffer)
+    # The file and its catalogue entry go together: where the entry cannot be written, the file is put back as it
+    # was (the previous file's bytes, or no file), so the root never holds rows its catalogue does not describe.
+    previous = paths.read_bytes(path, filesystem) if paths.exists(path, filesystem) else None
     paths.write_bytes(path, buffer.getvalue(), filesystem)
-    labels.write_catalogue(root, {name: {**description, labels.OTHER_EVENTS_KEY: name[: -len(labels.OTHER_EVENTS_SUFFIX)],
-                                         "windows": json.loads(_windows_json(windows)),
-                                         "label_source_version": version}}, filesystem=filesystem)
+    try:
+        labels.write_catalogue(
+            root, {name: {**description, labels.OTHER_EVENTS_KEY: name[: -len(labels.OTHER_EVENTS_SUFFIX)],
+                          "windows": json.loads(_windows_json(windows)), "label_source_version": version}},
+            filesystem=filesystem)
+    except BaseException:
+        if previous is None:
+            paths.remove_file(path, filesystem)
+        else:
+            paths.write_bytes(path, previous, filesystem)
+        raise
     return version
 
 
@@ -315,6 +327,7 @@ def read_other_events(root: paths.StorePath, name: str, *, windows: t.Mapping[st
     Parameters
     ----------
     root : Path or str
+        The dataset root, local or ``gs://`` (with ``filesystem``).
     name : str
         ``<labelling>__other_events``.
     windows : mapping or None
@@ -330,12 +343,12 @@ def read_other_events(root: paths.StorePath, name: str, *, windows: t.Mapping[st
         A bad name; over the byte budget; a file without recorded windows (not written by :func:`write_other_events`);
         recorded windows that differ from ``windows``; rows the gate refuses; no catalogue entry, an entry marking
         another kind of file, one sealing other rows or windows, or one whose :data:`SETTINGS_KEY` is not a
-        non-empty string.
+        non-empty string; a cloud ``root`` without ``filesystem``.
     """
     table = _read_table(root, name, windows=windows, filesystem=filesystem, byte_budget=byte_budget,
                         force_full_read=force_full_read)
     where = f"{labels.LABELS_DIRNAME}/{name}.parquet"
-    entry = ((labels.read_catalogue(root, filesystem=filesystem) or {}).get("files") or {}).get(f"{name}.parquet")
+    entry = labels.catalogue_entry(labels.read_catalogue(root, filesystem=filesystem), name)
     if entry is None:
         raise ValueError(f"{where} has no entry in {labels.LABELS_DIRNAME}/{labels.CATALOGUE_FILENAME}: write it with "
                          "outcomes.other_events.write_other_events, which seals it there")
@@ -366,6 +379,7 @@ def _read_table(root: paths.StorePath, name: str, *, windows, filesystem, byte_b
     """The table through its gate and its recorded windows; the catalogue is :func:`read_other_events`' check."""
     import pyarrow.parquet as pq
 
+    root = paths.location(root, filesystem)
     _check_name(name)
     path = paths.join(root, labels.LABELS_DIRNAME, f"{name}.parquet")
     if not paths.exists(path, filesystem):

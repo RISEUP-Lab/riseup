@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 
 import pytest
 
@@ -83,6 +84,85 @@ def test_the_same_artifact_on_two_splits_is_two_runs_and_twice_on_one_is_refused
     assert "--overwrite-run" in capsys.readouterr().err
     assert runner.main(_argv(root, source, "--overwrite-run", split="pretrain_held_out")) == 0
     assert len([r for r in runs.list_runs(root) if r.startswith("predict-")]) == 2
+
+
+def test_overwrite_run_leaves_a_complete_prediction_whole_until_it_holds_the_marker(tmp_path, monkeypatch, capsys):
+    """An overwrite discards a complete prediction only once it holds the run marker: a refusal before then (the
+    normalisation refused; another run taking the marker first) leaves the complete prediction whole, and the run
+    holding the marker discards all of it."""
+    from riseup.models.data import normalise
+    from riseup.preprocessing.io import run_marker
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    source = _pretrained(root)
+    argv = _argv(root, source)
+    assert runner.main(argv) == 0
+    (run_id,) = [r for r in runs.list_runs(root) if r.startswith("predict-")]
+    directory = runs.run_dir(root, run_id)
+    files = sorted(p.relative_to(directory) for p in directory.rglob("*"))
+
+    def whole() -> bool:
+        return _manifest(root, run_id)["status"] == "complete" and sorted(
+            p.relative_to(directory) for p in directory.rglob("*") if p.name != run_marker.MARKER) == files
+
+    def refused(*args, **kwargs):
+        raise ValueError("the normalisation refuses")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(normalise, "transform_from_state_dict", refused)
+        assert runner.main([*argv, "--overwrite-run"]) == 1
+    assert whole()
+
+    real = normalise.transform_from_state_dict
+    taken = []
+
+    def another_run_starts(*args, **kwargs):
+        # Another run takes the marker while this one reads its normalisation.
+        held = run_marker.hold(directory, command="another run")
+        held.__enter__()
+        taken.append(held)
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(normalise, "transform_from_state_dict", another_run_starts)
+        assert runner.main([*argv, "--overwrite-run"]) == _entry.EXIT_RUN_IN_PROGRESS
+    assert whole()
+    taken[0].__exit__(None, None, None)
+
+    # Holding the marker, it discards the run whole: nothing of the old directory survives.
+    stray = directory / "left-over-from-before.txt"
+    stray.write_text("x", encoding="utf-8", newline="\n")
+    assert runner.main([*argv, "--overwrite-run"]) == 0
+    assert not stray.exists() and not (directory / run_marker.MARKER).exists()
+    assert _manifest(root, run_id)["status"] == "complete"
+
+
+def test_a_prediction_completed_before_this_one_held_the_marker_is_refused_and_left_whole(tmp_path, monkeypatch):
+    """What the directory holds under the marker decides: one another process completed after this one first looked
+    is never redone without ``--overwrite-run``."""
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, _pretrained(root))
+    assert runner.main(argv) == 0
+    (run_id,) = [r for r in runs.list_runs(root) if r.startswith("predict-")]
+    directory = runs.run_dir(root, run_id)
+    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "run_state", lambda *args, **kwargs: "absent")  # the first look, before it was complete
+        assert runner.main(argv) == _entry.EXIT_ALREADY_COMPLETE
+    assert {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
+
+
+def test_a_prediction_whose_clear_was_killed_finishes_it_first(tmp_path):
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, _pretrained(root))
+    assert runner.main(argv) == 0
+    (run_id,) = [r for r in runs.list_runs(root) if r.startswith("predict-")]
+    directory = runs.run_dir(root, run_id)
+    (directory / runs.MANIFEST_NAME).unlink()  # what clear_run_dir removes first
+    stray = directory / "left-over-from-before.txt"
+    stray.write_text("x", encoding="utf-8", newline="\n")
+    assert runner.main(argv) == 0
+    assert not stray.exists() and _manifest(root, run_id)["status"] == "complete"
 
 
 def test_the_last_weights_are_a_different_run_from_the_shipped_artifact(tmp_path):
@@ -192,3 +272,80 @@ def test_a_predict_runs_id_names_the_build_it_reads():
                               selection=None, source={"run_id": source["run_id"], "split": "pretrain_held_out",
                                                       "checkpoint": "artifact"})
     assert runs.compute_run_id(same) == runs.compute_run_id(old)
+
+
+def test_a_prediction_registers_while_it_reads_and_none_starts_while_a_run_writes_the_dataset(tmp_path, capsys):
+    from riseup.preprocessing.io import run_marker
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    source = _pretrained(root)
+    with run_marker.hold(root, command="python -m riseup.run.coverage --apply"):
+        assert runner.main(_argv(root, source)) == _entry.EXIT_RUN_IN_PROGRESS
+    assert "REFUSING TO START: Another run is writing this dataset" in capsys.readouterr().err
+    assert [r for r in runs.list_runs(root) if r.startswith("predict-")] == []
+    seen = []
+    predict = verb.predict
+
+    def watched(*args, **kwargs):
+        seen.extend(record for _, record in run_marker.read_readers(root))
+        return predict(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(verb, "predict", watched)
+        assert runner.main(_argv(root, source)) == 0
+    ((record),) = seen
+    assert record["command"].startswith("python -m riseup.run.predict") and record["reads"]["tables"] is True
+    assert not (root / run_marker.READING).exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="a folder's write permission is not "
+                                                                            "enforced here")
+def test_a_prediction_from_a_folder_it_cannot_write_runs_unregistered_with_one_warning(tmp_path, capsys):
+    """Its predictions go elsewhere (--output-dir), so it runs on a folder shared read-only: one warning line says it
+    is not registered as reading the folder, and nothing is written there."""
+    from riseup.preprocessing.io import run_marker
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    assert pretrain_runner.main(_pretrain_argv(root, "--max-steps", "4", "--val-every", "2", "--checkpoint-every", "2",
+                                               *_helpers.FORECAST_FLAGS, "--output-dir", str(elsewhere),
+                                               model="dummy", objective="forecast")) == 0
+    source = next(r for r in runs.list_runs(elsewhere) if r.startswith("pretrain-"))
+    in_root = sorted(root.rglob("*"))
+    capsys.readouterr()
+    root.chmod(0o555)
+    try:
+        with pytest.warns(run_marker.NotRegistered) as warned:  # printed by the runner as one "Warning: ..." line
+            assert runner.main(_argv(root, source, "--output-dir", str(elsewhere))) == 0
+    finally:
+        root.chmod(0o755)
+    assert [str(w.message).split(":")[0] for w in warned if w.category is run_marker.NotRegistered] == [
+        "this run is not registered as reading the dataset"]
+    assert "Traceback" not in capsys.readouterr().err
+    assert any(r.startswith("predict-") for r in runs.list_runs(elsewhere))
+    assert sorted(root.rglob("*")) == in_root  # nothing written to the dataset folder
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="a folder's write permission is not "
+                                                                            "enforced here")
+def test_a_prediction_into_a_folder_it_cannot_write_is_refused_in_one_line(tmp_path, capsys):
+    """Its predictions would go under the dataset folder, which it cannot write: refused, exit 1, one line and no
+    traceback, before anything is read."""
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    assert pretrain_runner.main(_pretrain_argv(root, "--max-steps", "4", "--val-every", "2", "--checkpoint-every", "2",
+                                               *_helpers.FORECAST_FLAGS, model="dummy", objective="forecast")) == 0
+    source = next(r for r in runs.list_runs(root) if r.startswith("pretrain-"))
+    before = sorted(root.rglob("*"))
+    capsys.readouterr()
+    root.chmod(0o555)
+    (root / "runs").chmod(0o555)
+    try:
+        assert runner.main(_argv(root, source)) == 1
+    finally:
+        (root / "runs").chmod(0o755)
+        root.chmod(0o755)
+    err = capsys.readouterr().err
+    assert "REFUSED: this run cannot register as reading the dataset: " in err and "where it writes its results" in err
+    assert "Traceback" not in err
+    assert sorted(root.rglob("*")) == before  # nothing written

@@ -135,12 +135,15 @@ def test_an_empty_frame_gives_a_typed_empty_table():
 
 def test_the_resolution_must_agree_with_the_frame():
     epochs = _epochs([("2026-01-01", "2026-01-02")], epoch_length_s=60)
-    with pytest.raises(ValueError, match="one resolution per table"):
+    with pytest.raises(ValueError, match="^epochs carries epoch_length_s 60, but .* one resolution per table"):
         coverage.build_coverage_table(epochs, 3600)
+    mixed = pd.concat([epochs.iloc[:1], epochs.iloc[:1].assign(epoch_length_s=3600)], ignore_index=True)
+    with pytest.raises(ValueError, match="^epochs carries epoch_length_s 60, 3600, but"):
+        coverage.build_coverage_table(mixed, 60)
     with pytest.raises(ValueError, match="positive whole number"):
         coverage.build_coverage_table(epochs, 0)
-    with pytest.raises(ValueError, match="missing required"):
-        coverage.build_coverage_table(epochs.drop(columns="timestamp"), 60)
+    with pytest.raises(ValueError, match=r"^epochs is missing required column\(s\) participant_id, timestamp$"):
+        coverage.build_coverage_table(epochs.drop(columns=["participant_id", "timestamp"]), 60)
 
 
 def test_recorded_days_agree_with_the_segments_definition():

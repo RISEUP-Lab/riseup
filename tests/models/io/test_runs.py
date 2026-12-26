@@ -100,6 +100,7 @@ def test_key_order_in_the_spec_does_not_change_the_id():
         ("data", {"window_len": 14, "channels": ["steps", "hr_avg"]}),
         ("normalisation", {"slug": "E3600_steps-hr_avg", "shards": [0, 1]}),
         ("canonical_build_id", "b1"),
+        ("unfinished_build_id", "b1"),
         ("labelling_id", "L1"),
         ("feature_config", "E3600_L7_S1_steps"),
         ("source", {"run_id": "pretrain-0123456789abcdef", "split": "pretrain_held_out"}),
@@ -119,7 +120,62 @@ def test_every_field_of_the_spec_is_hashed_and_nothing_else():
     spec = _spec()
     present = {name for name in names if getattr(spec, name) is not None}
     assert set(spec.payload()) == present
-    assert {"labelling_id", "canonical_build_id", "feature_config"} <= set(names) - present
+    assert {"labelling_id", "canonical_build_id", "unfinished_build_id", "feature_config"} <= set(names) - present
+
+
+def test_a_build_read_finished_or_not_is_two_fields_and_neither_moves_a_finished_builds_id():
+    """``canonical_build_id`` names a finished build, ``unfinished_build_id`` one that never recorded itself as
+    finished (the key a feature set's ``config.json`` uses for it). A run read from a finished build holds no second
+    field, so its id is what it was; the same run read from an unfinished build of the same id is another run."""
+    from riseup.preprocessing.io import features
+
+    assert features.UNFINISHED_BUILD_KEY == "unfinished_build_id" and features.UNFINISHED_BUILD_KEY in runs.SPEC_KEYS
+    finished = runs.BuildRead("b1", None)
+    unfinished = runs.BuildRead(None, "b1")
+    assert finished.current == unfinished.current == "b1" and runs.BuildRead(None, None).current is None
+    assert finished.unfinished() == {} and unfinished.unfinished() == {"unfinished_build_id": "b1"}
+    on_finished = _spec(canonical_build_id=finished.canonical_build_id, unfinished_build_id=finished.unfinished_build_id)
+    assert "unfinished_build_id" not in on_finished.payload()
+    assert runs.compute_run_id(on_finished) == runs.compute_run_id(_spec(canonical_build_id="b1"))
+    on_unfinished = _spec(canonical_build_id=None, unfinished_build_id="b1")
+    assert runs.compute_run_id(on_unfinished) not in (runs.compute_run_id(on_finished), runs.compute_run_id(_spec()))
+    assert features.build_read(on_unfinished.payload()) == features.build_read(on_finished.payload()) == "b1"
+
+
+def _build_record(root, record: dict | None) -> None:
+    from riseup.preprocessing.io import canonical
+
+    path = canonical.build_record_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if record is not None:
+        path.write_text(json.dumps(record), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("record, live, read", [
+    (None, False, (None, None)),                                    # no record: unknown
+    ({"build_id": "b1", "complete": True}, False, ("b1", None)),     # finished
+    ({"build_id": "b1", "complete": False}, False, (None, "b1")),    # stopped, its record left open
+    ({"build_id": "b1", "complete": False}, True, (None, "b1")),     # running: the same build, unfinished
+    ({"build_id": "", "complete": False}, False, (None, None)),      # an open record naming no id: unknown
+])
+def test_read_build_names_a_finished_build_or_an_unfinished_one_running_or_stopped(tmp_path, record, live, read):
+    import os
+    import socket
+
+    from riseup.preprocessing.io import canonical, run_marker
+
+    _build_record(tmp_path, record)
+    if live:
+        run_marker.marker_path(tmp_path).write_text(json.dumps({
+            "host": socket.gethostname(), "pid": os.getppid(), "command": "a build"}), encoding="utf-8", newline="\n")
+        assert canonical.last_build(tmp_path).state == canonical.BUILD_RUNNING
+    built = runs.read_build(tmp_path)
+    assert tuple(built) == read and built.current == (read[0] or read[1])
+
+
+def test_a_refusal_says_rebuilt_for_a_finished_build_and_started_for_an_unfinished_one():
+    assert runs.BuildRead("b1", None).since() == "the tables have since been rebuilt (build b1)"
+    assert runs.BuildRead(None, "b1").since() == "another build of the tables has been started since (build b1)"
 
 
 def test_a_new_optional_field_changes_no_existing_id():
@@ -205,6 +261,71 @@ def test_a_marker_from_another_machine_reads_as_running_never_as_resumable(tmp_p
     assert runs.run_state(directory) == "running"
 
 
+@pytest.mark.parametrize("on_a_bucket", [False, True])
+def test_the_process_holding_the_marker_reads_the_manifest_and_clears_all_but_the_marker(tmp_path, on_a_bucket):
+    """Under its own marker a run reads ``running`` from ``run_state``; ``recorded_state`` gives what the manifest
+    says, and ``clear_run_dir`` deletes every file and folder but the marker, locally and on a bucket."""
+    from pyarrow import fs
+
+    if on_a_bucket:
+        (tmp_path / "bucket").mkdir()
+        filesystem = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+        directory = "gs://bucket/runs/pretrain-0123456789abcdef"
+        local = tmp_path / "bucket" / "runs" / "pretrain-0123456789abcdef"
+    else:
+        filesystem, directory = None, _directory(tmp_path)
+        local = directory
+    assert runs.recorded_state(directory, filesystem=filesystem) == "absent"
+    runs.clear_run_dir(directory, filesystem=filesystem)  # nothing there: no error
+    manifest = runs.start_manifest(spec=_spec(), command="test")
+    runs.write_manifest(directory, runs.finish_manifest(manifest, status="complete"), filesystem=filesystem)
+    (local / "tensorboard").mkdir()
+    (local / "tensorboard" / "events.out.tfevents.1.riseup.1.0").write_bytes(b"x")
+    (local / "scalars.jsonl").write_text("{}\n", encoding="utf-8", newline="\n")
+    with run_marker.hold(directory, command="test", filesystem=filesystem):
+        assert runs.run_state(directory, filesystem=filesystem) == "running"
+        assert runs.recorded_state(directory, filesystem=filesystem) == "complete"
+        runs.clear_run_dir(directory, filesystem=filesystem)
+        assert sorted(p.name for p in local.iterdir()) == [run_marker.MARKER]
+        assert runs.recorded_state(directory, filesystem=filesystem) == "absent"
+
+
+def test_a_clear_killed_midway_never_leaves_a_complete_manifest_over_what_it_cleared(tmp_path, monkeypatch):
+    """The manifest says a run is complete, and ``kept.json`` that its round keeps a model: each goes before anything
+    it vouches for, whatever order the directory lists its entries in, so a clear killed after its first removals
+    leaves a run that no longer reads complete, never a ``complete`` manifest over half its files."""
+    from riseup.preprocessing.io import paths
+
+    directory = _directory(tmp_path)
+    manifest = runs.start_manifest(spec=_spec(), command="test")
+    runs.write_manifest(directory, runs.finish_manifest(manifest, status="complete"))
+    (directory / runs.KEPT_NAME).write_text("{}", encoding="utf-8", newline="\n")
+    (directory / runs.CHECKPOINTS_DIRNAME).mkdir()
+    (directory / runs.CHECKPOINTS_DIRNAME / "latest.pt").write_bytes(b"x")
+    (directory / "history.parquet").write_bytes(b"x")
+    records = (runs.MANIFEST_NAME, runs.KEPT_NAME)
+    listed = paths.list_dir
+    # The records listed last: the order a directory listing may give them in.
+    monkeypatch.setattr(paths, "list_dir", lambda d, f: sorted(listed(d, f), key=lambda e: e[0] in records))
+    removed: list[str] = []
+
+    def killed_after_two(remove):
+        def removal(target, filesystem):
+            if len(removed) == 2:
+                raise RuntimeError("killed")
+            removed.append(str(target).rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
+            remove(target, filesystem)
+        return removal
+
+    monkeypatch.setattr(paths, "remove_file", killed_after_two(paths.remove_file))
+    monkeypatch.setattr(paths, "remove_tree", killed_after_two(paths.remove_tree))
+    with pytest.raises(RuntimeError, match="killed"):
+        runs.clear_run_dir(directory)
+    assert removed == list(records)
+    assert runs.recorded_state(directory) == "absent"
+    assert runs.run_state(directory) == "absent"
+
+
 @pytest.mark.parametrize("status", ["failed", "stopped"])
 def test_a_failed_or_stopped_run_is_resumable(tmp_path, status):
     directory = _directory(tmp_path)
@@ -266,8 +387,22 @@ def test_version_drift_names_each_difference(recorded, expected):
     assert runs.version_drift(recorded) == [e.format(**current) for e in expected]
 
 
+def test_a_runs_own_library_is_compared_by_its_installed_version_not_reported_missing():
+    """A library outside ``RECORDED_PACKAGES`` that a run recorded (an embedder's, by distribution name) is read
+    where installed: unchanged says nothing, another version is named, one not installed is said so."""
+    import importlib.metadata
+
+    pytest.importorskip("safetensors")  # the models extra's
+    installed = importlib.metadata.version("safetensors")
+    assert "safetensors" not in runs.RECORDED_PACKAGES
+    assert runs.package_versions(["safetensors"]) == {**runs.package_versions(), "safetensors": installed}
+    assert "a-distribution-installed-nowhere" not in runs.package_versions(["a-distribution-installed-nowhere"])
+    assert runs.version_drift({"packages": {"safetensors": installed}}) == []
+    assert runs.version_drift({"packages": {"safetensors": "0.0.1"}}) == [f"safetensors 0.0.1 -> {installed}"]
+
+
 def test_a_reused_result_under_other_versions_warns_naming_the_differences_not_the_result():
-    """One wording for every result with the same difference, so the default filter prints it once."""
+    """One wording for every result with the same difference: it names the differences, never the result."""
     import warnings
 
     old = {"code_version": None, "packages": {**runs.package_versions(), "numpy": "0.0.1"}}

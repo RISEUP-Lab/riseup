@@ -214,6 +214,91 @@ def test_available_epoch_lengths_empty_for_a_store_without_epochs(tmp_path):
     assert canonical.available_epoch_lengths(root) == []
 
 
+def _two_resolution_store(tmp_path):
+    """A store holding epochs (and their coverage) at 60 s and 3600 s, with intervals and daily."""
+    root = _store(tmp_path)
+    canonical.write_canonical_tables(_all_tables(), root)
+    canonical.write_canonical_tables({"epochs": _epochs(length=3600)}, root)
+    return root
+
+
+@pytest.mark.parametrize("length", [300, 7])
+def test_an_epoch_length_the_store_lacks_is_refused_naming_those_it_holds(tmp_path, length):
+    # A slip (300 for 3600, or a length no store can hold) used to return daily and intervals alone, and
+    # surfaced later as a KeyError on "epochs".
+    root = _two_resolution_store(tmp_path)
+    with pytest.raises(ValueError, match=rf"holds epoch lengths \[60, 3600\], not {length}; pass epoch_length_s="):
+        canonical.read_canonical_tables(root, epoch_length_s=length)
+
+
+def test_a_named_epoch_table_at_an_absent_length_keeps_its_file_not_found(tmp_path):
+    root = _two_resolution_store(tmp_path)
+    with pytest.raises(FileNotFoundError, match="epoch_300s"):
+        canonical.read_canonical_tables(root, tables=["epochs"], epoch_length_s=300)
+
+
+def test_a_table_with_no_epoch_length_is_read_whatever_epoch_length_s_says(tmp_path):
+    root = _two_resolution_store(tmp_path)
+    assert sorted(canonical.read_canonical_tables(root, tables=["daily"], epoch_length_s=300)) == ["daily"]
+
+
+def test_a_store_without_epochs_returns_without_them_whatever_epoch_length_s_says(tmp_path):
+    root = _store(tmp_path)
+    canonical.write_canonical_tables({"intervals": _intervals(), "daily": _daily()}, root)
+    assert sorted(canonical.read_canonical_tables(root, epoch_length_s=60)) == ["daily", "intervals"]
+    assert canonical.read_canonical_tables(root, tables=["epochs"]) == {}
+    # Named, at a length, the table is looked for and not found.
+    with pytest.raises(FileNotFoundError, match="epoch_60s"):
+        canonical.read_canonical_tables(root, tables=["epochs"], epoch_length_s=60)
+
+
+def test_a_missing_coverage_beside_its_epochs_is_skipped_in_silence_and_lists_nothing(tmp_path, monkeypatch):
+    # The epochs were found, so there is nothing to refuse: listing the resolutions (recursive on an object store)
+    # would be a cost for no outcome.
+    root = _two_resolution_store(tmp_path)
+    canonical.canonical_path(root, "coverage", epoch_length_s=60).unlink()
+    calls = []
+    listing = canonical.available_epoch_lengths
+    monkeypatch.setattr(canonical, "available_epoch_lengths", lambda *a, **k: calls.append(1) or listing(*a, **k))
+    assert sorted(canonical.read_canonical_tables(root, epoch_length_s=60)) == ["daily", "epochs", "intervals"]
+    assert calls == []
+
+
+def test_a_read_that_finds_its_tables_lists_no_resolutions(tmp_path, monkeypatch):
+    # The listing is made only where a table is absent, so a read of a bucket costs no extra listing.
+    root = _two_resolution_store(tmp_path)
+
+    def listed(*args, **kwargs):
+        raise AssertionError("a read that found its tables listed the resolutions")
+
+    monkeypatch.setattr(canonical, "available_epoch_lengths", listed)
+    assert sorted(canonical.read_canonical_tables(root, epoch_length_s=60)) == ["coverage", "daily", "epochs",
+                                                                                "intervals"]
+
+
+def test_participant_ids_given_as_one_string_is_refused_asking_for_a_list(tmp_path):
+    root = _two_resolution_store(tmp_path)
+    with pytest.raises(TypeError, match=r"pass a list, such as \['sub-001'\]"):
+        canonical.read_canonical_tables(root, epoch_length_s=60, participant_ids="sub-001")
+    # NumPy's text is text too, and is printed as the plain id.
+    with pytest.raises(TypeError, match=r"got the text 'sub-001': pass a list, such as \['sub-001'\]$"):
+        canonical.read_canonical_tables(root, epoch_length_s=60, participant_ids=np.str_("sub-001"))
+    # A tuple is a list of ids too, as it was before.
+    read = canonical.read_canonical_tables(root, epoch_length_s=60, participant_ids=("sub-001",))
+    assert set(read["epochs"]["participant_id"]) == {"sub-001"}
+
+
+@pytest.mark.parametrize("argument, given, of", [("tables", "epochs", "table names"),
+                                                 ("columns", "timestamp", "column names")])
+def test_one_table_or_column_given_as_text_is_refused_asking_for_a_list(tmp_path, argument, given, of):
+    """Read as its letters, ``tables="epochs"`` was an unknown table ``e``, ``h``, ... with no word of the cause."""
+    root = _two_resolution_store(tmp_path)
+    with pytest.raises(TypeError) as refused:
+        canonical.read_canonical_tables(root, epoch_length_s=60, **{argument: given})
+    assert str(refused.value) == (f"{argument} must be a list of {of}, got the text {given!r}: "
+                                  f"pass a list, such as [{given!r}]")
+
+
 # --- sharding ---------------------------------------------------------------
 
 
@@ -506,13 +591,48 @@ def test_read_can_validate_a_store_written_elsewhere(tmp_path):
 # --- guards and errors ------------------------------------------------------
 
 
-def test_overwrite_guard_leaves_an_existing_table_untouched(tmp_path):
+def _files(root):
+    """Every file under ``wearables/``, with its bytes."""
+    folder = canonical.wearables_dir(root)
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_an_existing_table_refuses_the_write_and_is_left_untouched(tmp_path):
+    """Kept in place of the one passed without a word, it would look written."""
     root = _store(tmp_path)
     first = _epochs(n=5)
     canonical.write_canonical_tables({"epochs": first}, root)
-    canonical.write_canonical_tables({"epochs": _epochs(n=2)}, root)  # no overwrite=
+    with pytest.raises(FileExistsError, match="already holds epochs .*overwrite=True"):
+        canonical.write_canonical_tables({"epochs": _epochs(n=2)}, root)  # no overwrite=
     back = canonical.read_canonical_tables(root, tables=["epochs"])["epochs"]
     assert len(back) == 5
+
+
+def test_every_table_the_folder_holds_is_named_and_none_of_the_others_is_written(tmp_path):
+    """The refusal names all of them at once, and comes before a byte is written: the table the
+    folder lacks is still lacking after it."""
+    root = _store(tmp_path)
+    tables = _all_tables()
+    canonical.write_canonical_tables({"epochs": tables["epochs"], "daily": tables["daily"]}, root)
+    before = _files(root)
+    with pytest.raises(FileExistsError) as refused:
+        canonical.write_canonical_tables(tables, root)
+    message = str(refused.value)
+    assert "epochs (" in message and "daily (" in message and "intervals" not in message
+    assert _files(root) == before
+
+
+def test_a_table_the_folder_lacks_and_another_epoch_length_are_added(tmp_path):
+    root = _store(tmp_path)
+    tables = _all_tables()
+    canonical.write_canonical_tables({"epochs": tables["epochs"]}, root)
+    before = _files(root)
+    canonical.write_canonical_tables({"daily": tables["daily"]}, root)
+    canonical.write_canonical_tables({"epochs": _epochs(length=300)}, root)
+    after = _files(root)
+    assert before.items() <= after.items()
+    assert canonical.available_epoch_lengths(root) == [60, 300]
+    assert canonical.canonical_table_state(root, "daily") == canonical.STATE_COMPLETE
 
 
 def test_overwrite_true_replaces(tmp_path):
@@ -563,6 +683,48 @@ def test_empty_epochs_needs_an_explicit_resolution(tmp_path):
     back = canonical.read_canonical_tables(root, tables=["epochs"])["epochs"]
     assert back.empty
     assert list(back.columns) == schema.EPOCH_COLUMNS
+
+
+@pytest.mark.parametrize("given", [7, 7.9, 0, -60, 7200, True, "60"])
+def test_an_epoch_length_the_canonical_tables_do_not_hold_is_refused_before_writing(tmp_path, given):
+    """An empty table has no rows for the gate to check, so the length given would otherwise name the file."""
+    root = _store(tmp_path)
+    with pytest.raises(ValueError, match="epoch_length_s must be a whole number of seconds, one of"):
+        canonical.write_canonical_tables({"epochs": _epochs().iloc[0:0]}, root, epoch_length_s=given)
+    assert sorted(p.name for p in root.rglob("*")) == ["dataset_description.json"]
+
+
+def test_a_whole_length_given_as_a_float_names_the_file_as_an_int(tmp_path):
+    root = _store(tmp_path)
+    written = canonical.write_canonical_tables({"epochs": _epochs().iloc[0:0]}, root, epoch_length_s=60.0)
+    assert written["epochs"] == canonical.canonical_path(root, "epochs", epoch_length_s=60)
+    assert written["epochs"].name == "epoch_60s.parquet"
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize(("table", "held"), [("daily", "csv"), ("epochs", "tsv")])
+def test_a_table_held_in_another_format_is_refused_and_never_deleted(tmp_path, overwrite, table, held):
+    """Written beside it, the folder would hold the table twice; overwrite replaces only the format the call writes,
+    since the other file may be the user's own."""
+    root = _store(tmp_path)
+    tables = _all_tables()
+    canonical.write_canonical_tables({table: tables[table]}, root, tabular_format=held)
+    path = canonical.canonical_path(root, table, tabular_format=held, epoch_length_s=60 if table == "epochs" else None)
+    before = sorted(str(p) for p in root.rglob("*"))
+    assert str(path) in before
+    with pytest.raises(FileExistsError, match=rf"{table} as .*{path.name}.*another format than the 'parquet'") as refused:
+        canonical.write_canonical_tables(tables, root, tabular_format="parquet", overwrite=overwrite)
+    assert "tabular_format=" in str(refused.value)
+    # Refused before anything is written: no other table first, and the held file stays.
+    assert sorted(str(p) for p in root.rglob("*")) == before
+
+
+def test_another_formats_table_at_another_epoch_length_is_another_table(tmp_path):
+    root = _store(tmp_path)
+    canonical.write_canonical_tables({"epochs": _epochs(length=30)}, root, tabular_format="csv")
+    written = canonical.write_canonical_tables({"epochs": _epochs()}, root, tabular_format="parquet")
+    assert written["epochs"] == canonical.canonical_path(root, "epochs", epoch_length_s=60)
+    assert canonical.canonical_path(root, "epochs", tabular_format="csv", epoch_length_s=30).exists()
 
 
 def test_requesting_an_absent_table_explicitly_raises(tmp_path):

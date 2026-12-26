@@ -6,6 +6,7 @@ import ast
 import pathlib
 import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -153,13 +154,17 @@ def test_a_clustering_experiments_dry_run_leaves_torch_unloaded(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the OpenMP ordering crash is macOS's")
+@pytest.mark.parametrize("threads", [None, "4"], ids=["OMP_NUM_THREADS-unset", "OMP_NUM_THREADS-4"])
 @pytest.mark.parametrize(
     "imports",
     ["import skdh; from riseup.models.data import reader", "import skdh, torch; from riseup.models.data import reader"],
     ids=["skdh-then-reader", "skdh-then-torch-then-reader"],
 )
-def test_the_crashing_import_order_is_survived_on_one_thread(imports):
-    """The orders the guard cannot prevent must degrade, not segfault."""
+def test_the_crashing_import_order_is_survived_on_one_thread(imports, threads):
+    """The orders the guard cannot prevent must degrade, not segfault, whatever ``OMP_NUM_THREADS`` asks for: more
+    than one thread crashes in this order as the unset default does. The variable is set in the child only."""
+    import os
+
     pytest.importorskip("torch")
     code = (
         "import warnings; warnings.simplefilter('ignore'); "
@@ -168,7 +173,10 @@ def test_the_crashing_import_order_is_survived_on_one_thread(imports):
         "layer = torch.nn.TransformerEncoderLayer(16, 2, 32, batch_first=True); "
         "layer(torch.rand(64, 167, 16)).sum().backward(); print('survived')"
     )
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"}
+    if threads is not None:
+        env["OMP_NUM_THREADS"] = threads
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", env=env)
     assert result.returncode == 0 and "survived" in result.stdout, result.stderr[-500:]
 
 
@@ -185,6 +193,99 @@ def test_without_torch_the_guard_neither_warns_nor_pins_openmp():
         "warnings.simplefilter('error'); openmp.load_torch_first(); "
         "assert 'OMP_NUM_THREADS' not in os.environ"
     )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_a_torch_that_is_found_but_does_not_import_leaves_one_thread_pinned_and_says_so():
+    """With ``skdh`` loaded and the variable unset, the guard sets ``OMP_NUM_THREADS=1`` before importing torch; a
+    torch that is found but fails to import leaves the variable set for the process, so the guard still warns."""
+    code = textwrap.dedent("""
+        import importlib.util, os, sys, types, warnings
+
+        real = importlib.util.find_spec
+        importlib.util.find_spec = lambda name, *a, **k: object() if name == "torch" else real(name, *a, **k)
+
+
+        class Broken:
+            def find_spec(self, name, path=None, target=None):
+                if name == "torch":
+                    raise ImportError("a broken torch")
+
+
+        sys.meta_path.insert(0, Broken())
+        sys.modules.setdefault("skdh", types.ModuleType("skdh"))
+        sys.platform = "darwin"
+        os.environ.pop("OMP_NUM_THREADS", None)
+        from riseup.models import openmp
+
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            openmp.load_torch_first()
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        assert [w for w in said if issubclass(w.category, RuntimeWarning) and "one CPU thread" in str(w.message)], said
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("given", [None, "4", "0", "1"], ids=["unset", "four", "zero", "one"])
+def test_the_xgboost_guard_pins_one_thread_whatever_the_user_set(monkeypatch, given):
+    """Beside a loaded torch on macOS, XGBoost's runtime crashes with more than one thread whether the user set
+    ``OMP_NUM_THREADS`` or not: the guard sets 1 and warns, naming a value it replaced; the user's own 1 is kept, and
+    nothing is said. The environment is monkeypatched, and restored after."""
+    import os
+    import types
+    import warnings
+
+    from riseup.models import openmp
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "torch", sys.modules.get("torch") or types.ModuleType("torch"))
+    if given is None:
+        # Set first so the deletion is undone: a deletion of an unset variable registers no restore, and the guard's
+        # 1 would then outlive the test.
+        monkeypatch.setenv("OMP_NUM_THREADS", "unset")
+        monkeypatch.delenv("OMP_NUM_THREADS")
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", given)
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        openmp.guard_second_runtime("a_package_never_imported")
+    assert os.environ["OMP_NUM_THREADS"] == "1"
+    words = [str(w.message) for w in said if issubclass(w.category, RuntimeWarning)]
+    if given == "1":
+        assert words == []
+    else:
+        assert len(words) == 1 and "one thread" in words[0], words
+        assert (f"OMP_NUM_THREADS was {given!r}" in words[0]) == (given is not None), words
+
+
+def test_with_skdh_first_a_set_thread_count_is_pinned_before_torch_loads(tmp_path):
+    """With ``skdh`` loaded first and ``OMP_NUM_THREADS=4`` set, ``load_torch_first`` sets the variable to 1 before
+    torch is imported (a stand-in torch records the value it found at import) as well as one torch thread after, and
+    the warning names the 4 it replaced."""
+    (tmp_path / "torch.py").write_text(
+        "import os\nSEEN = os.environ.get('OMP_NUM_THREADS')\nTHREADS = []\n\n\n"
+        "def set_num_threads(n):\n    THREADS.append(n)\n", encoding="utf-8", newline="\n")
+    code = textwrap.dedent(f"""
+        import os, sys, types, warnings
+
+        sys.path.insert(0, {str(tmp_path)!r})
+        sys.modules.setdefault("skdh", types.ModuleType("skdh"))
+        sys.platform = "darwin"
+        os.environ["OMP_NUM_THREADS"] = "4"
+        from riseup.models import openmp
+
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            openmp.load_torch_first()
+        import torch
+
+        assert torch.__file__.startswith({str(tmp_path)!r}), torch.__file__
+        assert torch.SEEN == "1" and torch.THREADS == [1], (torch.SEEN, torch.THREADS)
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        words = [str(w.message) for w in said if issubclass(w.category, RuntimeWarning)]
+        assert len(words) == 1 and "OMP_NUM_THREADS was '4'" in words[0], words
+    """)
     subprocess.run([sys.executable, "-c", code], check=True)
 
 

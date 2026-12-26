@@ -167,6 +167,17 @@ def test_the_permutation_p_value_counts_the_draws_reaching_the_original():
     assert round(permutation.permutation_p_value(0.9, [0.5] * permutation.REPORT_MIN_DRAWS)["p_value"], 3) == 0.010
 
 
+def test_a_draw_that_ties_the_original_as_another_float_reaches_it():
+    """The demo's draws hold an AUROC of 21/36 as both 0.5833333333333333 and 0.5833333333333334: a draw one unit
+    in the last place below the real model's score scored as well as it and is counted, so the p-value is not too
+    small by 1 / (B + 1) for each such draw."""
+    low, high = 0.5833333333333333, 0.5833333333333334
+    draws = [low] * 3 + [0.5] * 17  # 20 draws, three tied with the original below it as floats
+    read = permutation.permutation_p_value(high, draws)
+    assert (read["n_draws"], read["n_reaching"]) == (20, 3) and read["p_value"] == pytest.approx(4 / 21)
+    assert permutation.permutation_p_value(high + 1e-9, draws)["n_reaching"] == 0  # a real difference is not a tie
+
+
 def test_the_p_value_refuses_an_original_or_a_draw_with_no_value():
     with pytest.raises(ValueError, match="original"):
         permutation.permutation_p_value(float("nan"), [0.5, 0.6])

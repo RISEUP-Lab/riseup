@@ -10,7 +10,8 @@ one OS would be refused on another.
 2. every ``DataFrame.to_csv`` under ``riseup/`` and ``tests/`` names ``lineterminator="\\n"``;
 3. with ``os.linesep`` set to Windows' ``"\\r\\n"``, the content fingerprints do not move;
 4. no module under ``riseup/`` imports a Unix-only module at load, and in a subprocess with
-   ``resource`` hidden the dashboard's tabs and the runners still import.
+   ``resource`` hidden the dashboard's tabs and the runners still import;
+5. a test that needs a symbolic link skips on a Windows machine that may not make one.
 
 The sweeps read call sites, so they cannot follow a mode or an encoding held in a variable; a
 ``.open`` with no literal mode is not judged, since a pyarrow or fsspec filesystem's
@@ -177,3 +178,23 @@ def test_the_dashboard_and_the_runners_import_without_resource() -> None:
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8",
                           timeout=600)
     assert done.returncode == 0, done.stderr[-3000:]
+
+
+def test_a_symbolic_link_windows_may_not_make_skips_the_test_and_fails_it_elsewhere(tmp_path, monkeypatch) -> None:
+    """Windows lets only an administrator, or a user with developer mode on, make a symbolic link. A test that needs
+    one makes it through ``tests._requires.symlink_or_skip``, which skips there on the refusal and raises it
+    anywhere else, where it is a real failure."""
+    import pytest
+
+    from tests import _requires
+
+    def refuse(self, target, target_is_directory=False):
+        raise OSError(1314, "A required privilege is not held by the client")
+
+    monkeypatch.setattr(pathlib.Path, "symlink_to", refuse)
+    monkeypatch.setattr(_requires.sys, "platform", "win32")
+    with pytest.raises(pytest.skip.Exception, match="symbolic link"):
+        _requires.symlink_or_skip(tmp_path / "link", tmp_path / "nowhere")
+    monkeypatch.setattr(_requires.sys, "platform", "linux")
+    with pytest.raises(OSError, match="privilege"):
+        _requires.symlink_or_skip(tmp_path / "link", tmp_path / "nowhere")

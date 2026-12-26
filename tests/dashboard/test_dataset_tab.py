@@ -91,7 +91,8 @@ def test_the_app_renders_with_no_dataset_open():
     # it, decide the question, choose the models that answer it, and only then
     # read what they found. Spelt out rather than
     # compared against the script's own constant, because importing that module
-    # *runs* the app -- and because this list is the specification.
+    # *runs* the app -- and because this list is the specification. Explain is
+    # not among them: it is shown only where RISEUP_EXPLAIN_TAB asks for it.
     assert [tab.label for tab in app.tabs] == [
         "Home",
         "Dataset",
@@ -188,9 +189,10 @@ def test_a_stale_root_is_refused_on_the_page_not_merely_flagged(tmp_path):
 def test_a_build_that_did_not_finish_is_said_not_shown_as_finished(tmp_path):
     """🛑 Every table complete, from an earlier build, under a build record that never finished.
 
-    Neither "All finished, and safe to read" nor a green "You can" for what reads them: the page says the last
+    Neither "All finished, and safe to read" nor a green "You can" for viewing them: the page says the last
     build did not finish, that the tables may be from an earlier build, who of the participants file they lack,
-    and that they are rebuilt on Preprocess.
+    and that they are rebuilt on Preprocess. Computing features is offered, as Preprocess offers it, with what it
+    will not record.
     """
     root = fx.write_root(tmp_path / "nk", n_participants=3)
     fx.make_participants(fx.participant_ids(4)).to_parquet(root / "participants.parquet", index=False)
@@ -205,8 +207,9 @@ def test_a_build_that_did_not_finish_is_said_not_shown_as_finished(tmp_path):
     assert "of the 4 participants in the participants file, 1 is not in them: nk-04." in page
     assert "complete on disk, but perhaps from an earlier build" in page
     assert "rebuild the canonical tables on the **preprocess** tab" in page
-    for box in app.success:
-        assert view.CAN_VIEW not in box.value and view.CAN_FEATURES not in box.value
+    assert not any(view.CAN_VIEW in box.value for box in app.success)
+    assert any(view.CAN_FEATURES in box.value for box in app.success)
+    assert any(view.UNFINISHED_BUILD_CAVEAT in c.value for c in app.caption)
     assert "3 participants in the canonical tables" in page
 
 
@@ -399,6 +402,19 @@ def test_the_composed_command_binds_loopback_and_nothing_else(capsys):
     assert "app.py" in printed
     for public in ("0.0.0.0", "--server.address=localhost"):
         assert public not in printed
+
+
+def test_without_streamlit_the_entry_point_says_how_to_install_it_and_exits_1(capsys, monkeypatch):
+    """Streamlit is an extra, not a dependency of ``riseup``: where it is missing, ``riseup-dashboard`` prints the
+    install line and exits 1, with no traceback and nothing started. ``None`` in ``sys.modules`` makes the import
+    fail as an absent package does."""
+    monkeypatch.setitem(sys.modules, "streamlit.web", None)
+    monkeypatch.setitem(sys.modules, "streamlit.web.bootstrap", None)
+    assert cli.main(["--headless"]) == 1
+    printed = capsys.readouterr().out
+    assert "the dashboard needs Streamlit, which is not installed." in printed
+    assert "pip install 'riseup[dashboard,models]'" in printed
+    assert "http://" not in printed  # no address: nothing was started
 
 
 def test_the_bind_address_is_not_configurable_from_the_command_line():

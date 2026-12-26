@@ -40,7 +40,7 @@ from riseup.models.tasks import support
 from riseup.models.tasks import units as task_units
 from riseup.preprocessing.io import canonical
 from riseup.preprocessing.windowing import nights
-from tests._requires import needs_aou
+from tests._requires import needs_aou, symlink_or_skip
 from tests.models import _episodic
 
 pytest.importorskip("sklearn")
@@ -79,7 +79,7 @@ def _linked(root: pathlib.Path, directory: pathlib.Path, description: dict) -> p
     directory.mkdir(parents=True)
     for entry in root.iterdir():
         if entry.name not in ("dataset_description.json", "runs", "analysis"):
-            (directory / entry.name).symlink_to(entry)
+            symlink_or_skip(directory / entry.name, entry)
     body = json.loads((root / "dataset_description.json").read_text(encoding="utf-8"))
     (directory / "dataset_description.json").write_text(json.dumps({**body, **description}), encoding="utf-8", newline="\n")
     return directory

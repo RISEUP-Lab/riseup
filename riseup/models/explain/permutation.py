@@ -25,7 +25,8 @@ Three forms, one algorithm
 - :func:`channels` -- an array model's **channel** (its values and its mask
   together) permuted across units, the same loop over the units of the arrays:
   at the sequence level across every real unit of every sequence, never into
-  padding.
+  padding. The channel is shuffled in the arrays themselves and put back
+  afterwards, so the arrays are never held twice.
 
 The score, and its interval
 ---------------------------
@@ -224,13 +225,31 @@ def grouped(predict: Predict, X: pd.DataFrame, groups: t.Mapping[str, t.Sequence
     return _losses(list(groups), baseline, permuted)
 
 
+def _move(array: np.ndarray, channel: int, rows: np.ndarray, positions: np.ndarray | None,
+          index: np.ndarray) -> None:
+    """Channel ``channel`` of each slot ``j`` (a unit, or a sequence's real unit) takes slot ``index[j]``'s, in
+    place, in one assignment. Only that channel's slice of the slots is copied, gathered before anything is
+    written, so the move is exact whatever ``index`` is, and one that fails leaves the array as it was."""
+    if positions is None:
+        array[..., channel] = array[index, ..., channel]
+    else:
+        array[rows, positions, ..., channel] = array[rows[index], positions[index], ..., channel]
+
+
 def channels(predict: Predict, inputs: t.Any, *, score: Score, n_repeats: int, seed: int) -> Losses:
     """Each channel of an array model's inputs (its values and mask together) permuted across units.
+
+    The channel is shuffled in ``inputs``' own arrays, and put back once its repeats are scored, by the inverse of
+    the shuffles applied (a move of whole values, so exact): neither ``values`` nor ``mask`` is ever copied whole,
+    only the slice of the one channel being moved, so the memory beyond the inputs is one channel's. They are put
+    back also when the model, the score or a move raises (a move that fails leaves its array as it was). Arrays that cannot be written (read-only) are copied, as a
+    whole, once per channel.
 
     Parameters
     ----------
     predict : callable
-        ``data.arrays.ArrayInputs`` -> the model's predictions, one row per array row.
+        ``data.arrays.ArrayInputs`` -> the model's predictions, one row per array row. Handed ``inputs`` itself,
+        its channel shuffled: it reads the arrays, and keeps nothing of them past its call.
     inputs : data.arrays.ArrayInputs
         Standardised as the model reads them. At the unit level a channel's
         whole window moves from one unit to another; at the sequence level a
@@ -246,18 +265,27 @@ def channels(predict: Predict, inputs: t.Any, *, score: Score, n_repeats: int, s
         rows, positions = slots[:, 0], slots[:, 1]
     else:
         rows, positions = np.arange(len(inputs)), None
+    writable = inputs.values.flags.writeable and inputs.mask.flags.writeable
     permuted = []
     for c, _ in enumerate(inputs.channels):
-        values, mask = inputs.values.copy(), inputs.mask.copy()
+        shuffled = inputs if writable else dataclasses.replace(inputs, values=inputs.values.copy(),
+                                                               mask=inputs.mask.copy())
+        arrays = (shuffled.values, shuffled.mask)
+        # slot j's channel is now slot applied[k][j]'s, as it was before the first move: kept for the values and
+        # the mask apart, so a move that fails between the two is undone exactly
+        applied = [np.arange(len(rows)), np.arange(len(rows))]
         repeats = []
-        for index in _shuffles(len(rows), n_repeats, seed):
-            if positions is None:
-                values[..., c] = values[index, ..., c]
-                mask[..., c] = mask[index, ..., c]
-            else:
-                values[rows, positions, ..., c] = values[rows[index], positions[index], ..., c]
-                mask[rows, positions, ..., c] = mask[rows[index], positions[index], ..., c]
-            repeats.append(_scored(score, predict(dataclasses.replace(inputs, values=values, mask=mask))))
+        try:
+            for index in _shuffles(len(rows), n_repeats, seed):
+                for k, array in enumerate(arrays):
+                    after = applied[k][index]
+                    _move(array, c, rows, positions, index)
+                    applied[k] = after
+                repeats.append(_scored(score, predict(shuffled)))
+        finally:
+            if writable:
+                for k, array in enumerate(arrays):
+                    _move(array, c, rows, positions, np.argsort(applied[k]))
         permuted.append(repeats)
     return _losses(list(inputs.channels), baseline, permuted)
 

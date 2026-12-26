@@ -30,3 +30,19 @@ def test_searches_has_one_definition():
     described = registry.describe_models()
     for key in registry.MODELS.keys():
         assert described[key]["searches"] == (registry.search_refusal(key) is None)
+
+
+def test_the_help_explains_each_value_the_list_prints():
+    """Every learner the help names for a column's value prints that value: ``?`` under weights for the networks, the
+    pre-training models and the generic entries; ``no`` under labels for the clustering and the stream learners;
+    and the night summaries among a table's columns."""
+    help_text = " ".join(learners.__doc__.split())
+    described = registry.describe_models()
+    assert "night summaries" in help_text
+    assert "no for a clustering learner, a stream learner, or a model pre-trained without labels" in help_text
+    unlabelled = {d["level"] for d in described.values() if not d["needs_labels"]}
+    assert {"key", "stream"} <= unlabelled
+    assert "? where the list does not say: a network, a model for pre-training, or a generic scikit-learn learner" in help_text
+    undeclared = {key for key, d in described.items() if d["accepts_weights"] is None}
+    assert {"sklearn", "sklearn_regressor", "mlp", "cnn", "masked_encoder"} <= undeclared
+    assert all(described[key]["input_kind"] == "array" or key.startswith("sklearn") for key in undeclared)

@@ -38,9 +38,11 @@ from riseup.models.tasks import spec as task_spec
 from tests.experiments import _analyse_roots as ar
 from tests.models import _kept_root as kr
 
-#: The fixture's experiment ids as the code before cluster comparisons recorded them: a comparison moves no id.
-IDS_BEFORE = {"single": "ex-54bbf95a9d5792a7", "nested": "ex-4dcebce71622f4cb",
-              "descriptive": "ex-9f578b4fb8bd5095", "unlabelled": "ex-410b1e88b91d2e91"}
+#: The fixture's experiment ids as the code before cluster comparisons gives them: a comparison moves no id. An id
+#: reads the version of the circadian formulas its feature set was computed with (``CIRCADIAN_DEFINITIONS``), so a new
+#: version moves all four, and they are pinned again: check first that the version alone moved them.
+IDS_BEFORE = {"single": "ex-df00d2e3cc1911db", "nested": "ex-2cb294fa50bd59af",
+              "descriptive": "ex-e6398c8e5e15d528", "unlabelled": "ex-28124ef21d77fa2b"}
 
 
 def write_session_labels(root: pathlib.Path, name: str = "sex_by_session") -> None:
@@ -139,6 +141,21 @@ def test_case_control_reads_no_ami_and_the_odds_ratios_are_the_tables(made):
         assert {r["category"] for r in overlap["column_shares"]} == {"F", "M"}
     other = _plan(made.root, made.descriptive, sampling="case-control", reference_category="F")
     assert other.comparison_id != plan.comparison_id  # another reference reads other odds ratios
+
+
+def test_a_comparison_reads_its_intervals_at_the_experiments_one_alpha(monkeypatch):
+    """The central interval is named once (``analysis.experiment.ALPHA``): the experiment's defaults and the
+    clusterings' are it, and a comparison reads it, so its intervals are the experiment's own."""
+    import inspect
+
+    from riseup.analysis import experiment as evaluation
+    from riseup.analysis import importance
+
+    for function in (evaluation.evaluate, clustering.overlap, clustering.grouping_readings):
+        assert inspect.signature(function).parameters["alpha"].default == evaluation.ALPHA == 0.05, function
+    assert importance.ALPHA == evaluation.ALPHA  # an importance's interval reads as the experiment's tables do
+    monkeypatch.setattr(evaluation, "ALPHA", 0.1)
+    assert cc._evaluate_alpha() == 0.1
 
 
 def test_the_sampling_flags_read_back_as_written():

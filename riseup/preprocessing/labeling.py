@@ -133,6 +133,7 @@ import pandas as pd
 from tqdm.auto import tqdm
 
 from riseup.preprocessing import schema
+from riseup.preprocessing.tables import participants as participants_table
 from riseup.preprocessing.windowing.dense import NS_PER_DAY
 
 # --- the column contract ----------------------------------------------------
@@ -832,6 +833,12 @@ def assert_label_file(rows: pd.DataFrame, *, mode: str | None = None, name: str 
     - **A value that is not a finite** ``float64``: another dtype (a reader
       restores an integer column first, ``outcomes.labels``, where nothing is
       lost), or ``inf``. A value label is a measured number.
+    - **Span mode: a date that is not one**: a ``label_start`` or
+      ``label_end`` column that a reader left as written (``outcomes/labels``)
+      because a value in it is a number, a time zone or text in a form other
+      than a full calendar date in ISO 8601. Refused with the column and its
+      first rows named, counting the first row of values as row 1, rather than
+      by its type.
     - **Session mode: a null ``session_id``**, which names no session.
     - **Occasions** (:data:`LABEL_FILE_OCCASION_COLUMNS`,
       :data:`LABEL_FILE_VALUE_OCCASION_COLUMNS`): an ``occasion_id`` that is
@@ -855,7 +862,8 @@ def assert_label_file(rows: pd.DataFrame, *, mode: str | None = None, name: str 
     Raises
     ------
     schema.SchemaError
-        On a row that labels nothing, an empty-string state, a value that is not
+        On a row that labels nothing, an empty-string state, a span date that
+        is not a date, a value that is not
         a finite ``float64``, a null ``session_id`` in session mode, a bad
         ``occasion_id`` or an occasion of two states or two values, or a
         failure of the participants gate.
@@ -915,12 +923,33 @@ def assert_label_file(rows: pd.DataFrame, *, mode: str | None = None, name: str 
             "name such as 'episode' or 'euthymic'; write it, or delete the row "
             "if the label is missing."
         )
+    if mode == "span":
+        _assert_span_dates_read(rows, where)
     schema.assert_canonical_participants(rows, table=where)
     found = schema.label_mode(rows, where)
     if found != mode:
         raise ValueError(f"{where}: the columns are those of a {mode}-mode file, read as {found!r}")
     if occasions:
         _assert_occasions(rows, where)
+
+
+def _assert_span_dates_read(rows: pd.DataFrame, where: str) -> None:
+    """The span-date check of :func:`assert_label_file`, before the participants gate's types: a span column a reader
+    left as it was read (``outcomes/labels``) because a value in it is not a date it reads, refused with its rows.
+
+    A date is read by the participants file's rule (``tables/participants.dates_as_written``): ``date32`` or
+    ``datetime64`` values, or text that is a full calendar date in ISO 8601 without a time zone, never a number.
+    The frame does not say whether its file had a header, so the first row of values is row 1, as in the
+    participants file's messages (``tables/participants.FIRST_ROW_WORDS``).
+    """
+    parts = [words for column in schema.LABEL_SPAN_COLUMNS
+             if not pd.api.types.is_datetime64_dtype(rows[column].dtype)
+             and (words := participants_table.unread_dates_named(rows[column], column)) is not None]
+    if parts:
+        raise schema.SchemaError(
+            f"{where}: {'; '.join(parts)}, {participants_table.FIRST_ROW_WORDS}. Write each date in full, as the "
+            "text 2025-02-18 or 20250218 with no time of day, or store it as a date: a number is never read as one, "
+            "nor a time zone.")
 
 
 def _assert_value_file(rows: pd.DataFrame, where: str, *, occasions: bool) -> None:

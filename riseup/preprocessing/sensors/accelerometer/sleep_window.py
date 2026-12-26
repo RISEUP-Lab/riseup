@@ -121,8 +121,6 @@ Neither ``nightly`` nor ``minute_sleep`` is a canonical ``schema.py`` table
 ``staging.py``, so no ``participant_id``/``source`` columns are attached here;
 ``staging.py`` already carries ``participant_id`` from the epoch table it joins
 against.
-
-Validated end to end, with ``staging.py``, on real Axivity recordings.
 """
 
 import contextlib
@@ -137,6 +135,11 @@ from skdh.sleep.sleep import Sleep
 from skdh.sleep.sleep_classification import compute_sleep_predictions
 
 from riseup.preprocessing import timebase
+from riseup.preprocessing.sensors.checks import (
+    check_keywords,
+    check_number,
+    check_one_per_sample,
+)
 from riseup.preprocessing.sensors.accelerometer.nonwear import bool_mask_to_bouts
 from riseup.preprocessing.sensors.accelerometer.rescoring import webster_rescore
 
@@ -224,6 +227,12 @@ DAY_WINDOW_DEPRECATION: dict = {
 }
 
 
+#: The words :func:`check_day_window` names the window's start hour and its period with, which a command replaces
+#: with its option (``riseup.run._entry.option_refusal``).
+DAY_WINDOW_BASE_WORDS: str = "the sleep-search window's start hour"
+DAY_WINDOW_PERIOD_WORDS: str = "the sleep-search window's period"
+
+
 def check_day_window(day_window: tuple[int, int]) -> None:
     """Refuse a ``(base, period)`` sleep-search window the pipeline cannot stage.
 
@@ -238,12 +247,45 @@ def check_day_window(day_window: tuple[int, int]) -> None:
     """
     base, period = day_window
     if not 0 <= base <= 23:
-        raise ValueError(f"the sleep-search window's start hour must be 0 to 23, got {base}")
+        raise ValueError(f"{DAY_WINDOW_BASE_WORDS} must be 0 to 23, got {base}")
     if period != DAY_WINDOW_PERIOD_H:
         raise ValueError(
-            f"the sleep-search window's period must be {DAY_WINDOW_PERIOD_H} hours, got {period}: a "
+            f"{DAY_WINDOW_PERIOD_WORDS} must be {DAY_WINDOW_PERIOD_H} hours, got {period}: a "
             "shorter window leaves part of every day outside all windows, and sleep staging refuses "
             "an epoch no window covers")
+
+
+
+#: The settings of ``skdh.sleep.Sleep`` that :func:`detect_sleep` sets itself, so
+#: ``sleep_kwargs`` may not hold them: the one ``day_window`` must reach both of
+#: skdh's processes, and the per-minute scores are what the epochs are staged from.
+_SLEEP_SET_HERE: tuple[str, ...] = ("day_window", "save_per_minute_results")
+
+
+def check_settings(
+    *,
+    fs: float | None = None,
+    day_window: tuple[int, int] = (12, 24),
+    sleep_kwargs: dict | None = None,
+) -> None:
+    """Refuse a setting :func:`detect_sleep` cannot use, before any signal is read.
+
+    The parameters are :func:`detect_sleep`'s, with its defaults.
+
+    Raises
+    ------
+    ValueError
+        If ``fs`` is given and is not a finite number above 0; if
+        ``day_window`` is refused by :func:`check_day_window`.
+    TypeError
+        If ``fs`` is not a number; if ``sleep_kwargs`` is not a dict, or holds
+        ``day_window``, ``save_per_minute_results`` or a name
+        ``skdh.sleep.Sleep`` does not take.
+    """
+    if fs is not None:
+        check_number("fs", fs, above=0)
+    check_day_window(day_window)
+    check_keywords("sleep_kwargs", sleep_kwargs, Sleep, reserved=_SLEEP_SET_HERE)
 
 
 def meet_day_windows(windows: np.ndarray) -> np.ndarray:
@@ -274,7 +316,27 @@ def _snake_case(name: str) -> str:
     return name.strip().lower().replace(" ", "_")
 
 
-def _build_nightly(sleep_results: dict) -> pd.DataFrame:
+def _whole_microseconds(seconds) -> np.ndarray:
+    """Seconds as ``timedelta64[ns]``, rounded to the microsecond; ``NaT`` where missing."""
+    values = pd.Series(seconds, dtype="float64").to_numpy()
+    micro = np.full(len(values), np.timedelta64("NaT", "us"))
+    known = np.isfinite(values)
+    micro[known] = np.rint(values[known] * 1e6).astype("int64").astype("timedelta64[us]")
+    return micro.astype("timedelta64[ns]")
+
+
+def _build_nightly(sleep_results: dict, *, first_sample: np.datetime64, base_hour: int) -> pd.DataFrame:
+    """skdh's per-day results as the ``nightly`` table.
+
+    ``tso_start`` and ``tso_end`` are computed in whole nanoseconds from
+    ``first_sample``, the recording's first time. skdh gives the start in unix
+    seconds, a float that holds a present-day time only to about 0.2
+    microseconds, so read as it is it carries stray nanoseconds. Its offset from
+    the first sample is exact to the same 0.2 microseconds and is a whole number
+    of steps of the clock skdh searches (0.05 s at its 20 Hz), so rounding the
+    offset to the microsecond gives the step itself; the length of the period
+    is a whole number of the same steps, and is rounded alike.
+    """
     # "TSO Start"/"TSO Start Timestamp"/"TSO Duration" are handled explicitly
     # below (proper datetime dtype, clean names) rather than passed through
     # the generic snake_case rename -- dropped here to avoid duplicate columns.
@@ -291,12 +353,16 @@ def _build_nightly(sleep_results: dict) -> pd.DataFrame:
         }
     )
 
-    nightly["tso_start"] = pd.to_datetime(sleep_results["TSO Start Timestamp"], unit="s")
+    first_sample = np.datetime64(first_sample, "ns")
+    start_s = pd.Series(sleep_results["TSO Start Timestamp"], dtype="float64")
+    first_s = float(timebase.to_unix_seconds(np.array([first_sample]))[0])
     nightly["tso_duration_min"] = pd.Series(sleep_results["TSO Duration"], dtype="float64")
-    nightly["tso_end"] = nightly["tso_start"] + pd.to_timedelta(
-        nightly["tso_duration_min"], unit="min"
-    )
+    nightly["tso_start"] = first_sample + _whole_microseconds(start_s - first_s)
+    nightly["tso_end"] = nightly["tso_start"] + _whole_microseconds(nightly["tso_duration_min"] * 60)
     nightly["night_date"] = pd.to_datetime(nightly["night_date"])
+    nightly["day_window_start"] = (
+        nightly["night_date"] + pd.Timedelta(int(base_hour), "h")
+    ).astype("datetime64[ns]")
     return nightly
 
 
@@ -342,6 +408,32 @@ def _build_minute_sleep(sleep_proc: Sleep) -> pd.DataFrame:
     return pd.concat(rows, ignore_index=True)
 
 
+def _warn_of_holes(time, fs: float | None) -> None:
+    """Warn when the times have a hole, which skdh scores like recorded signal.
+
+    A hole is where ``timebase.find_breaks``, at its default tolerance, finds
+    one: more than 1.5 sampling intervals between two samples, the rule by which
+    skdh's own gap filling (``FillGaps``) finds them.
+    """
+    if fs is None:
+        try:
+            fs = timebase.infer_sampling_rate(time, label="detect_sleep")
+        except ValueError:
+            return  # fewer than two samples, or times that do not increase: no rate to judge by
+    breaks = timebase.find_breaks(time, fs=fs)
+    if len(breaks["index"]):
+        warnings.warn(
+            f"time has {len(breaks['index'])} hole(s) longer than "
+            f"{timebase.BREAK_TOLERANCE_INTERVALS:g} sampling intervals, the longest "
+            f"{breaks['gap_s'].max():.1f} s. scikit-digital-health counts time in samples and "
+            "scores a hole like the signal around it, so a night a hole touches cannot be "
+            "trusted. RISE UP's own pipeline fills each hole with samples marked as not worn "
+            "before this step.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def detect_sleep(
     time,
     accel: np.ndarray,
@@ -352,53 +444,365 @@ def detect_sleep(
     day_window: tuple[int, int] = (12, 24),
     sleep_kwargs: dict | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Detect nightly sleep-opportunity windows and per-minute sleep/wake state.
+    """Find each night's sleep period and score its minutes asleep or awake.
+
+    Sleep is read from the signal in two stages. First comes the night's
+    *sleep period*: the long stretch in which the person lay down to sleep.
+    It is found with HDCZA (van Hees et al. 2018), which needs no sleep
+    diary. The recording is cut into 24-hour *day windows* (noon to noon by
+    default), and in each one HDCZA follows the angle of the arm, calls the
+    stretches of at least half an hour in which that angle hardly changes
+    rest, joins rests less than an hour apart, and takes the longest as the
+    sleep period. Then each minute is scored asleep or awake with the
+    Cole–Kripke algorithm (Cole et al. 1992), and the scores are corrected
+    with Webster's rescoring rules (Webster et al. 1982), which turn short
+    stretches of sleep after or between long stretches of wake back to
+    wake.
+
+    Both stages are run by scikit-digital-health (``skdh.sleep.Sleep``) with
+    its own settings, except for the three departures given under Notes.
+    Use the function on one *session* (one deployment of a device on a
+    participant) of calibrated signal, with a record of when the device was
+    worn (``wear``). It returns two tables: the nights, with each one's
+    sleep period and summary measures, and the scored minutes.
+    ``riseup.preprocessing.sensors.accelerometer.aggregate_sleep_episodes``
+    turns the nights into rows of the ``intervals`` table, once the scored
+    minutes have been written to the epochs (see Returns).
 
     Parameters
     ----------
     time : array-like of datetime64
-        Naive local timestamps, one per sample -- the continuous,
-        gap-filled series ``nonwear.process()`` produces.
-    accel : numpy.ndarray
-        ``(N, 3)`` array of calibrated accelerations in units of ``g``.
-    wear : numpy.ndarray
-        ``(N,)`` boolean wear mask aligned to ``time``, e.g.
-        ``nonwear.process()``'s ``wear_flag`` output.
-    temperature : numpy.ndarray, optional
-        ``(N,)`` array of temperature in degC, if available.
+        The time of each sample, as times without a time zone, in the
+        wearer's local time: the day windows follow this clock. Times that
+        carry a time zone are refused. The samples must be evenly spaced,
+        with no hole in the times and no ``NaN`` in ``accel``, because the
+        methods count time in samples. A hole is warned of, not refused;
+        ``NaN`` is not checked (see Notes).
+    accel : numpy.ndarray of shape (N, 3)
+        The acceleration along the three axes, in *g*, one row per value of
+        ``time``.
+    wear : numpy.ndarray of bool, shape (N,)
+        Whether the device was worn at each sample. Rest is detected in worn
+        time only; a stretch not worn that lasts less than an hour between
+        two rests is joined to them, as a stretch of movement would be. In
+        RISE UP's own pipeline this mask comes from the non-wear step, which
+        also fills the gaps of a recording with samples marked as not worn.
+        Where you have no such mask, an array of ``True`` counts every
+        sample as worn. One value per sample.
+    temperature : numpy.ndarray of shape (N,), optional
+        The temperature channel, in °C, one value per sample. The library
+        uses it only in its own wear check, which this function switches
+        off (see Notes), so with the default settings it changes nothing.
     fs : float, optional
-        Sampling frequency in Hz. If not provided, computed from ``time``.
-    day_window : tuple of int, optional
-        ``(base, period)`` hours defining a "day" for HDCZA, e.g. ``(12,
-        24)`` for noon-to-noon. Passed to both ``GetDayWindowIndices`` and
-        ``Sleep`` -- see this module's docstring for why they must match.
-        Default ``(12, 24)``, skdh's own default.
+        The sampling rate, in samples per second, above 0. By default it is
+        worked out from ``time``.
+    day_window : tuple of int, default (12, 24)
+        The hour of the day at which each day window starts, from 0 to 23,
+        and the window's length in hours, which must be 24. The default
+        looks for one sleep period between each noon and the next. For
+        people who sleep in the daytime the library suggests windows from
+        midnight, ``(0, 24)``.
     sleep_kwargs : dict, optional
-        Extra keyword arguments passed through verbatim to
-        ``skdh.sleep.sleep.Sleep`` (e.g. ``min_rest_block``,
-        ``tso_min_thresh``) -- see its docstring. Overrides this function's
-        own defaults for ``internal_wear_temp_thresh``/
-        ``internal_wear_move_thresh`` (both ``0.0`` -- see this module's
-        docstring) if supplied. ``day_window`` and
-        ``save_per_minute_results`` are always set by this function and
-        must not be included here.
+        Other settings of ``skdh.sleep.Sleep``, by name. Among them:
+        ``min_rest_block`` (30, the shortest rest in minutes),
+        ``max_activity_break`` (60, the longest break in minutes between
+        rests that are joined), ``tso_perc``, ``tso_factor``,
+        ``tso_min_thresh`` and ``tso_max_thresh`` (10, 15, 0.1 and 1: the
+        arm angle counts as hardly changing below 15 times the 10th
+        percentile of its changes in that day window, kept between 0.1 and
+        1 degree), and ``min_day_hours`` (6, the shortest day window that is
+        examined). It may also set ``internal_wear_temp_thresh`` and
+        ``internal_wear_move_thresh``, which this function sets to 0 (see
+        Notes). It must not hold ``day_window`` or
+        ``save_per_minute_results``, which this function sets itself, nor
+        a name the library does not take; either is refused before any
+        work is done.
 
     Returns
     -------
-    dict[str, pd.DataFrame]
-        ``"nightly"``: one row per day in the recording, with ``day_n``,
-        ``night_date``, ``tso_start``, ``tso_end``, ``tso_duration_min``
-        (all ``NaT``/``NaN`` if no TSO was detected that night), plus
-        skdh's other per-night endpoint metrics (total sleep time, wake
-        after sleep onset, sleep onset latency, etc.), snake_cased.
-        ``"minute_sleep"``: one row per Cole-Kripke minute from the one
-        before the minute holding sleep onset to the one after the minute
-        holding ``wake_time``, for each night with a detected TSO -- ``day_n``,
-        ``timestamp`` (naive local, the exact start of skdh's minute),
-        ``asleep`` (bool, after Webster's rescoring). Empty if no night had a
-        detected TSO.
+    dict of str to pandas.DataFrame
+        Two tables.
+
+        ``"nightly"`` has one row per day window of at least 6 hours
+        (``min_day_hours``). A shorter window, as the first and the last of
+        a recording often are, has no row; with no window long enough, the
+        table has its columns and no rows. Seven columns describe the day
+        window:
+
+        - ``day_n`` (``int64``): the number of the day window in the
+          recording, from 1; a window with no row is still counted.
+        - ``night_date`` (``datetime64[ns]``): the date of the clock time
+          that opens the day window (noon, by default), even where the
+          recording begins after it. With noon-to-noon windows, a sleep that
+          begins at 00:30 on a Tuesday belongs to Monday's night.
+        - ``day_window_start`` (``datetime64[ns]``): that clock time itself,
+          noon of ``night_date`` by default. The 24 hours from it are the
+          night's whole day, recorded or not.
+        - ``day_start_timestamp``, ``day_end_timestamp`` (text, as
+          ``2025-02-04 12:00:00.000000``): when the day window starts and
+          ends in the recording, which may begin after ``day_window_start``
+          and stop before the 24 hours are over.
+        - ``total_minutes``, ``wear_minutes`` (``float64``): the length of
+          the day window, and how much of it ``wear`` marks as worn.
+
+        The others describe the sleep period, and are missing in a row
+        whose day window has none:
+
+        - ``tso_start``, ``tso_end`` (``datetime64[ns]``) and
+          ``tso_duration_min`` (``float64``): the start, end and length in
+          minutes of the sleep period, which the library calls the *total
+          sleep opportunity* (TSO). ``tso_end`` is ``tso_start`` plus the
+          length, and is the moment of waking: the sleep period runs up to
+          it and does not include it.
+        - ``total_sleep_time``: the minutes scored asleep in the sleep
+          period.
+        - ``percent_time_asleep`` (``float64``): those minutes as a
+          percentage of the sleep period's minutes.
+        - ``sleep_onset_latency``: the minutes from the start of the sleep
+          period to the first minute asleep.
+        - ``wake_after_sleep_onset``: the minutes scored awake between the
+          first and the last minute asleep.
+        - ``number_of_wake_bouts``: the number of times sleep gave way to
+          wake in the sleep period, less one for the final waking, and never
+          below 0.
+        - ten measures of how fragmented the sleep was (``float64``). The
+          library computes them from the lengths of the runs of sleep and
+          of the runs of wake in the sleep period, after Di et al. (2017),
+          once for each of the two: ``average_sleep_duration`` and
+          ``average_wake_duration``, the mean length of a run in minutes;
+          ``sleep_wake_transition_probability`` and
+          ``wake_sleep_transition_probability``, one divided by that mean;
+          ``sleep_gini_index`` and ``wake_gini_index``, near 0 where the
+          runs are equally long and near 1 where a few long runs hold most
+          of the time; ``sleep_average_hazard`` and
+          ``wake_average_hazard``, higher where runs end more often; and
+          ``sleep_power_law_distribution`` and
+          ``wake_power_law_distribution``, the exponent of a power law over
+          the run lengths, larger where more of the time is in short runs.
+          The library's documentation gives each formula
+          (``skdh.sleep.endpoints``).
+
+        The measures are counted over the scored minutes from the one that
+        holds ``tso_start`` up to, and not including, the one that holds
+        ``tso_end``, worn or not. The four counts (``total_sleep_time``,
+        ``sleep_onset_latency``, ``wake_after_sleep_onset`` and
+        ``number_of_wake_bouts``) are ``int64`` when every row has a sleep
+        period and ``float64`` otherwise.
+
+        ``"minute_sleep"`` has one row per scored minute around each sleep
+        period, from the minute before the one that holds ``tso_start`` to
+        the minute after the one that holds ``tso_end``. It is empty when
+        no night has a sleep period. Its columns:
+
+        - ``day_n`` (``int64``): the night, as in ``"nightly"``.
+        - ``timestamp`` (``datetime64[ns]``): the start of the minute.
+          Minutes are counted from the first sample of the day window, so
+          in a recording's first window they need not start on a whole
+          minute of the clock.
+        - ``asleep`` (bool): the score, after Webster's rescoring.
+
+        RISE UP's own pipeline writes these minutes to the epochs, as each
+        epoch's ``sleep_stage``, which ``aggregate_sleep_episodes`` then
+        reads. No public function does that on its own:
+        ``riseup.preprocessing.extract_canonical_tables`` runs the whole
+        chain.
+
+    Raises
+    ------
+    ValueError
+        If ``day_window`` starts at an hour outside 0 to 23, or its length
+        is not 24; if ``fs`` is given and is not a finite number above 0;
+        if ``time`` carries a time zone; if ``accel`` does not have one row
+        of three values per value of ``time``, or ``wear`` or
+        ``temperature`` one value. Each is checked before any work is done.
+    TypeError
+        If ``fs`` is not a number; if ``sleep_kwargs`` is not a dict, or
+        holds ``day_window``, ``save_per_minute_results`` or a name
+        ``skdh.sleep.Sleep`` does not take, which the message lists.
+    RuntimeError
+        If the installed scikit-digital-health does not score sleep through
+        the function that this step replaces to apply Webster's rules.
+        RISE UP requires the version of the library it was written for, with
+        which this does not happen.
+
+    Warns
+    -----
+    UserWarning
+        When ``time`` has a hole: two samples more than 1.5 sampling
+        intervals apart. The message gives how many and the longest, in
+        seconds. The nights are still found (see Notes).
+
+    See Also
+    --------
+    - ``riseup.preprocessing.sensors.accelerometer.aggregate_sleep_episodes``:
+      turn ``"nightly"`` into the rows of the ``intervals`` table.
+    - ``riseup.preprocessing.sensors.accelerometer.epoch_raw_signal``: the
+      other step that reads the same signal, for movement.
+    - ``riseup.preprocessing.sensors.accelerometer.calibrate``: the step
+      that should come before.
+    - ``riseup.preprocessing.extract_canonical_tables``: run the whole
+      chain on one participant's files, including the steps that have no
+      function of their own (detecting non-wear, filling gaps and marking
+      each epoch's sleep stage).
+
+    Notes
+    -----
+    Three things differ from scikit-digital-health's own behaviour:
+
+    - The library's sleep detection runs two wear checks of its own, on
+      temperature (below 25 °C) and on movement (below 0.001 *g*), and
+      applies them whatever ``wear`` says. Both are switched off here,
+      because ``wear`` has already decided when the device was worn and one
+      decision is used throughout. ``sleep_kwargs`` can switch them back
+      on.
+    - Webster's rescoring is done by RISE UP's own code, in place of the
+      library's own rescoring. It applies the five rules as published and,
+      where the paper leaves a choice, does as the pyActigraphy library
+      does: every rule reads the scores as they were before any rescoring;
+      a rule that rescores the first 1, 3 or 4 minutes of sleep after a
+      long wake acts only on a run of sleep at least that long; and a run
+      of sleep at the start of a day window, which has no scored wake
+      before it, is left alone. The library's summary measures are
+      computed from these scores.
+    - Each day window is made to end at the sample where the next one
+      starts, so that no sample falls between two windows.
+
+    The Cole–Kripke algorithm was published for activity counts.
+    scikit-digital-health applies it to its own *activity index*, which it
+    bases on that of Bai et al. (2016). After a 0.25 Hz high-pass filter,
+    the library takes the variance across the three axes' values at each
+    sample, averages it over the minute and takes the square root. (Bai et
+    al. take the variance of each axis over time.)
+
+    The library works on a copy of the signal resampled to 20 Hz (a signal
+    already at 20 Hz is used as it is). It looks for the sleep period in
+    steps of 5 seconds counted from the first sample of the day window, so
+    a sleep period starts and ends on such a step.
+
+    A signal with a hole in its times, or with ``NaN`` rows, is not
+    refused, and gives nights that cannot be trusted; a hole is warned of
+    (two samples more than 1.5 sampling intervals apart, the rule by which
+    the library's own gap filling finds one). Where the sampling
+    rate is not a whole multiple of 20 Hz, the library bridges a hole with
+    a straight line, which it reads as rest and scores as sleep: in the
+    demo recording, at 32 Hz, a three-hour hole in the first evening
+    became the start of the night. Where it is a multiple, the samples on
+    the two sides of the hole are run together, and the times after it can
+    shift by seconds. With ``NaN`` rows, no day window of the demo
+    recording had a sleep period. RISE UP's own pipeline fills each gap
+    with samples marked as not worn before this step, in its non-wear
+    step, which has no public function of its own:
+    ``riseup.preprocessing.extract_canonical_tables`` runs the whole chain.
+
+    The minutes are scored for the whole day window, but only those around
+    the sleep period are returned. Two calls of this function cannot run at
+    the same moment in two threads of one program: the second waits for the
+    first.
+
+    References
+    ----------
+    van Hees VT, Sabia S, Jones SE, Wood AR, Anderson KN, Kivimäki M,
+    Frayling TM, Pack AI, Bucan M, Trenell MI, Mazzotti DR, Gehrman PR,
+    Singh-Manoux BA, Weedon MN (2018). Estimating sleep parameters using an
+    accelerometer without sleep diary. *Sci Rep* 8:12975.
+    doi:10.1038/s41598-018-31266-z.
+
+    Cole RJ, Kripke DF, Gruen W, Mullaney DJ, Gillin JC (1992). Automatic
+    sleep/wake identification from wrist activity. *Sleep* 15(5):461–469.
+    doi:10.1093/sleep/15.5.461.
+
+    Webster JB, Kripke DF, Messin S, Mullaney DJ, Wyborney G (1982). An
+    activity-based sleep monitor system for ambulatory use. *Sleep*
+    5(4):389–399. doi:10.1093/sleep/5.4.389.
+
+    Bai J, Di C, Xiao L, Evenson KR, LaCroix AZ, Crainiceanu CM, Buchner DM
+    (2016). An activity index for raw accelerometry data and its comparison
+    with other activity metrics. *PLoS ONE* 11(8):e0160644.
+    doi:10.1371/journal.pone.0160644.
+
+    Di J, Leroux A, Urbanek J, Varadhan R, Spira AP, Schrack J, Zipunnikov
+    V (2017). Patterns of sedentary and active time accumulation are
+    associated with mortality in US adults: the NHANES study. *bioRxiv*
+    182337. doi:10.1101/182337.
+
+    The library that implements them: Adamowicz L, Christakis Y, Czech MD,
+    Adamusiak T (2022). SciKit Digital Health: Python package for
+    streamlined wearable inertial sensor data processing. *JMIR mHealth
+    uHealth* 10(4):e36762. doi:10.2196/36762.
+
+    Examples
+    --------
+    The examples read one recording of the ``sessions`` demo dataset: four
+    invented people, each wearing an Empatica E4 for 41 hours. Make it
+    first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-sessions --kind sessions --participants 4
+    ```
+
+    An E4's ``acc.csv`` holds the start time in its first row (in seconds
+    since 1970, UTC), the sampling rate in its second, and then one row per
+    sample, in units of 1/64 *g*. The demo's people live in London in
+    winter, where local time is UTC, so the times need no conversion:
+
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> acc_file = "riseup-demo-sessions/sourcedata/sub-demo-001/ses-01/wearable/acc.csv"
+    >>> start, hz = pd.read_csv(acc_file, header=None, nrows=2)[0]
+    >>> accel = pd.read_csv(acc_file, header=None, skiprows=2).to_numpy() / 64
+    >>> time = pd.date_range(
+    ...     pd.Timestamp(start, unit="s"), periods=len(accel), freq=pd.Timedelta(1 / hz, unit="s")
+    ... )
+    >>> print(hz, "Hz for", len(accel) / hz / 3600, "hours")
+    32.0 Hz for 41.0 hours
+
+    The examples take the signal as it was read and count every sample as
+    worn; a full run calibrates the signal and detects non-wear first. The
+    recording runs from 8 pm on 3 February to 1 pm on 5 February, so it has
+    two day windows of at least 6 hours, and a night in each:
+
+    >>> from riseup.preprocessing.sensors.accelerometer import detect_sleep
+    >>> worn = np.ones(len(accel), dtype=bool)
+    >>> sleep = detect_sleep(time, accel, worn, fs=hz)
+    >>> sorted(sleep)
+    ['minute_sleep', 'nightly']
+    >>> nightly = sleep["nightly"]
+    >>> nightly[["night_date", "tso_start", "tso_duration_min", "total_sleep_time"]].round(1)
+      night_date           tso_start  tso_duration_min  total_sleep_time
+    0 2025-02-03 2025-02-04 00:14:15             470.9               437
+    1 2025-02-04 2025-02-04 23:29:05             525.8               501
+
+    The scored minutes of each night, which start one minute before the
+    sleep period and end one minute after it, and how many were asleep:
+
+    >>> sleep["minute_sleep"].head(3)
+       day_n           timestamp  asleep
+    0      1 2025-02-04 00:13:00    True
+    1      1 2025-02-04 00:14:00    True
+    2      1 2025-02-04 00:15:00    True
+    >>> sleep["minute_sleep"].groupby("day_n")["asleep"].agg(["size", "sum"])
+           size  sum
+    day_n
+    1       474  440
+    2       528  503
+
+    Where the device was not worn there is no sleep period. Mark the first
+    16 hours, the whole first day window, as not worn:
+
+    >>> worn[: int(16 * 3600 * hz)] = False
+    >>> unworn = detect_sleep(time, accel, worn, fs=hz)["nightly"]
+    >>> unworn[["night_date", "wear_minutes", "tso_start", "total_sleep_time"]]
+      night_date  wear_minutes           tso_start  total_sleep_time
+    0 2025-02-03           0.0                 NaT               NaN
+    1 2025-02-04        1440.0 2025-02-04 23:29:05             501.0
     """
-    check_day_window(day_window)
+    # `time` is the continuous, gap-filled series `nonwear.process` produces, and
+    # `wear` its `wear_flag`. The one `day_window` goes to both
+    # `GetDayWindowIndices` and `Sleep`, which must agree (module docstring).
+    check_settings(fs=fs, day_window=day_window, sleep_kwargs=sleep_kwargs)
+    timebase.check_naive_times(time, name="time")
+    check_one_per_sample(len(time), accel=accel, wear=wear, temperature=temperature)
+    _warn_of_holes(time, fs)
     unix_time = timebase.to_unix_seconds(time)
 
     with warnings.catch_warnings():
@@ -441,7 +845,11 @@ def detect_sleep(
                 f"{calls[0]} time(s): skdh no longer scores through compute_sleep_predictions, "
                 "and its own rescoring may have run (sleep_window._webster_rescoring)")
 
-    nightly = _build_nightly(sleep_results)
+    nightly = _build_nightly(
+        sleep_results,
+        first_sample=np.asarray(time[:1], dtype="datetime64[ns]")[0],
+        base_hour=day_window[0],
+    )
     minute_sleep = _build_minute_sleep(sleep_proc)
 
     return {"nightly": nightly, "minute_sleep": minute_sleep}

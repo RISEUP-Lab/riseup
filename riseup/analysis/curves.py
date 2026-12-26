@@ -13,6 +13,14 @@ Each wraps scikit-learn's validated computation (``sklearn.metrics.roc_curve``,
 ``sklearn.calibration.calibration_curve``), on the rows' own values: an unscored row
 (``value`` missing, counted by ``analysis`` as ``n_unscored``) is left out here, and the
 frame's ``n`` says how many rows each curve was drawn from.
+
+**A calibration curve is drawn on the people drawn from the population only.** It compares
+each predicted probability with the share of the positive class among the people read, so,
+like the Brier score, it depends on how common that class is: in a study that chose how many
+people to recruit in each class it describes that choice, not a clinic or a population. So it
+reads the rows the prevalence-dependent metrics are reported on
+(``analysis.experiment.prevalence_rows``, the task's ``representative``), and is refused where
+the task names none. The ROC curve does not depend on it and reads every row.
 """
 
 from __future__ import annotations
@@ -21,6 +29,8 @@ import typing as t
 
 import numpy as np
 import pandas as pd
+
+from riseup.analysis import experiment
 
 __all__ = ["CALIBRATION_STRATEGIES", "calibration_curve", "predicted_observed", "roc_curve"]
 
@@ -68,7 +78,8 @@ def roc_curve(rows: pd.DataFrame, *, classes: t.Sequence[str]) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)[columns] if parts else pd.DataFrame(columns=columns)
 
 
-def calibration_curve(rows: pd.DataFrame, *, positive_class: str, n_bins: int, strategy: str) -> pd.DataFrame:
+def calibration_curve(rows: pd.DataFrame, *, positive_class: str, representative: t.Any, n_bins: int,
+                      strategy: str) -> pd.DataFrame:
     """A binary task's calibration curve: in each bin of predicted probability, the share that is the positive class.
 
     Parameters
@@ -78,6 +89,9 @@ def calibration_curve(rows: pd.DataFrame, *, positive_class: str, n_bins: int, s
         its values probabilities (a calibration claim is made on a probability
         only, as ``analysis.metrics`` admits it).
     positive_class : str
+    representative : None, object or "all"
+        The task spec's ``representative``: the curve is drawn on the rows
+        ``analysis.experiment.prevalence_rows`` gives (module docstring).
     n_bins : int
         How many bins; a bin holding nobody is left out.
     strategy : str
@@ -91,7 +105,9 @@ def calibration_curve(rows: pd.DataFrame, *, positive_class: str, n_bins: int, s
     Raises
     ------
     ValueError
-        An unknown strategy, or rows whose values are not probabilities.
+        An unknown strategy; rows whose values are not probabilities; or no
+        people drawn from the population to draw it on (the task names no
+        representative sample, or no row is in it).
     """
     from sklearn import calibration
 
@@ -100,7 +116,12 @@ def calibration_curve(rows: pd.DataFrame, *, positive_class: str, n_bins: int, s
     kinds = set(rows["output_kind"].dropna().astype(str))
     if kinds - {"probability"}:
         raise ValueError(f"a calibration curve reads probabilities, and these rows hold {sorted(kinds)}")
-    y, score = _one_output(rows, str(positive_class))
+    drawn = experiment.prevalence_rows(rows, representative)
+    if drawn is None:
+        raise ValueError("a calibration curve depends on how common the positive class is, so it is drawn on people "
+                         "drawn from the population only, and "
+                         + ("the task names none" if representative is None else "no row scored is among them"))
+    y, score = _one_output(drawn, str(positive_class))
     columns = ["mean_predicted", "observed", "n"]
     if len(np.unique(y)) < 2:
         return pd.DataFrame(columns=columns)

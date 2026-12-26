@@ -9,6 +9,7 @@ import sys
 
 import pandas as pd
 
+from riseup.preprocessing import schema
 from riseup.preprocessing.io import budget
 from riseup.preprocessing.io import canonical
 from riseup.preprocessing.io import run_marker
@@ -63,7 +64,7 @@ def test_a_build_that_did_not_finish_fails_although_every_table_reads_complete(t
     root = _unfinished_build(fx.write_root(tmp_path / "nk"))
     assert check_tables.main(["--data-root", str(root)]) == 1
     out = capsys.readouterr().out
-    assert ("[FAIL] last build: The last build of this store did not finish; its tables may be from an earlier "
+    assert ("[FAIL] last build: The last build of this dataset folder did not finish; its tables may be from an earlier "
             "build. Rerun the build") in out
     assert _BUILD_COMMAND in out
     assert "epochs at 60 s: Meets the standard" in out  # the tables themselves read as complete: only the record tells
@@ -86,6 +87,17 @@ def test_a_build_still_running_is_reported_as_running(tmp_path, capsys):
     assert "did not finish" not in out and "Another run is writing this dataset" in out
 
 
+def test_a_marker_another_machine_left_is_named_and_can_be_cleared(tmp_path, capsys):
+    """It cannot be checked from here, so waiting alone may never end."""
+    root = _unfinished_build(fx.write_root(tmp_path / "nk"))
+    run_marker.marker_path(root).write_text(json.dumps({"host": "another-machine", "pid": 7, "command": "x"}),
+                                            encoding="utf-8", newline="\n")
+    assert check_tables.main(["--data-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert "or clear its marker if it has stopped" in out and "a run is writing this dataset now" not in out
+    assert "'another-machine'" in out and str(run_marker.marker_path(root)) in out
+
+
 def test_a_store_with_no_tables_fails(tmp_path, capsys):
     root = fx.write_root(tmp_path / "nk", with_store=False)
     assert check_tables.main(["--data-root", str(root)]) == 1
@@ -100,6 +112,8 @@ def test_a_non_conformant_table_fails_and_says_why(tmp_path, capsys):
     assert check_tables.main(["--data-root", str(root)]) == 1
     out = capsys.readouterr().out
     assert "daily: Does not conform" in out and "is_valid_day" in out
+    # A table in one file has no shards: its line names none (it once began "shard 0:").
+    assert "shard 0" not in out
 
 
 def test_a_read_over_budget_is_refused(tmp_path, monkeypatch, capsys):
@@ -123,6 +137,56 @@ def test_a_store_without_its_coverage_table_only_warns_and_names_the_coverage_ru
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "[WARN] coverage at 60 s" in out and "riseup.run.coverage" in out
+
+
+def test_the_coverage_command_is_named_as_the_documentation_names_it(tmp_path, capsys, monkeypatch):
+    """``python``, never this machine's interpreter path: a report pasted elsewhere carries no local path."""
+    from riseup.preprocessing.io import processes
+
+    root = fx.write_root(tmp_path / "nk")
+    canonical.canonical_path(root, "coverage", epoch_length_s=60).unlink()
+    monkeypatch.setattr(processes, "python_word", lambda: "/opt/study-env/bin/python")
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert f"python -m riseup.run.coverage --data-root {root} --apply" in out.replace("'", "")
+    assert "/opt/study-env" not in out
+
+
+def _edit_text_table(root, table, edit, **where):
+    path = canonical.canonical_path(root, table, tabular_format="csv", **where)
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    edit(frame)
+    frame.to_csv(path, index=False, lineterminator="\n")
+
+
+def test_a_text_table_that_cannot_be_read_is_a_fail_line_with_the_reason(tmp_path, capsys):
+    root = fx.write_root(tmp_path / "nk", tabular_format="csv")
+
+    def blank(frame):
+        frame.loc[0, "is_valid_day"] = ""
+
+    def text(frame):
+        frame.loc[0, "steps"] = "lots"
+
+    _edit_text_table(root, "daily", blank)
+    _edit_text_table(root, "epochs", text, epoch_length_s=60)
+    assert check_tables.main(["--data-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] daily: Does not conform" in out and "'is_valid_day' is missing on 1 row(s)" in out
+    assert "[FAIL] epochs at 60 s: Does not conform" in out and "'steps' holds 1 value(s) that are not numbers" in out
+    assert "Traceback" not in out and "lots" not in out
+
+
+def test_a_table_named_for_another_epoch_length_fails(tmp_path, capsys):
+    root = fx.write_root(tmp_path / "nk")
+    path = canonical.canonical_path(root, "epochs", epoch_length_s=60)
+    frame = pd.read_parquet(path)
+    frame["epoch_length_s"] = frame["epoch_length_s"] * 0 + 3600
+    frame["timestamp"] = frame["timestamp"].dt.floor("h")
+    frame.drop_duplicates(["participant_id", "timestamp"]).to_parquet(path, index=False)
+    assert check_tables.main(["--data-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert "the file is named for epochs of 60 s (epoch_60s), but its rows hold epochs of 3600 s" in out
 
 
 def test_a_coverage_table_is_checked_like_the_others(tmp_path, capsys):
@@ -309,6 +373,64 @@ def test_a_frozen_split_is_checked_against_its_record(tmp_path, capsys):
     assert "[WARN] splits/my_split_v1" in capsys.readouterr().out
 
 
+def test_a_splits_table_of_its_controls_care_is_checked_with_it(tmp_path, capsys):
+    """Read through its own gate, against the split beside it; one of another split is a warning, as only the
+    experiments that split the controls by their care need it."""
+    from riseup.preprocessing.outcomes import control_care, split_files
+    from tests.preprocessing.outcomes import test_control_care as care
+
+    root = fx.write_root(tmp_path / "nk")
+    control_care.write_control_care(root, care._freeze(root), care.CARE, characteristics=care.DECLARED)
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "[ok  ] splits/invented_v1: Present and frozen (assignment, folds, matched sets agree" in out
+    assert "[ok  ] splits/invented_v1_control_care.parquet: Present, and of this split's matched sets (treated, " in out
+
+    care._freeze(root, "invented_v2")
+    folder = root / "splits"
+    (folder / split_files.care_file("invented_v2")).write_bytes((folder / split_files.care_file("invented_v1")).read_bytes())
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "[WARN] splits/invented_v2_control_care.parquet: Not usable" in out and "another split" in out
+    assert "[ok  ] splits/invented_v2: Present and frozen" in out
+
+
+def test_a_splits_table_of_its_controls_windows_is_checked_with_it(tmp_path, capsys):
+    """As the table of their care, beside it: each has its own line, and one refused leaves the other's alone."""
+    from riseup.preprocessing.outcomes import control_care, control_windows, split_files
+    from tests.preprocessing.outcomes import test_control_care as care
+    from tests.preprocessing.outcomes import test_control_windows as windows
+
+    root = fx.write_root(tmp_path / "nk")
+    frozen = care._freeze(root)
+    control_windows.write_control_windows(root, frozen, windows.WINDOWS, windows=windows.DECLARED)
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert ("[ok  ] splits/invented_v1_control_windows.parquet: Present, and of this split's matched sets "
+            "(before_exam, near_exam, new_job).") in out and "_control_care" not in out
+
+    care._freeze(root, "invented_v2")
+    control_care.write_control_care(root, frozen, care.CARE, characteristics=care.DECLARED)
+    folder = root / "splits"
+    (folder / split_files.windows_file("invented_v2")).write_bytes(
+        (folder / split_files.windows_file("invented_v1")).read_bytes())
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "[WARN] splits/invented_v2_control_windows.parquet: Not usable" in out and "another split" in out
+    assert "[ok  ] splits/invented_v1_control_care.parquet" in out
+    assert "[ok  ] splits/invented_v1_control_windows.parquet" in out
+
+
+def test_force_full_read_lifts_the_budget_on_a_split_too(tmp_path, capsys):
+    from tests.preprocessing.outcomes.test_split_files import ROWS, _frame, write_split
+
+    root = write_split(fx.write_root(tmp_path / "nk"), _frame(ROWS), name="my_split_v1")
+    [refused] = check_tables.check_split_files(root, byte_budget=10)
+    assert refused.status == check_tables.WARN and "byte budget" in " ".join(refused.items)
+    assert check_tables.main(["--data-root", str(root), "--byte-budget-gib", "0.000001", "--force-full-read"]) == 0
+    assert "[ok  ] splits/my_split_v1: Present and frozen" in capsys.readouterr().out
+
+
 def test_frozen_test_subsets_are_listed_and_unfrozen_ones_warned(tmp_path, capsys):
     import json
 
@@ -354,7 +476,7 @@ def test_the_participants_dictionary_is_checked_when_supplied(tmp_path, capsys):
     (root / "participants.json").write_text(json.dumps({"no_such_column": {"Description": "gone"}}), encoding="utf-8", newline="\n")
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
-    assert "[WARN] participants.json" in out and "'no_such_column'" in out
+    assert "[WARN] participants.json" in out and "does not have: no_such_column" in out
 
 
 def test_a_value_outside_its_levels_reaches_the_report(tmp_path, capsys):
@@ -367,7 +489,7 @@ def test_a_value_outside_its_levels_reaches_the_report(tmp_path, capsys):
     (root / "participants.json").write_text(json.dumps({"arm": {"Levels": {"a": "Arm A", "b": "Arm B"}}}), encoding="utf-8", newline="\n")
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
-    assert "[WARN] participants.json" in out and "['z'] that its Levels do not list" in out
+    assert "[WARN] participants.json" in out and "'z' that its Levels do not list" in out
 
 
 def test_a_sessions_table_is_checked_against_the_store_and_the_participants_file(tmp_path, capsys):
@@ -387,13 +509,13 @@ def test_a_sessions_table_is_checked_against_the_store_and_the_participants_file
     canonical.write_canonical_tables({"sessions": mapped.iloc[1:].reset_index(drop=True)}, root, overwrite=True)
     assert check_tables.main(["--data-root", str(root)]) == 1
     out = capsys.readouterr().out
-    assert "[FAIL] sessions: Does not describe the store's sessions" in out and "does not list 1 session(s)" in out
+    assert "[FAIL] sessions: Does not describe the sessions of the canonical tables" in out and "does not list 1 session(s)" in out
     canonical.write_canonical_tables({"sessions": mapped.assign(participants_session_id="V1").astype(schema.SESSIONS_DTYPES)
                                       .reset_index(drop=True)},
                                      root, overwrite=True)
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
-    assert "[WARN] sessions: Agrees with the store, not with the participants file" in out
+    assert "[WARN] sessions: Agrees with the canonical tables, not with the participants file" in out
 
 
 def test_an_unfinished_sessions_table_fails(tmp_path, capsys):
@@ -433,23 +555,38 @@ def test_a_sessions_table_beside_an_unfinished_coverage_table_is_not_checked_and
 
 def test_a_root_without_its_description_is_reported_not_raised(tmp_path, capsys):
     """The sessions check, which locates its table through the
-    declared format, reports a FAIL with the reason, as the canonical store's own check does, and the checks
+    declared format, reports a FAIL with the reason, as the dataset folder's own check does, and the checks
     after it run."""
     root = _write_labels(fx.write_root(tmp_path / "nk"))
     (root / "dataset_description.json").unlink()
     assert check_tables.main(["--data-root", str(root)]) == 1
     out = capsys.readouterr().out
-    assert "[FAIL] canonical store: missing" in out
-    assert "[FAIL] sessions: Not checked: where the store's tables are cannot be resolved." in out
-    assert "dataset_description.json" in out.split("[FAIL] sessions:", 1)[1]
+    words = "dataset_description.json: not found in the dataset folder. Write one there declaring at least"
+    assert f"[FAIL] dataset folder: {words}" in out
+    assert "[FAIL] sessions: Not checked: the dataset folder's tables cannot be located." in out
+    assert words in out.split("[FAIL] sessions:", 1)[1]
+    assert "tabular_format=" not in out
     assert "labels/toy.parquet: Present and meets the standard" in out.split("[FAIL] sessions:", 1)[1]
+
+
+def test_a_description_that_declares_no_format_is_said_as_the_folder_check_says_it(tmp_path, capsys):
+    """The field and what to write, not the store's Python words (a tuple of formats, ``None``)."""
+    root = _write_labels(fx.write_root(tmp_path / "nk"))
+    path = root / "dataset_description.json"
+    path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items()
+                                if k != "TabularFileFormat"}), encoding="utf-8", newline="\n")
+    assert check_tables.main(["--data-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert ("[FAIL] dataset folder: dataset_description.json: declares no TabularFileFormat, the format the tables "
+            'are written in. Add "TabularFileFormat": "parquet" (or "csv", "tsv").') in out
+    assert "None" not in out and "('parquet'" not in out
 
 
 def test_an_empty_directory_is_reported_not_raised(tmp_path, capsys):
     """The Workbench case: a root that is no dataset at all gives a report, never a traceback."""
     assert check_tables.main(["--data-root", str(tmp_path)]) == 1
     out = capsys.readouterr().out
-    assert "[FAIL] canonical store" in out and "[FAIL] sessions: Not checked" in out
+    assert "[FAIL] dataset folder" in out and "[FAIL] sessions: Not checked" in out
 
 
 # --- a participants file failing its own gate never crashes the report ----------------------------------
@@ -471,6 +608,22 @@ def test_a_participants_file_with_no_participant_id_and_a_dictionary_is_reported
     assert "participants.json['gone'] must be an object" in out
 
 
+def test_a_participants_file_refused_by_its_gate_names_its_key_and_formats_in_words(tmp_path, capsys):
+    """The gate's messages, as the report prints them: a key in brackets, formats separated by commas."""
+    root = fx.write_root(tmp_path / "nk")
+    people = pd.read_parquet(root / "participants.parquet")
+    people = pd.concat([people, people.iloc[[0]]], ignore_index=True)
+    people.to_parquet(root / "participants.parquet", index=False)
+    (root / "participants.json").write_text(json.dumps({"participant_id": {"Format": "year"}}), encoding="utf-8",
+                                           newline="\n")
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert schema.participants_key(people) == ["participant_id"]
+    assert "participants: key participant_id must be unique, found 1 duplicate row(s)." in out
+    assert "participants.json['participant_id'].Format 'year' is not a BIDS format; known: bids_uri, boolean, " in out
+    assert "known: [" not in out and "key [" not in out
+
+
 def test_a_sessions_table_beside_a_participants_file_failing_its_gate_is_not_checked_against_it(tmp_path, capsys):
     from riseup.preprocessing import schema
     from riseup.preprocessing.io import canonical
@@ -486,7 +639,7 @@ def test_a_sessions_table_beside_a_participants_file_failing_its_gate_is_not_che
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "[WARN] participants file" in out
-    assert "[WARN] sessions: Agrees with the store; not checked against the participants file" in out
+    assert "[WARN] sessions: Agrees with the canonical tables; not checked against the participants file" in out
 
 
 def test_a_number_that_is_not_finite_in_a_levels_column_reaches_the_report(tmp_path, capsys):
@@ -511,7 +664,7 @@ def test_a_token_in_an_undescribed_numbers_column_of_a_csv_is_warned(tmp_path, c
     people.to_csv(root / "participants.csv", index=False, lineterminator="\n")
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
-    assert "[WARN] participants file, undescribed columns" in out and "'alter'" in out and "['NA']" in out
+    assert "[WARN] participants file, undescribed columns" in out and "'alter'" in out and "holds 'NA' on" in out
     people["alter"] = people["alter"].replace("NA", "n/a")
     people.to_csv(root / "participants.csv", index=False, lineterminator="\n")
     assert check_tables.main(["--data-root", str(root)]) == 0
@@ -567,3 +720,32 @@ def test_a_value_label_file_whose_entry_names_states_warns(tmp_path, capsys):
     assert check_tables.main(["--data-root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "[WARN] labels/total.parquet" in out and "a value file holds none" in out
+
+
+def test_a_sharded_tables_lines_name_the_shard_they_come_from(tmp_path, capsys):
+    """Only a table written in shards has shards to name."""
+    from riseup.preprocessing.io import canonical
+
+    root = fx.write_root(tmp_path / "nk")
+    daily = pd.read_parquet(root / "wearables" / "daily.parquet")
+    (root / "wearables" / "daily.parquet").unlink()
+    canonical.write_canonical_tables({"daily": daily.drop(columns=["is_valid_day"])}, root, persons_per_shard=1,
+                                     validate=False)
+    assert check_tables.main(["--data-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] daily: Does not conform" in out and "- shard 0: " in out
+
+
+def test_one_label_files_bad_catalogue_entry_is_reported_and_the_others_are_still_checked(tmp_path, capsys):
+    import json
+
+    root = _write_labels(fx.write_root(tmp_path / "nk"))
+    path = root / "labels" / "_CATALOGUE.json"
+    catalogue = json.loads(path.read_text(encoding="utf-8"))
+    bad = catalogue["files"]["toy.parquet"] | {"selections": {"main": {}}}
+    (root / "labels" / "bad.parquet").write_bytes((root / "labels" / "toy.parquet").read_bytes())
+    path.write_text(json.dumps({"files": {**catalogue["files"], "bad.parquet": bad}}), encoding="utf-8", newline="\n")
+    assert check_tables.main(["--data-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "[ok  ] labels/toy.parquet: Present and meets the standard" in out
+    assert "[WARN] labels/bad.parquet" in out and "selection 'main' has no 'states'" in out

@@ -136,6 +136,11 @@ MAD_FLOOR_G: dict[str, float] = {"worn": 0.0017, "not_worn": 0.00013}
 #: Skin conductance is valid where the wrist is worn and the skin temperature lies in this range (Kleckner's rule 3,
 #: at the pathway's default): measured, every worn minute with no conductance read below 30 degrees C, after re-wear.
 EDA_TEMPERATURE_RANGE_C: tuple[float, float] = tuple(eda_quality.DEFAULT_TEMPERATURE_RANGE_C)
+#: ``temp_avg`` keeps the minutes whose skin temperature lies in this range and is missing in the others, the
+#: pathway's rule for a skin sensor (``sensors_extraction.SKIN_TEMPERATURE_RANGE_C``): off the wrist the band reads
+#: the room. Written out rather than imported, since the demo imports no pipeline module; a test holds the two
+#: equal.
+TEMP_AVG_RANGE_C: tuple[float, float] = (25.0, 40.0)
 #: Pulse quality, worn: ``max(BVP_QUALITY_FLOOR, BVP_QUALITY_TOP - BVP_QUALITY_SCALE * E)``, ``E`` exponential with
 #: mean 1 (median 0.984, 5th percentile 0.938). Measured: median 0.987, 5th percentile 0.952, least 0.57.
 BVP_QUALITY_TOP: float = 0.998
@@ -180,13 +185,13 @@ def first_visits(people: pd.DataFrame, *, seed: int) -> pd.Series:
     days = []
     for i in people.index:
         offset = int(cohort.person_rng(seed, STREAMS["start"], int(i)).integers(0, START_SPREAD_DAYS))
-        days.append(sessions.next_start_day(first + pd.Timedelta(days=offset), session_hours=SESSION_HOURS))
+        days.append(sessions.next_start_day(first + pd.Timedelta(offset, "D"), session_hours=SESSION_HOURS))
     return pd.Series(days, index=people["participant_id"].astype(str).to_numpy())
 
 
 def visit_days(first: pd.Timestamp, n_visits: int = N_VISITS) -> list[pd.Timestamp]:
     """The visit dates from a first visit: one every :data:`VISIT_EVERY_DAYS` days."""
-    return [pd.Timestamp(first) + pd.Timedelta(days=k * VISIT_EVERY_DAYS) for k in range(n_visits)]
+    return [pd.Timestamp(first) + pd.Timedelta(k * VISIT_EVERY_DAYS, "D") for k in range(n_visits)]
 
 
 def episodes(people: pd.DataFrame, *, seed: int) -> tuple[np.ndarray, dict[str, int]]:
@@ -266,7 +271,7 @@ def epochs_60s(pid: str, mins: pd.DataFrame, *, session: str, rng: np.random.Gen
         "mad": np.round(MAD_PER_G * activity + floor, 6),
         "steps": np.nan,
         "hr_avg": np.where(worn, mins["hr_bpm"].to_numpy(dtype="float64"), np.nan),
-        "temp_avg": temp,
+        "temp_avg": np.where((temp >= TEMP_AVG_RANGE_C[0]) & (temp <= TEMP_AVG_RANGE_C[1]), temp, np.nan),
         "eda_scl_mean": np.where(eda_valid, mins["scl_us"].to_numpy(dtype="float64"), np.nan),
         "eda_valid_fraction": np.where(eda_valid, 1.0, 0.0),
         "eda_scr_count": np.where(eda_valid, counts, np.nan).astype("float64"),
@@ -283,9 +288,13 @@ def epochs_60s(pid: str, mins: pd.DataFrame, *, session: str, rng: np.random.Gen
 def nightly(mins: pd.DataFrame, nights: pd.DataFrame, *, session: str) -> pd.DataFrame:
     """The sleep detector's per-night frame for one deployment, from the plan: one row per planned night whose window
     lies wholly inside the deployment, with the endpoints and the pulse-rate variability
-    ``sleep_episodes.aggregate_sleep_episodes`` reads."""
+    ``sleep_episodes.aggregate_sleep_episodes`` reads.
+
+    The pulse-rate variability comes from the heart rate of the night's worn, asleep minutes. A night with none
+    has none: its means and spreads are missing and ``prv_n_windows_valid`` is 0, the rule the sensor pipeline
+    keeps for a night with no valid window (``sensors.bvp.prv``)."""
     first = pd.Timestamp(mins["timestamp"].iloc[0])
-    end = pd.Timestamp(mins["timestamp"].iloc[-1]) + pd.Timedelta(minutes=1)
+    end = pd.Timestamp(mins["timestamp"].iloc[-1]) + pd.Timedelta(1, "min")
     worn = mins["worn"].to_numpy(dtype=bool)
     asleep = mins["asleep"].to_numpy(dtype=bool)
     hr = mins["hr_bpm"].to_numpy(dtype="float64")
@@ -299,8 +308,10 @@ def nightly(mins: pd.DataFrame, nights: pd.DataFrame, *, session: str) -> pd.Dat
         window = b - a
         sleep = asleep[a:b]
         tst = float(sleep.sum())
-        ibi = 60_000.0 / float(np.mean(hr[a:b][sleep]))
         n_windows = (window * 60) // PRV_WINDOW_LENGTH_S
+        beats = hr[a:b][sleep & worn[a:b]]
+        measured = beats.size > 0
+        ibi = 60_000.0 / float(np.mean(beats)) if measured else float("nan")
         rmssd = PRV_PER_IBI["rmssd"] * ibi
         sdnn = PRV_PER_IBI["sdnn"] * ibi
         rows.append({
@@ -311,7 +322,7 @@ def nightly(mins: pd.DataFrame, nights: pd.DataFrame, *, session: str) -> pd.Dat
             "percent_time_asleep": round(100.0 * tst / window, 3),
             "prv_rmssd_mean": round(rmssd, 3), "prv_rmssd_sd": round(PRV_SD_SHARE["rmssd"] * rmssd, 3),
             "prv_sdnn_mean": round(sdnn, 3), "prv_sdnn_sd": round(PRV_SD_SHARE["sdnn"] * sdnn, 3),
-            "prv_n_windows_valid": int(n_windows), "prv_n_windows_total": int(n_windows),
+            "prv_n_windows_valid": int(n_windows) if measured else 0, "prv_n_windows_total": int(n_windows),
             "prv_window_length_s": PRV_WINDOW_LENGTH_S,
             "session_id": session,
         })
@@ -380,25 +391,19 @@ def dictionary() -> dict[str, dict[str, t.Any]]:
 
 
 def description(*, seed: int, n_participants: int) -> dict[str, t.Any]:
-    """``dataset_description.json``: its keys in the order written (the longitudinal root's)."""
-    version = longitudinal.riseup_version()
+    """``dataset_description.json``: its keys in the order written (the longitudinal root's), what every demo root
+    says of itself (``riseup.demo.description_about``) after ``DatasetType``."""
     return {
         "Name": "RISE UP demo dataset: episodic (synthetic)",
         "DatasetType": "derivative",
-        "Description": ("Invented people and invented data, made by RISE UP's demo generator for learning the "
-                        "software. Nobody's data; the effects are planted and have no clinical meaning."),
-        "License": "CC-BY-4.0",
-        "Authors": ["RISE UP"],
-        "HowToAcknowledge": ("Synthetic data generated by RISE UP (https://github.com/RISEUP-Lab/riseup), "
-                             "Copyright (c) 2026 Imperial College London, CC BY 4.0."),
+        **riseup.demo.description_about(),
         "Acronym": ACRONYM,
         "TabularFileFormat": write.TABULAR_FORMAT,
         "DeploymentRegime": "episodic",
-        "RISEUPVersion": version,
+        "RISEUPVersion": riseup.demo.version(),
         "UnusableColumns": {"intervals": {
             "sleep_latency": "The demo's nights begin asleep: sleep latency is 0 on every night."}},
-        "GeneratedBy": [{"Name": "riseup.run.demo", "Version": version,
-                         "CodeURL": "https://github.com/RISEUP-Lab/riseup"}],
+        "GeneratedBy": riseup.demo.generated_by(),
         riseup.demo.DEMO_KEY: {"kind": KIND, "seed": int(seed), "participants": int(n_participants)},
     }
 
@@ -419,6 +424,7 @@ def settings(*, seed: int, n_participants: int) -> dict[str, t.Any]:
         "off_wrist": {"start_minute": list(sessions.OFF_WRIST_START_MIN), "minutes": list(sessions.OFF_WRIST_MINUTES)},
         "mad_per_g": MAD_PER_G, "mad_floor_g": dict(MAD_FLOOR_G),
         "eda_temperature_range_c": list(EDA_TEMPERATURE_RANGE_C),
+        "temp_avg_range_c": list(TEMP_AVG_RANGE_C),
         "scr_per_minute": {"asleep": sessions.SCR_PER_MINUTE_ASLEEP, "otherwise": sessions.SCR_PER_MINUTE_AWAKE},
         "scr_amplitude_us": list(sessions.SCR_AMPLITUDE_US),
         "bvp_quality": {"top": BVP_QUALITY_TOP, "scale": BVP_QUALITY_SCALE, "floor": BVP_QUALITY_FLOOR},
@@ -463,10 +469,10 @@ def build(seed: int = DEFAULT_SEED, *, n_participants: int = N_PARTICIPANTS, pro
     nights_by = dict(tuple(the_plan.nights.groupby("participant_id", sort=False)))
     events_by = dict(tuple(the_events.groupby("participant_id", sort=False)))
     epochs, intervals, daily = [], [], []
-    session_span = pd.Timedelta(hours=SESSION_HOURS)
+    session_span = pd.Timedelta(SESSION_HOURS, "h")
     for index, person in tqdm(people.iterrows(), total=len(people), desc="Demo people", disable=not progress):
         pid = str(person["participant_id"])
-        starts = [day + pd.Timedelta(hours=SESSION_START_HOUR) for day in visits[pid]]
+        starts = [day + pd.Timedelta(SESSION_START_HOUR, "h") for day in visits[pid]]
         # One render over the whole span, gaps included: a person's minutes come from one stream, so no two
         # deployments repeat each other's noise.
         mins = minutes.render(person, days_by[pid], nights_by[pid], events_by.get(pid, minutes.empty_events()),
@@ -481,11 +487,11 @@ def build(seed: int = DEFAULT_SEED, *, n_participants: int = N_PARTICIPANTS, pro
         frame = pd.concat(person_epochs, ignore_index=True)
         epochs.append(frame)
         intervals.append(sleep_episodes.aggregate_sleep_episodes(frame, pd.concat(person_nights, ignore_index=True)))
-        daily.append(daily_table.build_daily_table(frame, signal_column="enmo"))
+        daily.append(daily_table.build_daily_table(frame))
     minute_epochs = pd.concat(epochs, ignore_index=True).astype(schema.EPOCH_DTYPES)
     with warnings.catch_warnings():
         # MAD is a deviation about each minute's own mean and is never averaged: the aggregate drops it, and says so.
-        warnings.filterwarnings("ignore", message="dropping a populated 'mad' column", category=UserWarning)
+        warnings.simplefilter("ignore", epoch_table.NotAggregatedWarning)
         hourly = epoch_table.aggregate_epochs(minute_epochs, target_epoch_length_s=AGGREGATE_TO_S,
                                               worn_only_means=epoch_table.WORN_MEAN_CHANNELS,
                                               min_valid_fraction=daily_table.DEFAULT_MIN_WEAR_FRACTION_PER_HOUR)

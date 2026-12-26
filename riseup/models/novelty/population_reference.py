@@ -4,9 +4,10 @@ A per-person detector (:mod:`.scorer`) ranks each statistic of a day -- every fe
 score, the daily score -- within the person's own history. The **comparator** ranks the same statistics against
 **other people on the same date**: the peers (the split's ``pretrain_fit`` and ``pretrain_select`` people, whom a
 state task never scores; ``models.novelty.peers``) in the person's **cell** -- the levels of the participants
-columns the experiment spec names. It has no burn-in, no reference and no
-update gate, so it scores from a person's first eligible window: beside a per-person detector, it tells whether a
-person's own baseline helps, and what the burn-in costs.
+columns the experiment spec names. It has no reference and no update gate, and it learns nothing from the person. It
+passes through the same states as every detector (``scorer.window_states``, the one definition): no score on a
+burn-in window, although it needs none to learn, so that it is judged on the same days as the per-person detectors.
+Beside one, it tells whether a person's own baseline helps.
 
 **The statistic**. For a statistic of value *v* on date D in a cell whose peers hold the median *m* and the
 unscaled median absolute deviation MAD on D, the robust *z* is (*v* − *m*) / (1.4826 × MAD) and the score
@@ -22,8 +23,10 @@ its present features, its score *q* against the peers' raw scores of that domain
 the EWMA read.
 
 **The cells** (:class:`Cells`; the spec's ``cells``, in **widening order**). Three kinds: ``quantiles`` (a numeric
-column cut at the peers' quantiles, ``peers.cut_points``, bands ``0`` .. ``groups − 1``); ``levels`` (any column, each
-distinct value its own level, compared as text, a value listed in ``missing`` or null counting as missing); ``age`` (a
+column cut at the peers' quantiles, ``peers.cut_points``, bands ``0`` .. ``groups − 1``; with ``"cuts": "split"``,
+at the cut points the split's freeze record holds for the column instead, ``peers.split_cut_points``, and refused where
+it holds none or another number of them, as the common-mode term's strata); ``levels`` (any column, each distinct value
+its own level, compared as text, a value listed in ``missing`` or null counting as missing); ``age`` (a
 year of birth: the age on a window's date is the date's calendar year less it, banded at ``edges``: ``[40, 60]``
 gives ``<40``, ``40-59``, ``60+``). A person is matched on the covariates they have and pooled (``*``) over those they lack; a peer missing a
 covariate counts only in the cells that pool over it. **Widening**: where a person's cell holds fewer than
@@ -52,16 +55,31 @@ is).
 
 **On disk**: ``<root>/normalisation/novelty_population_reference/pr-<h16>.parquet`` (:data:`TABLE_COLUMNS`) and
 ``pr-<h16>.json`` (the settings, the rung's statistics, the cells with their levels, cut points and people per level,
-the people without a value, the participants columns read, the peers' count and fingerprint, the shards read, the
-cost), written by this module alone, fitted once and reused (:func:`fit_or_reuse`), the table
-first and its record last. The id hashes what decides the table (:func:`identity`).
+where each column's cut points came from, the people without a value, the participants columns read, the peers' count
+and fingerprint, the shards read, the cost), written by this module alone, fitted once and reused
+(:func:`fit_or_reuse`), the table first and its record last. The id hashes what decides the table
+(:func:`identity`), the split's cut points included where a cell asks for them.
 
 **Scoring** (:func:`score_person`; ``rounds.score_people`` dispatches a round whose configuration is a
-:class:`Config`). It writes the per-person scorer's two tables (``scorer._tables``): ``frozen`` from the events
-(``scorer.frozen_intervals``: from a ``known`` to the day before its ``over``, so the window dated with the ``over``
-is not frozen; a frozen window is still scored), ``burn_in`` 0 and ``joined`` 1 on every non-frozen
-processed window (a detector with no burn-in and no gate), no restart. The table travels to a scoring process as its
-path (:class:`Reference`), read once per process.
+:class:`Config`). It writes the per-person scorer's two tables (``scorer._tables``), with the states' flags
+(``scorer.window_states``, under the task's burn-in and silence days): ``frozen`` 1 on a dormant window (from a
+``known`` to the day before its ``over``), ``burn_in`` 1 on a burn-in window, which has no score, so the alarm
+policies' statistics restart there as a per-person detector's do; ``joined`` 1 on every non-dormant window (no gate).
+A dormant window outside a burn-in is still scored, for diagnostics only: no alarm policy reads a score marked
+``frozen`` (``analysis.novelty.alarms.day_series``). The table travels to a scoring process as its path
+(:class:`Reference`), read once per process.
+
+**Many days together** (a rung given ``recent_days`` and ``min_recent``, :class:`Recent`). The recent change
+(``models.novelty.recent_change``) asks whether a person's last days, taken together, have been low for them; this form
+asks whether the same days have been low for people like them. A rung of one feature with a direction. Each valid day
+takes its *q*, its place among the peers of its own date; the score on day D is the average place of the valid days
+dated D − ``recent_days`` + 1 to D, at least ``min_recent`` of them, or 1 less that average for a feature read ``low``.
+A day of the burn-in is averaged and not scored, and no day before the detector last learned afresh is read
+(``change.learned_since``): the recent change's own rules, so that the two differ in whom a person is compared with. For
+example, someone whose last 28 days sit at an average place of 0.22 in steps scores 0.78. The score is not standardised
+again, so there is no ``z``, no ``daily.m2``, and a domain score is no quantile: only the policies of
+``recent_change.POLICIES`` can read it. The table is fitted on that feature alone
+(``models.novelty.experiment.rung_features``), and only the feature's own statistic is read.
 """
 
 from __future__ import annotations
@@ -79,8 +97,10 @@ from tqdm.auto import tqdm
 
 from riseup.models import schema as models_schema
 from riseup.models.io import runs
+from riseup.models.novelty import change
 from riseup.models.novelty import common_mode
 from riseup.models.novelty import forecasters
+from riseup.models.novelty import recent_change
 from riseup.models.novelty import scorer as scorer_mod
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import paths
@@ -99,9 +119,12 @@ __all__ = [
     "MAD_SCALE",
     "MODEL_KEY",
     "POOLED",
+    "RECENT_FIELDS",
+    "Recent",
     "Reference",
     "STATEMENT",
     "TABLE_COLUMNS",
+    "banded_columns",
     "check_field",
     "fit_or_reuse",
     "fit_table",
@@ -117,9 +140,14 @@ __all__ = [
 
 #: The registry key of the comparator's stream model (``models.registry``).
 MODEL_KEY: str = "population_reference"
+#: The recent form's parameters (:class:`Recent`), a rung's own: both or neither.
+RECENT_FIELDS: tuple[str, ...] = ("recent_days", "min_recent")
+#: How a refusal names the recent form.
+RECENT_FORM: str = "a population_reference given recent_days"
 #: The ``population_reference`` field's keys, every one required.
 FIELDS: tuple[str, ...] = ("people", "cells", "log_features", "min_people")
-#: A cell column's kinds (module docstring), and each kind's keys, exactly.
+#: A cell column's kinds (module docstring), and each kind's keys, exactly; ``cuts`` is the one optional key, a
+#: ``quantiles`` cell's (``peers.check_cuts``).
 CELL_KINDS: tuple[str, ...] = ("quantiles", "levels", "age")
 _CELL_KEYS: dict[str, tuple[str, ...]] = {"quantiles": ("column", "kind", "groups"),
                                           "levels": ("column", "kind", "missing"),
@@ -171,14 +199,20 @@ def _check_cell(cell: t.Any, at: int) -> dict[str, t.Any]:
         raise ValueError(f"{where} is {{\"column\": <participants column>, \"kind\": one of {list(CELL_KINDS)}, ...}}, "
                          f"got {cell!r}")
     keys = _CELL_KEYS[cell["kind"]]
-    if set(cell) != set(keys):
+    optional = ("cuts",) if cell["kind"] == "quantiles" else ()
+    if set(cell) - set(optional) != set(keys):
+        beside = " (and 'cuts', where the split's record gives the cut points)" if optional else ""
         raise ValueError(f"{where}: a {cell['kind']!r} cell is {{{', '.join(repr(k) for k in keys)}}}, exactly, every "
-                         f"key required (each decides the cells); got {cell!r}")
+                         f"key required (each decides the cells){beside}; got {cell!r}")
     column = cell["column"]
     if not isinstance(column, str) or not column or column == _PID:
         raise ValueError(f"{where}.column names a participants column (not {_PID!r}), got {column!r}")
     if cell["kind"] == "quantiles" and (not _whole(cell["groups"]) or cell["groups"] < 2):
         raise ValueError(f"{where}.groups is a whole number of at least 2 bands, got {cell['groups']!r}")
+    if "cuts" in cell:
+        from riseup.models.novelty import peers
+
+        peers.check_cuts(cell["cuts"], field=f"{where}.cuts")
     if cell["kind"] == "levels":
         missing = cell["missing"]
         if not isinstance(missing, list) or not all(isinstance(v, str) for v in missing) \
@@ -191,7 +225,8 @@ def _check_cell(cell: t.Any, at: int) -> dict[str, t.Any]:
                 or any(b <= a for a, b in zip(edges, edges[1:])):
             raise ValueError(f"{where}.edges are strictly ascending whole ages of at least 1 (bands <e1, e1-.., ..+), "
                              f"got {edges!r}")
-    return {k: (list(cell[k]) if isinstance(cell[k], list) else cell[k]) for k in keys}
+    # ``cuts`` is kept only where given, so a table without it keeps its id.
+    return {k: (list(cell[k]) if isinstance(cell[k], list) else cell[k]) for k in (*keys, *optional) if k in cell}
 
 
 def check_field(value: t.Any) -> dict[str, t.Any]:
@@ -232,6 +267,30 @@ def check_field(value: t.Any) -> dict[str, t.Any]:
 
 
 @dataclasses.dataclass(frozen=True)
+class Recent:
+    """Which days the recent form averages (module docstring).
+
+    Attributes
+    ----------
+    recent_days : int
+        The recent days are dated D - ``recent_days`` + 1 to D.
+    min_recent : int
+        The fewest valid days among them for a score, at most ``recent_days``.
+    """
+
+    recent_days: int
+    min_recent: int
+
+    def __post_init__(self) -> None:
+        for name in RECENT_FIELDS:
+            value = getattr(self, name)
+            if not _whole(value) or value < 1:
+                raise ValueError(f"{MODEL_KEY}: {name} is a whole number of days, at least 1, got {value!r}")
+        if self.min_recent > self.recent_days:
+            raise ValueError(f"{MODEL_KEY}: {self.min_recent} valid days cannot be found among {self.recent_days}")
+
+
+@dataclasses.dataclass(frozen=True)
 class Config:
     """What one comparator round scores (``rounds.score_people`` branches on it): the rung's statistics and the
     field's scale.
@@ -250,6 +309,9 @@ class Config:
         The features of ``features`` taken on log(1 + value).
     min_people : int
         The fewest peers with a value a cell must hold on a date to standardise a statistic.
+    recent : Recent or None
+        The days averaged into one score; ``None`` for one day at a time. It decides no table, so it is in no table's
+        identity.
     """
 
     reference_id: str
@@ -258,6 +320,7 @@ class Config:
     direction: tuple[tuple[str, str], ...]
     log_features: tuple[str, ...]
     min_people: int
+    recent: Recent | None = None
 
     def __post_init__(self) -> None:
         if not self.features or len(set(self.features)) != len(self.features) \
@@ -279,17 +342,23 @@ class Config:
                              "(common_mode.LOG_ADMISSIBLE)")
         if not _whole(self.min_people) or self.min_people < 1:
             raise ValueError(f"min_people is a positive whole number, got {self.min_people!r}")
+        if self.recent is not None:
+            recent_change.check_rung(MODEL_KEY, self.domains, dict(self.direction), model=RECENT_FORM)
+            if len(self.features) != 1:
+                raise ValueError(f"{RECENT_FORM} scores the one feature it reads, got {list(self.features)}")
 
 
 def configure(field: t.Mapping[str, t.Any], *, reference_id: str, domains: t.Mapping[str, t.Sequence[str]],
-              features: t.Sequence[str], direction: t.Mapping[str, str] | None) -> Config:
-    """The :class:`Config` of a rung (its domains, features and direction) under the experiment's field."""
+              features: t.Sequence[str], direction: t.Mapping[str, str] | None,
+              recent: Recent | None = None) -> Config:
+    """The :class:`Config` of a rung (its domains, features and direction, and the days it averages) under the
+    experiment's field."""
     features = tuple(features)
     return Config(reference_id=str(reference_id), features=features,
                   domains=tuple((name, tuple(fs)) for name, fs in domains.items()),
                   direction=tuple(sorted((direction or {}).items())),
                   log_features=tuple(f for f in field["log_features"] if f in features),
-                  min_people=int(field["min_people"]))
+                  min_people=int(field["min_people"]), recent=recent)
 
 
 def statistics(config: Config) -> tuple[str, ...]:
@@ -303,26 +372,43 @@ def statistics(config: Config) -> tuple[str, ...]:
 def identity(settings: t.Mapping[str, t.Any], *, domains: t.Mapping[str, t.Sequence[str]], features: t.Sequence[str],
              direction: t.Mapping[str, str], split_id: str, canonical_build_id: str | None,
              unit: t.Mapping[str, int], day: t.Mapping[str, t.Any], participants_fingerprint: str,
-             people_fingerprint: str) -> dict[str, t.Any]:
+             people_fingerprint: str,
+             split_cut_points: t.Mapping[str, t.Sequence[float]] | None = None) -> dict[str, t.Any]:
     """``{"id": "pr-<h16>", <the settings>, "people_fingerprint": ...}``: what the comparator rung's learner inputs carry.
+    A table with cells banded at the split's cut points also carries them, ``"split_cut_points": {<column>: [...]}``
+    (``peers.hashed_cut_points``), and :func:`fit_or_reuse` bands the peers at those very values.
 
     The hash (``runs.h16``) is over what decides the table: the settings, the rung's domains, features and direction
     (the second and third passes read them), the split, the canonical build, the streamed day's unit, the
-    experiment's ``day`` block, the participants file over the cell columns (``peers.covariates_fingerprint``) and
-    the peers' fingerprint (``runs.people_fingerprint``).
+    experiment's ``day`` block, the participants file over the cell columns (``peers.covariates_fingerprint``), the
+    peers' fingerprint (``runs.people_fingerprint``) and, where a cell asks for them, the split's cut points
+    (``peers.split_cut_points``).
+
+    Raises
+    ------
+    ValueError
+        The split's cut points missing for a column that asks for them, or given for one that does not.
     """
+    from riseup.models.novelty import peers
+
+    recorded = peers.hashed_cut_points(banded_columns(settings), split_cut_points)
     content = {"settings": dict(settings), "domains": [[d, list(fs)] for d, fs in domains.items()],
                "features": list(features), "direction": dict(sorted(dict(direction).items())), "split_id": split_id,
                "canonical_build_id": canonical_build_id,
                "unit": {k: int(unit[k]) for k in ("epoch_length_s", "day_start_hour", "min_worn_hours")},
                "day": dict(day), "participants_fingerprint": participants_fingerprint,
-               "people_fingerprint": people_fingerprint}
-    return {"id": f"pr-{runs.h16(content)}", **dict(settings), "people_fingerprint": people_fingerprint}
+               "people_fingerprint": people_fingerprint, **recorded}
+    return {"id": f"pr-{runs.h16(content)}", **dict(settings), "people_fingerprint": people_fingerprint, **recorded}
 
 
 def settings_of(reference_identity: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
     """The field's settings out of an identity (:func:`identity`)."""
     return {k: reference_identity[k] for k in FIELDS}
+
+
+def banded_columns(settings: t.Mapping[str, t.Any]) -> list[dict[str, t.Any]]:
+    """The ``quantiles`` cells, the columns the comparator bands people by, as ``peers.split_cut_points`` reads them."""
+    return [dict(c) for c in settings["cells"] if c["kind"] == "quantiles"]
 
 
 # --- the cells ---------------------------------------------------------------------------------------------------
@@ -373,14 +459,17 @@ class Cells:
         return int((self.sizes * self.strides).sum()) if len(self.columns) else 0
 
     @classmethod
-    def fit(cls, cells: t.Sequence[t.Mapping[str, t.Any]], covariates: pd.DataFrame) -> "Cells":
+    def fit(cls, cells: t.Sequence[t.Mapping[str, t.Any]], covariates: pd.DataFrame,
+            split_cut_points: t.Mapping[str, t.Sequence[float]] | None = None) -> "Cells":
         """The cells over the peers' covariates (``peers.covariates``): the quantiles' cut points
-        (``peers.cut_points``) and the levels the peers hold (sorted as text). Pure.
+        (``peers.cuts_in_force``: the peers' own, or ``split_cut_points`` where the cell asks for the split's) and the
+        levels the peers hold (sorted as text). Pure.
 
         Raises
         ------
         ValueError
-            A ``quantiles`` column no peer has a value of; an ``age`` column holding a value that is not a whole year.
+            A ``quantiles`` column no peer has a value of, or one asking for the split's cut points, not given; an
+            ``age`` column holding a value that is not a whole year.
         """
         from riseup.models.novelty import peers
 
@@ -389,7 +478,7 @@ class Cells:
             column, kind = cell["column"], cell["kind"]
             values = covariates[column]
             if kind == "quantiles":
-                points = peers.cut_points(_numbers(values, column), int(cell["groups"]))
+                points = peers.cuts_in_force(cell, _numbers(values, column), split_cut_points)
                 labels.append(tuple(str(k) for k in range(int(cell["groups"]))))
                 cuts.append(tuple(float(c) for c in points))
                 edges.append(())
@@ -709,7 +798,8 @@ def _chunks(day_numbers: np.ndarray, rows: int) -> list[tuple[int, int]]:
 
 
 def fit_table(days, covariates: pd.DataFrame, *, settings: t.Mapping[str, t.Any], config: Config,
-              progress: bool = True) -> tuple[pd.DataFrame, dict[str, t.Any]]:
+              progress: bool = True, split_cut_points: t.Mapping[str, t.Sequence[float]] | None = None
+              ) -> tuple[pd.DataFrame, dict[str, t.Any]]:
     """The table from the peers' days (module docstring): ``(table, record part)``. Pure.
 
     Parameters
@@ -722,17 +812,21 @@ def fit_table(days, covariates: pd.DataFrame, *, settings: t.Mapping[str, t.Any]
         The field (:func:`check_field`).
     config : Config
         The rung's statistics.
+    split_cut_points : mapping, optional
+        The split's cut points by column (``peers.split_cut_points``), for the cells that ask for them.
 
     Returns
     -------
     (pandas.DataFrame, dict)
-        The table (:data:`TABLE_COLUMNS`), and what the record holds of it: the cells (levels, cut points), the people
-        per level and without a value, the rows and the seconds.
+        The table (:data:`TABLE_COLUMNS`), and what the record holds of it: the cells (levels, cut points), where each
+        ``quantiles`` column's cut points came from, the people per level and without a value, the rows and the seconds.
     """
+    from riseup.models.novelty import peers
+
     started = time.perf_counter()
     if list(covariates[_PID].astype(str)) != list(days.people):
         raise ValueError("the peers' covariates are one row per person of the peers' days, in their order")
-    cells = Cells.fit(settings["cells"], covariates)
+    cells = Cells.fit(settings["cells"], covariates, split_cut_points)
     person_codes, person_years = cells.person_codes(covariates)
     names = list(config.features)
     missing = sorted(set(names) - set(days.features))
@@ -770,7 +864,9 @@ def fit_table(days, covariates: pd.DataFrame, *, settings: t.Mapping[str, t.Any]
                                    "median": median[t_at, c_at, s_at], "mad": mad[t_at, c_at, s_at],
                                    "n_people": count[t_at, c_at, s_at].astype("int64")}))
     table = _long(parts, stats, cells)
-    record = {"cells": cells.record(), **_people_per_level(cells, covariates, person_codes),
+    record = {"cells": cells.record(),
+              "cut_points_from": {c["column"]: peers.cuts_from(c) for c in banded_columns(settings)},
+              **_people_per_level(cells, covariates, person_codes),
               "statistics": list(stats), "n_rows": int(len(table)),
               "n_rows_with_value": int(table["median"].notna().sum()),
               "n_rows_below_min_people": int(table["median"].isna().sum()),
@@ -950,7 +1046,8 @@ def merge_levels(into: dict, part: t.Mapping[str, t.Mapping[str, int]] | None) -
 
 
 def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, config: Config,
-                 reference: Reference, *, levels: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                 reference: Reference, *, min_history_days: int, reset_after_days: int,
+                 levels: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """One person's comparator scores (module docstring): the ``scores`` and ``feature_scores`` rows, as
     ``scorer.score_person`` writes them.
 
@@ -960,11 +1057,15 @@ def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, 
     features : pandas.DataFrame
         Their day features, one row per window, holding ``config.features``.
     events : scorer.PersonEvents
-        Their knowledge dates: a window in a frozen stretch is scored and marked ``frozen``, and ``joined`` 0.
+        Their knowledge dates: a window in a dormant stretch is marked ``frozen``, and ``joined`` 0.
     config : Config
     reference : Reference
+    min_history_days, reset_after_days : int
+        The task's burn-in and silence days, which set the states (``scorer.window_states``): a burn-in window has
+        no score.
     levels : dict, optional
-        When given, each scored statistic's level is counted into it (``{statistic: {level: n}}``).
+        When given, each scored statistic's level is counted into it (``{statistic: {level: n}}``); of the recent form,
+        its feature's on every day placed, the burn-in's included.
 
     Raises
     ------
@@ -980,10 +1081,12 @@ def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, 
                    config.log_features)
     numbers = days.dates.values.astype("datetime64[D]").astype("int64") if n else np.zeros(0, dtype="int64")
     processed = np.asarray(days.scored, dtype=bool) if n else np.zeros(0, dtype=bool)
-    stretches = scorer_mod.frozen_intervals(events)
-    frozen = np.array([any(a <= d and (b is None or d <= b) for a, b in stretches) for d in numbers.tolist()],
-                      dtype=bool).reshape(n) & processed
+    states = scorer_mod.window_states(numbers, processed, events, min_history_days=int(min_history_days),
+                                      silence_days=int(reset_after_days))
+    frozen, burn_in = states.dormant, states.burn_in
     joined = processed & ~frozen
+    scored = processed & ~burn_in               # the windows whose scores are written
+    placed = scored if config.recent is None else processed         # the windows standing against their peers
     dense = reference.dense()
     cells = reference.cells
     codes, years = reference.codes_of(days.participant_id)
@@ -992,7 +1095,7 @@ def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, 
     day_index = np.full(n, -1, dtype="int64")
     if len(dense.dates):
         at = np.clip(np.searchsorted(dense.dates, numbers), 0, len(dense.dates) - 1)
-        day_index = np.where((dense.dates[at] == numbers) & processed, at, -1)
+        day_index = np.where((dense.dates[at] == numbers) & placed, at, -1)
     kinds, membership = _domain_layout(config)
     n_features, n_domains = len(names), len(config.domains)
     f_cols = slice(0, n_features)
@@ -1004,8 +1107,13 @@ def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, 
         return _standardise(values, day_index, steps, step_levels, dense.median[:, :, cols], dense.mad[:, :, cols],
                             dense.count[:, :, cols], periods=periods, **common)
 
-    x = np.where(processed[:, None], x, np.nan)
+    x = np.where(placed[:, None], x, np.nan)
     z_f, level_f = against(x, f_cols, _periods(names))
+    if config.recent is not None:
+        if levels is not None:
+            unread = np.full((n, len(reference.statistics) - n_features), -1, dtype="int64")
+            _add_levels(levels, reference.statistics, np.concatenate([level_f, unread], axis=1), cells)
+        return _recent_tables(days, numbers, ndtr(z_f[:, 0]), states, processed=processed, scored=scored, config=config)
     q, raw = _chain(z_f, kinds, membership)
     z_d, level_d = against(raw, d_cols, np.full(n_domains, np.nan))
     domain_q = ndtr(z_d)
@@ -1014,9 +1122,37 @@ def score_person(days, features: pd.DataFrame, events: scorer_mod.PersonEvents, 
     if levels is not None:
         _add_levels(levels, reference.statistics, np.concatenate([level_f, level_d, level_y], axis=1), cells)
     return scorer_mod._tables(days, processed=processed, joined=joined, frozen=frozen,
-                              burn_in=np.zeros(n, dtype=bool), daily=daily, z=z, q=q, dom_dir=domain_q,
+                              burn_in=burn_in, daily=daily, z=z, q=q, dom_dir=domain_q,
                               member_q=np.zeros((1, n, n_features)), names=names,
                               domain_names=[d for d, _ in config.domains], members=[(MODEL_KEY, MODEL_KEY)])
+
+
+def _recent_tables(days, numbers: np.ndarray, places: np.ndarray, states: scorer_mod.WindowStates, *,
+                   processed: np.ndarray, scored: np.ndarray, config: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The recent form's two tables (module docstring), as ``recent_change.score_person`` writes its own: the average
+    place under the feature, and the score, in the feature's direction, as the domain's and the daily one.
+
+    Raises
+    ------
+    ValueError
+        Windows that are not consecutive days: the recent days are counted in calendar days.
+    """
+    n = len(days)
+    if n and (np.diff(numbers) != 1).any():
+        raise ValueError(f"{MODEL_KEY}: the person's windows are not consecutive days, and the recent days are counted "
+                         "in calendar days")
+    (feature,), ((domain, _),) = config.features, config.domains
+    average = change.recent_average(places, processed, change.learned_since(states),
+                                    recent_days=config.recent.recent_days, min_recent=config.recent.min_recent)
+    average = np.where(scored, average, np.nan)
+    score = 1.0 - average if dict(config.direction)[feature] == "low" else average
+    m = len(scorer_mod.TOP_M)
+    daily = np.full((n, m), np.nan)
+    daily[:, 0] = score
+    return scorer_mod._tables(days, processed=processed, joined=processed & ~states.dormant, frozen=states.dormant,
+                              burn_in=states.burn_in, daily=daily, z=np.full((n, m), np.nan), q=average[:, None],
+                              dom_dir=score[:, None], member_q=np.zeros((1, n, 1)), names=[feature],
+                              domain_names=[domain], members=[(MODEL_KEY, MODEL_KEY)])
 
 
 # --- fitting, reading, pricing ---------------------------------------------------------------------------------------
@@ -1111,7 +1247,8 @@ def fit_or_reuse(root: paths.StorePath, *, reference_identity: t.Mapping[str, t.
                            progress=progress)
     read_seconds = time.perf_counter() - started
     covariates = covariates_of(root, peer_days.people, settings, filesystem=filesystem)
-    table, part = fit_table(peer_days, covariates, settings=settings, config=config, progress=progress)
+    table, part = fit_table(peer_days, covariates, settings=settings, config=config, progress=progress,
+                            split_cut_points=reference_identity.get("split_cut_points"))
     columns, _ = cell_columns(settings)
     record = {
         "id": reference_id, "settings": settings, "split": split, "split_id": split_id,

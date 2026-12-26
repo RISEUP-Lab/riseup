@@ -143,3 +143,54 @@ def test_the_view_reads_only_the_task_node_it_is_given(tree, tmp_path):
     pd.testing.assert_frame_equal(after.reset_index(drop=True), before.reset_index(drop=True))
     (twin,) = [n for n in nodes if n != node]
     assert len(leaderboard.task_view(root, twin)) == 1
+
+
+def test_person_and_its_synonym_participant_are_ranked_together(tmp_path):
+    """Two experiments asking the same question, one choosing at level ``participant`` and one at ``person``: the
+    two words name one level (``analysis.selection.canonical_level``), so each model has one row, shown at
+    ``person``, counting both experiments; the list of experiments says ``person`` for both, so one experiment
+    reads one word wherever ``riseup.run.leaderboard`` prints it."""
+    from riseup import experiments
+    from riseup.analysis import leaderboard
+
+    root = cr.write_choice_root(tmp_path / "root")
+    rungs = {"by_sex": cr.BY_SEX, "prior": cr.PRIOR}
+    for level in ("participant", "person"):
+        path = cr.spec(tmp_path, "single_split", rungs=rungs, name=f"{level}.json",
+                       selection={"metric": "auroc", "level": level})
+        experiments.run(root, path, progress=False)
+    view = leaderboard.task_view(root, cr.task_node(root))
+    assert view["level"].tolist() == ["person", "person"]
+    assert sorted(view["rung"]) == ["by_sex", "prior"]
+    assert view["n_experiments"].tolist() == [2, 2]
+    assert leaderboard.experiments_view(root, cr.task_node(root))["level"].tolist() == ["person", "person"]
+
+
+def test_one_score_stored_as_two_floats_is_a_tie_the_first_experiment_by_id_takes(tmp_path):
+    """The same model scored the same in two experiments, its score stored as two floats a unit in the last place
+    apart (``models.schema.scores_tie``): the row is the first experiment's by id, not the one whose float is
+    higher."""
+    import json
+
+    import numpy as np
+
+    from riseup import experiments
+    from riseup.analysis import leaderboard
+
+    root = cr.write_choice_root(tmp_path / "root")
+    for name, rungs in (("one.json", {"prior": cr.PRIOR, "by_sex": cr.BY_SEX}),
+                        ("two.json", {"prior": cr.PRIOR, "by_year": cr.BY_YEAR})):
+        experiments.run(root, cr.spec(tmp_path, "single_split", rungs=rungs, name=name), progress=False)
+    first, second = sorted(p.name for p in (root / "analysis").iterdir() if p.name.startswith("ex-"))
+    scores = []
+    for analysis_id in (first, second):
+        record = json.loads((root / "analysis" / analysis_id / "record.json").read_text(encoding="utf-8"))
+        scores.append(record["overall_choice"]["rungs"]["prior"]["rounds"][0]["score"])
+    assert scores[0] == scores[1]
+    # Store the first experiment's score one unit in the last place lower, as another order of its sums could.
+    path = root / "analysis" / first / "record.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["overall_choice"]["rungs"]["prior"]["rounds"][0]["score"] = float(np.nextafter(scores[0], -np.inf))
+    path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    view = leaderboard.task_view(root, cr.task_node(root))
+    assert view.loc[view["rung"] == "prior", "analysis_id"].tolist() == [first]

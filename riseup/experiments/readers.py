@@ -38,21 +38,31 @@ were chosen (``riseup.experiments.cluster_comparisons``). :func:`cluster_compari
 clustering, each with whether its label file has changed since.
 
 **Explanations** are flat runs ``runs/explain-<h16>/``:
-:func:`explanations` lists them from their manifests (which kept model, on whom, in
-sample or not), :func:`explanation` reads one back, gated, and :func:`explain_methods`
-says which methods apply to a kept model (``models.explanations.methods_for``).
+:func:`explanations` lists them from their manifests (which kept model, what is
+explained and on whom, in sample or not, a rung's own or its permutation control's),
+:func:`explanation` reads one back, gated (its three tables, its score, its checks and
+the round that read each person), and :func:`explain_methods` says which methods apply
+to a kept model (``models.explain.explanations.methods_for``). A run written under another
+contract than ``models.explain.explanations.CONTRACT`` (none, an earlier or a later one) is
+listed as made by another version, and its tables are never read
+(:class:`EarlierExplanation`); one on the present contract passes its manifest's gate
+(``models.explain.tables.assert_manifest``) before anything of it is read.
 
 **Kept models and their applications**:
 :func:`kept_models` lists every kept model on the root as ``riseup.run.apply --kept``
 names it (``<analysis_id>/<rung>``), :func:`applications` every application
-(``runs/apply-<h16>/``), and :func:`application_frames` reads one back. An
+(``runs/apply-<h16>/``), and :func:`application_frames` reads one back;
+:func:`read_application`, public as ``riseup.experiments.read_application``, adds its
+scores as the Results tab states them (``experiments.results.application_scores``);
+:func:`score_written_application` states them for an application still in memory, which is
+what ``riseup.run.apply`` prints, nothing read back. An
 application writes predictions and, with labels, scored rows, but no metrics, so its
 metrics are computed here by ``analysis``'s own evaluation, over the people the
 rule allows: on the cohort the model was kept on,
 only the people its experiment held out for evaluation (a ``single_split`` model's
-``task_evaluate``; nobody for ``nested_cv``'s final round, whose expected performance
-is the experiment's own outer rounds); on another cohort, everyone labelled, named an
-external check.
+``task_evaluate``; nobody for ``nested_cv``'s final round, whose performance is
+estimated by the experiment's own outer rounds); on another cohort, everyone labelled,
+named an external check.
 """
 
 from __future__ import annotations
@@ -63,6 +73,7 @@ import typing as t
 
 import pandas as pd
 
+from riseup.models import apply as apply_mod
 from riseup.preprocessing.io import paths
 
 __all__ = [
@@ -70,6 +81,7 @@ __all__ = [
     "APPLICATION_COLUMNS",
     "CRITERIA_COLUMNS",
     "Clusters",
+    "EarlierExplanation",
     "EXTERNAL_CHECK",
     "HELD_OUT",
     "KEPT_MODEL_COLUMNS",
@@ -80,6 +92,7 @@ __all__ = [
     "RecordMoved",
     "application_frames",
     "applications",
+    "attributions_written",
     "cluster_comparisons",
     "clustering_criteria",
     "clusters",
@@ -95,6 +108,9 @@ __all__ = [
     "kept_models",
     "kept_records",
     "overlap_with",
+    "read_application",
+    "ApplicationScores",
+    "score_written_application",
     "scored_rows",
     "scoring_round_ids",
     "spec_of_record",
@@ -175,12 +191,15 @@ def _rebuild(root: paths.StorePath, analysis_id: str, *, filesystem=None, byte_b
     from riseup.experiments import specs
     from riseup.models.tasks import units as task_units
 
+    from riseup.models.tabular import models as table_models
+
     record = results.read_record(root, analysis_id, filesystem=filesystem)
     raw = spec_of_record(record)
     specs._load_torch_if_needed(raw)
-    spec = experiments.load(raw)
-    plan = experiments.prepare(root, spec, filesystem=filesystem, byte_budget=byte_budget,
-                               force_full_read=force_full_read, recorded=True)
+    with table_models.as_recorded():  # read as it was recorded: a refusal listed since strands no record's rows
+        spec = experiments.load(raw)
+        plan = experiments.prepare(root, spec, filesystem=filesystem, byte_budget=byte_budget,
+                                   force_full_read=force_full_read, recorded=True)
     if plan.task_units.units_hash != record["units"].get("units_hash"):
         raise RecordMoved(
             f"experiment {analysis_id} was scored on other units than this root now gives (its label file, split or "
@@ -218,9 +237,12 @@ def _held_out_rows(rebuilt: _Rebuilt, rungs: t.Sequence[str] | None, *, filesyst
 
     record, spec, units = rebuilt.record, rebuilt.spec, rebuilt.units
     root = rebuilt.plan.root
+    if spec.protocol == "apply":
+        return _applied_rows(rebuilt, rungs, filesystem=filesystem)
     by_name = {rung.name: rung for rung in spec.rungs}
     wanted = [name for name, rung in by_name.items() if rung.permute_targets is None] if rungs is None else list(rungs)
-    reduce = pipeline._row_reducer(spec.unit_aggregation, spec.task.level, spec.task.target_kind)
+    reduce = pipeline._row_reducer(spec.unit_aggregation, spec.task.level, spec.task.target_kind,
+                                   threshold=_vote_cut(spec))
     parts = []
     for name in wanted:
         rung = by_name[name]
@@ -254,6 +276,50 @@ def _held_out_rows(rebuilt: _Rebuilt, rungs: t.Sequence[str] | None, *, filesyst
     return pd.concat(parts, ignore_index=True)[columns]
 
 
+def _vote_cut(spec) -> float | None:
+    """The cut-off a vote experiment's windows are compared with: its fixed threshold policy's value (the only
+    policy ``experiments.pipeline.check_scoring`` lets a vote take); ``None`` under any other aggregation, and for a
+    novelty experiment, which has none."""
+    from riseup.analysis import aggregate, thresholds
+
+    if spec.unit_aggregation is None or not aggregate.get_aggregator(spec.unit_aggregation).needs_threshold:
+        return None
+    return thresholds.parse_policy(spec.metrics.get("threshold_policy")).value
+
+
+def _applied_rows(rebuilt: _Rebuilt, rungs: t.Sequence[str] | None, *, filesystem=None) -> pd.DataFrame:
+    """An ``apply`` experiment's scored rows: each rung's application's, over the people the rung is scored on
+    (:func:`_whom`, the rule the experiment handed its rows on by), reduced as the experiment reduced them. A rung
+    scored over nobody has none. No part and no task set: an application reads no split."""
+    from riseup.experiments import pipeline
+    from riseup.models import schema
+    from riseup.models.io import runs
+
+    record, spec, root = rebuilt.record, rebuilt.spec, rebuilt.plan.root
+    kind = spec.task.target_kind
+    reduce = pipeline._row_reducer(spec.unit_aggregation, spec.task.level, kind)
+    parts = []
+    for name in (list(record["runs"]) if rungs is None else list(rungs)):
+        for entry in record["runs"].get(name) or []:
+            run_id = entry["run_id"]
+            manifest = runs.read_manifest(runs.run_dir(root, run_id), filesystem=filesystem) or {}
+            whom = _whom(root, manifest, _labelled_ids(root, run_id, manifest, filesystem=filesystem),
+                         filesystem=filesystem)
+            if whom.scoring is None:
+                continue
+            rows = runs.read_scored_rows(root, run_id, level=spec.task.level, filesystem=filesystem,
+                                         target_kind=kind, task_kind=spec.task.kind)
+            if whom.people is not None:
+                rows = rows.loc[rows["participant_id"].astype(str).isin(whom.people).to_numpy(dtype=bool)]
+            reduced = reduce(rows.reset_index(drop=True).assign(rung=name).astype(schema.scored_row_dtypes(kind)))
+            reduced["task_set"] = pd.array([pd.NA] * len(reduced), dtype="string")
+            parts.append(reduced)
+    columns = [*schema.scored_row_columns(kind), "task_set"]
+    if not parts:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(parts, ignore_index=True)[columns]
+
+
 def scored_rows(
     root: paths.StorePath,
     analysis_id: str,
@@ -282,8 +348,9 @@ def scored_rows(
     -------
     pandas.DataFrame
         ``models.schema.scored_row_columns`` of the task's target kind, one row
-        per scoring key and output (the reduced form ``analysis`` scored), the
-        unmatched reading, with ``task_set``: the subset scored under
+        per scoring key and output (the reduced form ``analysis`` scored; under
+        a majority vote, the share of the key's windows at or above the
+        experiment's cut-off), the unmatched reading, with ``task_set``: the subset scored under
         ``single_split`` (``task_evaluate``), ``descriptive`` under
         ``descriptive`` (everyone, fitted and read on the same people), null
         under ``nested_cv``, whose rows are each outer round's evaluate part,
@@ -306,8 +373,11 @@ def scored_rows(
 def kept_records(root: paths.StorePath, analysis_id: str, *, filesystem=None) -> dict[str, dict]:
     """Each rung's kept model's record of purpose (``kept.json``, ``models.kept``), by rung, as the record names them.
 
-    A rung whose kept round holds no record (it kept nothing: a control, a
-    final round that failed) is left out.
+    Its ``decision_rule`` is the experiment ``analysis_id``'s own (the
+    record's kept entry, else ``models.kept.decision_rule``): a round kept by
+    two experiments under two rules gives each its own. A rung whose kept
+    round holds no record (it kept nothing: a control, a final round that
+    failed) is left out.
     """
     from riseup.analysis.io import results
     from riseup.models import kept
@@ -319,7 +389,11 @@ def kept_records(root: paths.StorePath, analysis_id: str, *, filesystem=None) ->
         directory = runs.run_dir(root, entry["round"])
         held = kept.read_kept(directory, filesystem=filesystem)
         if held is not None:
-            out[rung] = held
+            # A round kept by several experiments holds the first one's rule at its top and the others' beside it:
+            # the rule shown is this experiment's own, as its record keeps it (else kept.json's entry for it).
+            own = entry.get("decision_rule")
+            rule = dict(own) if own is not None else kept.decision_rule(held, analysis_id)
+            out[rung] = {**held, "decision_rule": rule}
     return out
 
 
@@ -507,7 +581,7 @@ def _label_file(root: paths.StorePath, name: str, version: str, *, filesystem=No
 
     catalogue = labels.read_catalogue(root, filesystem=filesystem)
     if catalogue is not None:
-        entry = catalogue["files"].get(f"{name}.parquet")
+        entry = labels.catalogue_entry(catalogue, name)
         today = None if entry is None else entry.get("label_source_version")
     else:
         try:
@@ -646,17 +720,37 @@ def grouping_order(record: t.Mapping[str, t.Any], available: t.Sequence[str]) ->
 
 def explain_subsets() -> tuple[str, ...]:
     """The people an explanation may be asked on (``riseup.run.explain --subset``), in the order a page offers
-    them: ``models.explanations.SUBSETS``, the gate's own list."""
-    from riseup.models import explanations as explanations_mod
+    them: ``models.explain.explanations.SUBSETS``, the gate's own list."""
+    from riseup.models.explain import explanations as explanations_mod
 
     return explanations_mod.SUBSETS
 
 
 def in_sample_mark() -> str:
-    """The mark every in-sample explanation and its figures carry (``models.explanations.IN_SAMPLE``)."""
-    from riseup.models import explanations as explanations_mod
+    """The mark every in-sample explanation and its figures carry (``models.explain.explanations.IN_SAMPLE``)."""
+    from riseup.models.explain import explanations as explanations_mod
 
     return explanations_mod.IN_SAMPLE
+
+
+class EarlierExplanation(FileNotFoundError):
+    """An explanation run written by another version of RISE UP (no ``contract`` in its manifest, or a contract other
+    than ``models.explain.explanations.CONTRACT``): listed, never read, since its tables are not on the present contract.
+    Explaining the model again writes a new one."""
+
+
+def _present_contract() -> int:
+    """The contract this version reads and writes (``models.explain.explanations.CONTRACT``)."""
+    from riseup.models.explain import explanations as explanations_mod
+
+    return explanations_mod.CONTRACT
+
+
+def _on_present_contract(manifest: t.Mapping[str, t.Any]) -> bool:
+    """Whether a manifest was written under the present contract: its ``contract`` is this version's, as a whole
+    number. Anything else (none, an earlier or a later one) is another version's."""
+    contract = manifest.get("contract")
+    return isinstance(contract, int) and not isinstance(contract, bool) and contract == _present_contract()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -681,6 +775,25 @@ class ExplanationRun:
     created_utc : str or None
     inputs_of : str or None
         A floor's: the kept model whose inputs it was explained against.
+    explanandum : str or None
+        What is explained (``models.explain.explanations.EXPLANANDA``): the models the experiment scored, each round's chosen
+        model, a kept model held out, in sample, or on another root.
+    control : str or None
+        The permutation control explained (``<control rung>@seed<k>``), or ``None`` for the rung's own model.
+    reproduced : bool or None
+        Whether the models read gave the predictions their rounds scored; ``None`` where nothing was scored.
+    contract : int or None
+        The contract the run was written under; ``None`` where its manifest names none. A run under any contract but
+        ``models.explain.explanations.CONTRACT`` is another version's: listed, never read (:attr:`earlier`), and its other
+        reader-facing fields (``explanandum``, ``control``, ``reproduced``, ``sample``, ``pieces``) are left empty
+        rather than read off a contract this version does not know.
+    sample : dict or None
+        The people local attributions read: ``{"max_people": int, "n_people": {part or "all": int}}``.
+    settings : dict
+        The methods' settings, as the run's identity holds them: what a control's explanation must share to be read
+        beside the model's.
+    pieces : tuple of dict
+        The models read, one per round: ``round``, ``part``, ``n_units``, ``n_people``, and how each was checked.
     """
 
     run_id: str
@@ -698,100 +811,362 @@ class ExplanationRun:
     n_units: int | None
     created_utc: str | None
     inputs_of: str | None
+    explanandum: str | None = None
+    control: str | None = None
+    reproduced: bool | None = None
+    contract: int | None = None
+    sample: dict | None = None
+    settings: dict = dataclasses.field(default_factory=dict)
+    pieces: tuple[dict, ...] = ()
+
+    @property
+    def earlier(self) -> bool:
+        """Whether another version of RISE UP wrote it, under any contract but the present one (none, an earlier or
+        a later one): listed, never read (:class:`EarlierExplanation`)."""
+        return self.contract != _present_contract()
 
 
 def _explanation_run(run_id: str, manifest: t.Mapping[str, t.Any]) -> ExplanationRun:
+    """One run as a listing names it. A run on the present contract passes the manifest's gate first
+    (``models.explain.tables.assert_manifest``); another version's is listed by what every version writes (its
+    kept model, status, people and units), its contract-bound fields left empty.
+
+    Raises
+    ------
+    models.schema.SchemaError
+        A manifest on the present contract off its gate.
+    """
+    from riseup.models.explain import tables
+
     source = manifest.get("source") or {}
     in_sample = bool(manifest.get("in_sample"))
+    data = (manifest.get("spec") or {}).get("data") or {}
 
     def count(name: str) -> int | None:
         value = manifest.get(name)
         return None if value is None else int(value)
 
+    contract = manifest.get("contract")
+    contract = contract if isinstance(contract, int) and not isinstance(contract, bool) else None
+    current = _on_present_contract(manifest)
+    if current:
+        tables.assert_manifest(manifest)
     return ExplanationRun(
         run_id=run_id, status=manifest.get("status"), kept=source.get("kept"), kept_id=source.get("kept_id"),
         rung=source.get("rung"), model=manifest.get("model"), subset=manifest.get("subset"), in_sample=in_sample,
         in_sample_reason=manifest.get("in_sample_reason"), mark=in_sample_mark() if in_sample else None,
         methods=tuple(manifest.get("methods") or ()), n_people=count("n_participants"), n_units=count("n_units"),
-        created_utc=manifest.get("created_utc"), inputs_of=source.get("inputs_of"))
+        created_utc=manifest.get("created_utc"), inputs_of=source.get("inputs_of"),
+        explanandum=manifest["explanandum"] if current else None, control=manifest["control"] if current else None,
+        reproduced=manifest["reproduced"] if current else None, contract=contract,
+        sample=manifest["sample"] if current else None, settings=dict(data.get("settings") or {}),
+        pieces=tuple(dict(p) for p in manifest["pieces"]) if current else ())
 
 
-def explanations(root: paths.StorePath, *, kept_id: str | None = None, filesystem=None) -> list[ExplanationRun]:
-    """The explanation runs on the root, newest first; with ``kept_id``, those of that kept model alone.
+def explanations(root: paths.StorePath, *, kept_id: str | None = None, control: bool | None = None,
+                 filesystem=None) -> list[ExplanationRun]:
+    """The explanation runs on the root, newest first.
 
     Reads the listing of ``runs/`` and each ``explain-*`` run's manifest; a
     directory without a manifest is left out. Every status is listed (a
-    running or failed one too), so a page can say what is there.
+    running or failed one too), and a run made by another version
+    (:attr:`ExplanationRun.earlier`), so a page can say what is there. A
+    manifest on the present contract that fails its gate
+    (``models.explain.tables.assert_manifest``) is left out with a warning
+    naming it and why, so the others still list.
+
+    A manifest still ``running`` whose process is gone (its marker stale, or
+    none: the process was killed, ran out of memory or its machine stopped;
+    ``models.io.runs.run_state`` says ``resumable``) is listed ``failed``:
+    nothing is writing it, and explaining it again with the same choices
+    continues it. Its manifest is left as it is. A marker written on another
+    machine cannot be checked from here, and its run stays ``running``.
+
+    Parameters
+    ----------
+    kept_id : str, optional
+        Those of one kept model alone.
+    control : bool, optional
+        ``False``: the rung's own model's explanations; ``True``: its permutation control's (``--control``);
+        ``None``: both.
     """
+    import warnings
+
+    from riseup.models import schema as models_schema
     from riseup.models.io import runs
 
     found = []
     for run_id in runs.list_runs(root, filesystem=filesystem):
         if not run_id.startswith("explain-"):
             continue
-        manifest = runs.read_manifest(runs.run_dir(root, run_id), filesystem=filesystem)
+        directory = runs.run_dir(root, run_id)
+        manifest = runs.read_manifest(directory, filesystem=filesystem)
         if manifest is None:
             continue
-        run = _explanation_run(run_id, manifest)
-        if kept_id is None or run.kept_id == kept_id:
-            found.append(run)
+        status = _listed_status(manifest, directory, filesystem=filesystem)
+        if status != manifest.get("status"):
+            manifest = {**manifest, "status": status}
+        try:
+            run = _explanation_run(run_id, manifest)
+        except models_schema.SchemaError as error:
+            warnings.warn(f"explanation {run_id} cannot be read and is left out of the list: {error}", stacklevel=2)
+            continue
+        if kept_id is not None and run.kept_id != kept_id:
+            continue
+        if control is not None and bool(run.control) != control:
+            continue
+        found.append(run)
     return sorted(found, key=lambda r: (r.created_utc or "", r.run_id), reverse=True)
+
+
+def _listed_status(manifest: t.Mapping[str, t.Any], directory: paths.StorePath, *, filesystem) -> str | None:
+    """An explanation run's status as it is listed and read: its manifest's, but ``failed`` for one still ``running``
+    whose process is gone (``models.io.runs.run_state`` says ``resumable``): nothing is writing it. The one rule
+    :func:`explanations` lists a run by and :func:`explanation` refuses one by."""
+    from riseup.models.io import runs
+
+    status = manifest.get("status")
+    if status == "running" and runs.run_state(directory, filesystem=filesystem) == "resumable":
+        return "failed"
+    return status
 
 
 @dataclasses.dataclass(frozen=True)
 class Explanation:
-    """One complete explanation read back: its run, its two tables (gated) and its score on those people.
+    """One complete explanation read back: its run, its tables (gated), its score on those people and its checks.
+
+    Its local attributions are not held: they can run to millions of rows (about 0.5 GB a million, read whole).
+    It holds which rows they are (:attr:`attribution_index`), and reads the rows a figure draws when asked
+    (:meth:`attribution_rows`), or the whole table (:attr:`attributions`), from the root it was read from.
 
     Attributes
     ----------
     run : ExplanationRun
     importance : pandas.DataFrame
-        ``importance.parquet`` (``models.explain.tables``).
-    attributions : pandas.DataFrame
-        ``attributions.parquet``.
+        ``importance.parquet`` (``models.explain.tables``): a pooled row (``round`` ``"all"``) and, when pooled over
+        rounds, each round's row.
+    attribution_index : pandas.DataFrame
+        Which rows ``attributions.parquet`` holds (``models.io.runs.attribution_index``'s ``items``): each distinct
+        ``method``, ``axis``, ``output``, ``input`` and ``participant_id``. What says which views apply, the outputs
+        and the people (``riseup.viz.views.explain.sections``, ``outputs``, ``people``) without reading a row.
+    effects : pandas.DataFrame
+        ``effects.parquet``, on ``tables.EFFECT_COLUMNS``: feature effects (ALE curves, ICE lines); empty where none
+        was computed.
     metrics : dict or None
-        ``metrics.json``: the model's score on the people explained, for context; ``None`` without labels.
+        ``metrics.json``: the model's score on the people explained, for context, with each round's under ``rounds``
+        when pooled; ``None`` without labels.
     notes : tuple of str
         What the run noted of itself (a masked slot, a floor with nothing to permute).
     scoring : dict or None
-        How permutation importance was scored (metric, level, draws, where they came from).
+        How permutation importance was scored (metric, level, draws, where they came from, ``greater_is_better``).
+    checks : dict
+        The manifest's checks: the largest additivity, completeness and reproduction errors, the permutation
+        baseline, SHAP's expected values, and each round's under ``rounds``.
+    pieces : tuple of dict
+        The manifest's pieces: each round's ``round``, ``part``, units, people, ``reproduction_max_error``,
+        ``model_fitted_again`` and ``weights_sha256``.
+    effects_record : dict or None
+        The manifest's ``effects``: the rule that picked the inputs (``inputs_rule``) and, per input, the units
+        missing it and the rounds that drew no curve; ``None`` where no effect was computed.
+    people_rounds : dict
+        Which round read each person (``participant_id`` -> the part as a string), from the split's parts, for a
+        pooled explanation; empty for a single piece, where the split cannot be read, or where its parts do not
+        give the rounds the run recorded (a split redrawn under the same name).
+    root, filesystem
+        Where it was read from, so its attributions are read there when asked; neither compared nor shown.
+    written : float or None
+        When its ``attributions.parquet`` was written (:func:`attributions_written`), taken before the index was
+        read: the version of the file the index describes, which a reader keeping slices keys them on.
     """
 
     run: ExplanationRun
     importance: pd.DataFrame
-    attributions: pd.DataFrame
+    attribution_index: pd.DataFrame
     metrics: dict | None
     notes: tuple[str, ...]
     scoring: dict | None
+    effects: pd.DataFrame = dataclasses.field(default_factory=pd.DataFrame)
+    checks: dict = dataclasses.field(default_factory=dict)
+    pieces: tuple[dict, ...] = ()
+    effects_record: dict | None = None
+    people_rounds: dict = dataclasses.field(default_factory=dict)
+    root: paths.StorePath | None = dataclasses.field(default=None, repr=False, compare=False)
+    filesystem: t.Any = dataclasses.field(default=None, repr=False, compare=False)
+    written: float | None = dataclasses.field(default=None, repr=False, compare=False)
+
+    def attribution_rows(self, *, columns: t.Sequence[str] | None = None,
+                         **equal: str | t.Sequence[str] | None) -> pd.DataFrame:
+        """The rows of ``attributions.parquet`` whose columns hold the values given (any of them, for a list; any
+        value, where ``None``), and of them only ``columns`` (every column where ``None``): what one figure draws,
+        read from the root now and not kept (``models.io.runs.read_attribution_slice``, gated, in the file's order),
+        as a figure selects them from the whole table. ``equal`` names columns of
+        ``models.explain.tables.ATTRIBUTION_COLUMNS``: ``method="integrated_gradients", axis="hour"``."""
+        from riseup.models.io import runs
+
+        return runs.read_attribution_slice(self._root(), self.run.run_id, filesystem=self.filesystem,
+                                           columns=columns, **equal)
+
+    @property
+    def attributions(self) -> pd.DataFrame:
+        """The whole of ``attributions.parquet``, read from the root each time it is asked for and never kept
+        (``models.io.runs.read_attributions``, gated): for a reader that needs every row; a figure reads its own
+        (:meth:`attribution_rows`)."""
+        from riseup.models.io import runs
+
+        return runs.read_attributions(self._root(), self.run.run_id, filesystem=self.filesystem)
+
+    def _root(self) -> paths.StorePath:
+        if self.root is None:
+            raise ValueError(f"explanation {self.run.run_id} was not read from a root (readers.explanation), so its "
+                             "attributions cannot be read")
+        return self.root
+
+
+def _people_rounds(root, manifest: t.Mapping[str, t.Any], *, filesystem, importance: pd.DataFrame | None = None,
+                   attributed: t.Any | None = None, effects: pd.DataFrame | None = None) -> dict[str, str]:
+    """Which round read each person of a pooled explanation: each person's outer part (the split's ``task_fold``),
+    for the parts the pieces name, as ``str(int(part))``. Empty for a single piece, or where the split cannot be read
+    (then nothing is coloured by round).
+
+    The split is read as it is now, not as the run read it, so the mapping is checked against what the run
+    recorded (:func:`_rounds_recorded`) and is empty where they disagree: a split redrawn under the same name
+    colours and pools nobody by the wrong round.
+    """
+    import warnings
+
+    from riseup.preprocessing.outcomes import split_files
+
+    parts = {int(p["part"]) for p in manifest.get("pieces") or () if p.get("part") is not None}
+    split = (manifest.get("task") or {}).get("split")
+    if len(parts) < 2 or not split:
+        return {}
+    try:
+        frame = split_files.read_frozen_split(root, str(split), filesystem=filesystem, allow_unfrozen=True).frame
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    if "task_fold" not in frame.columns:
+        return {}
+    folds = pd.to_numeric(frame["task_fold"], errors="coerce")
+    keep = folds.isin(list(parts)).to_numpy(dtype=bool)
+    mapping = {str(pid): str(int(fold)) for pid, fold in zip(frame.loc[keep, "participant_id"], folds[keep])}
+    disagreement = _rounds_recorded(mapping, importance=importance, attributed=attributed, effects=effects)
+    if disagreement is not None:
+        warnings.warn(f"explanation {manifest.get('run_id')}: split {split!r} does not give the rounds the run "
+                      f"recorded ({disagreement}); nobody is coloured or pooled by round", stacklevel=3)
+        return {}
+    return mapping
+
+
+def _rounds_recorded(mapping: t.Mapping[str, str], *, importance: pd.DataFrame | None,
+                     attributed: t.Any | None, effects: pd.DataFrame | None) -> str | None:
+    """Where the split's rounds disagree with what a pooled run recorded, in words; ``None`` where they agree.
+
+    Every person with local attributions must be in a round the run explained, and each round's attributed
+    people and units must be as many as its ``mean_abs`` importance rows count (``n_people``, ``n_units``), so a
+    person moved to another part, or two people swapped across parts with different numbers of units, shows; and
+    every c-ICE line's round (``effects.parquet``) must be its person's. A run with neither attributions nor c-ICE
+    lines has no person to colour or pool, and agrees. ``attributed`` is the attributions' index
+    (``models.io.runs.attribution_index``): their people and their units, never their rows.
+    """
+    from riseup.models.explain import tables
+
+    if attributed is not None and len(attributed.items):
+        unmapped = sorted(set(attributed.items["participant_id"].astype(str)) - set(mapping))
+        if unmapped:
+            return f"{len(unmapped)} attributed person(s) in no round it explained, e.g. {unmapped[0]!r}"
+        # A unit's rows carry its window; a person's map (axis person_day_hour) carries none and is no unit.
+        units = attributed.units
+        pids = units["participant_id"].astype(str)
+        rounds = pids.map(mapping)
+        seen = pd.DataFrame({"round": rounds.to_numpy(), "participant_id": pids.to_numpy()})
+        people = seen.groupby("round")["participant_id"].nunique()
+        n_units = seen.groupby("round").size()
+        if importance is not None and not importance.empty:
+            counted = importance.loc[(importance["statistic"] == "mean_abs")
+                                     & (importance["round"] != tables.ROUND_ALL), ["round", "n_people", "n_units"]]
+            for label, rows in counted.groupby(counted["round"].astype(str)):
+                if (set(rows["n_people"].astype(int)) != {int(people.get(label, 0))}
+                        or set(rows["n_units"].astype(int)) != {int(n_units.get(label, 0))}):
+                    return (f"round {label} explained {sorted(set(rows['n_people'].astype(int)))} attributed "
+                            f"people over {sorted(set(rows['n_units'].astype(int)))} units; the split gives it "
+                            f"{int(people.get(label, 0))} over {int(n_units.get(label, 0))}")
+    if effects is not None and not effects.empty and "participant_id" in effects.columns:
+        lines = effects.loc[effects["participant_id"].notna(), ["round", "participant_id"]].drop_duplicates()
+        given = lines["participant_id"].astype(str).map(mapping)
+        wrong = int((given.to_numpy(dtype=object) != lines["round"].astype(str).to_numpy(dtype=object)).sum())
+        if wrong:
+            return f"{wrong} c-ICE line(s) recorded under another round than the split gives their person"
+    return None
 
 
 def explanation(root: paths.StorePath, run_id: str, *, filesystem=None) -> Explanation:
-    """One explanation run read back (gated by ``models.explain.tables``).
+    """One explanation run read back, gated by ``models.explain.tables``: its manifest's reader-facing fields
+    (``assert_manifest``), then its importance and effects tables, and which rows its attributions hold
+    (``models.io.runs.attribution_index``), never the rows themselves: those are read, each slice through the
+    table's gate, when a figure asks for them (:meth:`Explanation.attribution_rows`).
 
     Raises
     ------
+    EarlierExplanation
+        The run was written by another version of RISE UP (no contract, or another than
+        ``models.explain.explanations.CONTRACT``): its tables are not read.
     FileNotFoundError
         No such run, or it is not complete (its tables are written last).
+    models.schema.SchemaError
+        Its manifest, on the present contract, off its gate; a table off its own.
     """
     from riseup.models.io import runs
 
-    manifest = runs.read_manifest(runs.run_dir(root, run_id), filesystem=filesystem)
+    directory = runs.run_dir(root, run_id)
+    manifest = runs.read_manifest(directory, filesystem=filesystem)
     if manifest is None:
         raise FileNotFoundError(f"no explanation {run_id!r} under {paths.join(root, runs.RUNS_DIRNAME)}")
-    if manifest.get("status") != "complete":
-        raise FileNotFoundError(f"explanation {run_id} is {manifest.get('status')!r}, not complete: it has nothing "
-                                "to read yet")
+    if not _on_present_contract(manifest):
+        written = manifest.get("contract")
+        raise EarlierExplanation(
+            f"explanation {run_id} was made by another version of RISE UP ("
+            + ("no contract" if written is None else f"contract {written!r}")
+            + f"; this version reads contract {_present_contract()}): its tables are not read; explain the model "
+              "again")
+    status = _listed_status(manifest, directory, filesystem=filesystem)
+    if status != "complete":
+        raise FileNotFoundError(f"explanation {run_id} is {status!r}, not complete: it has nothing to read"
+                                + (" yet" if status == "running" else ""))
+    run = _explanation_run(run_id, manifest)  # the manifest's gate, before any table is read
+    importance = runs.read_importance(root, run_id, filesystem=filesystem)
+    when_written = attributions_written(root, run_id, filesystem=filesystem)  # before the index it dates
+    attributed = runs.attribution_index(root, run_id, filesystem=filesystem)
+    effects = runs.read_effects(root, run_id, filesystem=filesystem)
     return Explanation(
-        run=_explanation_run(run_id, manifest),
-        importance=runs.read_importance(root, run_id, filesystem=filesystem),
-        attributions=runs.read_attributions(root, run_id, filesystem=filesystem),
+        run=run, importance=importance, attribution_index=attributed.items, effects=effects,
         metrics=runs.read_explain_metrics(root, run_id, filesystem=filesystem),
-        notes=tuple(manifest.get("notes") or ()), scoring=manifest.get("scoring"))
+        notes=tuple(manifest.get("notes") or ()), scoring=manifest.get("scoring"),
+        checks=dict(manifest.get("checks") or {}), pieces=tuple(dict(p) for p in manifest.get("pieces") or ()),
+        effects_record=manifest.get("effects"),
+        people_rounds=_people_rounds(root, manifest, filesystem=filesystem, importance=importance,
+                                     attributed=attributed, effects=effects),
+        root=root, filesystem=filesystem, written=when_written)
+
+
+def attributions_written(root: paths.StorePath, run_id: str, *, filesystem=None) -> float | None:
+    """When an explanation run's ``attributions.parquet`` was last written, in seconds since 1970 (UTC), from its
+    directory entry (``paths.modified``); ``None`` where it has none.
+
+    It changes whenever the file is written again (``--overwrite``), so a reader that keeps what it read of an
+    explanation keyed on it (the dashboard's cache: the index, each figure's slice) reads it all again rather than
+    pairing a new index with rows of the old file.
+    """
+    from riseup.models.io import runs
+
+    try:
+        return paths.modified(paths.join(runs.run_dir(root, run_id), runs.ATTRIBUTIONS_NAME), filesystem)
+    except FileNotFoundError:
+        return None
 
 
 def explain_methods(kept: t.Mapping[str, t.Any]) -> tuple[str, ...]:
-    """The methods that apply to a kept model, from its ``kept.json`` (``models.explanations.methods_for``)."""
-    from riseup.models import explanations as explanations_mod
+    """The methods that apply to a kept model, from its ``kept.json`` (``models.explain.explanations.methods_for``)."""
+    from riseup.models.explain import explanations as explanations_mod
 
     return explanations_mod.methods_for(str(kept["learner"]["model"]), kept.get("inputs") or {})
 
@@ -881,19 +1256,11 @@ APPLICATION_COLUMNS: list[str] = ["application_id", "reference", "kept_root", "n
 
 #: How an application's scores are read: on the cohort the model was kept on,
 #: over the people its experiment held out for evaluation only (:func:`_scored_on`); on another cohort, over everyone
-#: labelled, an external check.
-HELD_OUT: str = "held_out"
-EXTERNAL_CHECK: str = "external_check"
-
-
-@dataclasses.dataclass(frozen=True)
-class _Whom:
-    """Who an application's scores are read over (:func:`_whom`): ``scoring`` (:data:`HELD_OUT`,
-    :data:`EXTERNAL_CHECK`, or ``None``: nobody), the people (``None``: everyone labelled), and why nobody."""
-
-    scoring: str | None
-    people: frozenset[str] | None
-    reason: str | None
+#: labelled, an external check. The names, the rule and its result are ``models.apply``'s, shared with the ``apply``
+#: protocol.
+HELD_OUT: str = apply_mod.HELD_OUT
+EXTERNAL_CHECK: str = apply_mod.EXTERNAL_CHECK
+_Whom = apply_mod.Whom
 
 
 def _kept_of(manifest: t.Mapping[str, t.Any], *, filesystem) -> dict | None:
@@ -914,68 +1281,20 @@ def _kept_of(manifest: t.Mapping[str, t.Any], *, filesystem) -> dict | None:
 
 
 def _scored_on(root, record: t.Mapping[str, t.Any], *, filesystem) -> tuple[frozenset[str] | None, str | None]:
-    """Whom an application on the cohort the model was kept on is scored over, or ``None`` and why nobody is.
-
-    The one definition: **the people the experiment held out for its
-    evaluation**, never fitted on and never chosen on, and nobody else. From the kept record's provenance
-    (``models.experiment._kept_record``: the protocol, the kept round's role and the split it was kept under), the
-    split read on this root and checked to be that split (its ``split_id``, the membership it was frozen with):
-
-    - ``single_split``, refitted or not (the refit, or the chosen select round): the split's ``task_evaluate``;
-    - ``nested_cv``'s final round: nobody. It was fitted on every part of ``pretrain_held_out``, and its expected
-      performance is the experiment's own outer rounds (each part scored by a model that never saw it);
-    - ``descriptive``, or a record that does not say: nobody.
-
-    So ``pretrain_fit`` and ``pretrain_select``, people outside the split, ``task_fit`` and ``task_select`` are never
-    scored here.
-    """
-    from riseup.preprocessing.outcomes import split_files
-    from riseup.preprocessing.outcomes import splits as split_rules
-
-    provenance = record.get("provenance") or {}
-    protocol, role = provenance.get("protocol"), provenance.get("role")
-    split = (provenance.get("split") or {}).get("name")
-    if protocol == "nested_cv":
-        return None, ("the kept model is nested_cv's final round, fitted on every part of the experiment's "
-                      "people: its expected performance is the experiment's own outer rounds, each part scored by a "
-                      "model that never saw it, so nobody here is scored")
-    if protocol == "descriptive":
-        return None, "the kept model was fitted and read on the same people (descriptive): nobody here is scored"
-    if protocol != "single_split" or role not in ("refit", "select") or split is None:
-        return None, (f"the kept model's record (protocol {protocol!r}, round {role!r}) does not say which people its "
-                      "experiment held out for evaluation, so nobody is scored")
-    try:
-        frozen = split_files.read_frozen_split(root, split, filesystem=filesystem)
-    except (FileNotFoundError, ValueError) as error:
-        return None, f"the split the model was kept under, {split!r}, cannot be read here ({error}), so nobody is scored"
-    if split_rules.frozen_split_id(name=split, assignment_hash=frozen.assignment_hash) != \
-            (provenance.get("split") or {}).get("split_id"):
-        return None, (f"split {split!r} on this root is not the one the model was kept under (its membership differs), "
-                      "so the people its experiment held out cannot be told here and nobody is scored")
-    subsets = frozen.task_sets
-    evaluate = split_rules.TASK_SET_SHORT_NAMES["evaluate"]
-    return frozenset(subsets.index[(subsets.astype(str) == evaluate).to_numpy(dtype=bool)].astype(str)), None
+    """Whom an application on the cohort the model was kept on is scored over, or ``None`` and why nobody is:
+    ``models.apply.scored_on``, the one definition (a ``single_split`` model's ``task_evaluate``; nobody for
+    ``nested_cv``'s final round, a ``descriptive`` model, or a record that does not say)."""
+    return apply_mod.scored_on(root, record, filesystem=filesystem)
 
 
 def _whom(root, manifest: t.Mapping[str, t.Any], labelled_ids: t.Collection[str], *, filesystem) -> _Whom:
-    """Who an application's scores are read over: on the
+    """Who an application's scores are read over (``models.apply.whom_scored``, from its manifest): on the
     cohort the model was kept on, the labelled people :func:`_scored_on` names; on another, everyone labelled."""
-    if not manifest.get("labelled"):
-        return _Whom(None, frozenset(), "this root holds no labels of the kept task's kind: predictions only")
-    if not manifest.get("same_cohort"):
-        return _Whom(EXTERNAL_CHECK, None, None)
-    record = _kept_of(manifest, filesystem=filesystem)
-    if record is None:
-        return _Whom(None, frozenset(), "the kept model's record of purpose cannot be read here, so the people its "
-                                        "experiment held out cannot be told and nobody is scored")
-    held_out, reason = _scored_on(root, record, filesystem=filesystem)
-    if held_out is None:
-        return _Whom(None, frozenset(), reason)
-    labelled = frozenset(str(p) for p in labelled_ids) & held_out
-    if not labelled:
-        return _Whom(None, frozenset(), "none of the people the kept model's experiment held out for evaluation is "
-                                        "labelled here, so there is no score")
-    return _Whom(HELD_OUT, labelled, None)
+    labelled, own = bool(manifest.get("labelled")), bool(manifest.get("same_cohort"))
+    # The kept record is read only where the rule needs it: on the model's own cohort, with labels.
+    record = _kept_of(manifest, filesystem=filesystem) if labelled and own else None
+    return apply_mod.whom_scored(root, record, labelled_ids, labelled=labelled, same_cohort=own,
+                                 filesystem=filesystem)
 
 
 def _labelled_ids(root, run_id: str, manifest: t.Mapping[str, t.Any], *, filesystem) -> list[str]:
@@ -1042,7 +1361,7 @@ ABOUT_COLUMNS: list[str] = ["application_id", "reference", "kept_root", "model",
 
 
 def application_frames(root: paths.StorePath, application_id: str, *, filesystem=None,
-                       bootstrap_n: int = 1000) -> dict[str, pd.DataFrame]:
+                       bootstrap_n: int = 1000, written=None) -> dict[str, pd.DataFrame]:
     """One application read back: its predictions and, where it is scored, its scored rows and metrics.
 
     An application writes no metrics (``riseup.run.apply``); they are
@@ -1068,7 +1387,12 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
     --representative``); where an application on another cohort records none,
     unknown, so none of them is read (``about.recruitment`` null). A
     clustering model's application is not scored here (its clusters are read
-    against a grouping, not scored as classes).
+    against a grouping, not scored as classes). A metric read against a
+    reference model's predictions (``skill`` against ``dummy_mean``) is
+    reported only where the kept model is that reference
+    (``compose.reported_metrics``), and is then read against the
+    application's own rows, as an experiment reads its reference rung against
+    itself: an application holds one model's predictions.
 
     Parameters
     ----------
@@ -1079,6 +1403,11 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
     filesystem : pyarrow.fs.FileSystem, optional
     bootstrap_n : int
         The people-resampling draws of each interval (seed 0).
+    written : models.apply.Application, optional
+        The application as ``models.apply.run`` returned it, still in memory:
+        its manifest, predictions and scored rows are taken from it, not read
+        back (:func:`score_written_application`). The kept record and the
+        split are read as without it.
 
     Returns
     -------
@@ -1095,7 +1424,9 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
     FileNotFoundError
         No such application, or it is not complete.
     ValueError
-        A kept decision rule whose threshold is no cut-off (``models.apply.kept_cutoff``).
+        A kept decision rule whose threshold is no cut-off (``models.apply.kept_cutoff``); ``written`` another
+        application than ``application_id``; the evaluation's refusal of the scored rows
+        (``analysis.experiment.evaluate``, ``models.schema.SchemaError``).
     """
     from riseup.analysis import experiment as evaluation
     from riseup.experiments import compose
@@ -1104,23 +1435,30 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
     from riseup.models.io import runs
     from riseup.models.tasks import spec as task_spec
 
+    if written is not None and written.run_id != application_id:
+        raise ValueError(f"the application held in memory is {written.run_id}, not {application_id}")
     directory = runs.run_dir(root, application_id)
-    manifest = runs.read_manifest(directory, filesystem=filesystem)
+    manifest = written.manifest if written is not None else runs.read_manifest(directory, filesystem=filesystem)
     if manifest is None:
         raise FileNotFoundError(f"no application {application_id!r} under {paths.join(root, runs.RUNS_DIRNAME)}")
     if manifest.get("status") != "complete":
         raise FileNotFoundError(f"application {application_id} is {manifest.get('status')!r}, not complete: it has "
                                 "nothing to read yet")
     source = manifest.get("source") or {}
-    predictions = runs.read_predictions(root, application_id, filesystem=filesystem)
-    whom = _whom(root, manifest, _labelled_ids(root, application_id, manifest, filesystem=filesystem),
-                 filesystem=filesystem)
+    if written is not None:
+        predictions = written.predictions
+        labelled = written.scored_rows if manifest.get("labelled") else None
+        labelled_ids = [] if labelled is None else sorted(set(labelled["participant_id"].astype(str)))
+    else:
+        predictions = runs.read_predictions(root, application_id, filesystem=filesystem)
+        labelled_ids = _labelled_ids(root, application_id, manifest, filesystem=filesystem)
+    whom = _whom(root, manifest, labelled_ids, filesystem=filesystem)
     record = _kept_of(manifest, filesystem=filesystem) if whom.scoring is not None else None
-    task = written = None
+    task = as_spec = None
     if record is not None:
         # kept.json's task is the spec with its states and kind beside it (models.apply.kept_task reads it so).
-        written = {k: v for k, v in dict(record["task"]).items() if k not in ("states", "kind")}
-        task = task_spec.load(written)
+        as_spec = {k: v for k, v in dict(record["task"]).items() if k not in ("states", "kind")}
+        task = task_spec.load(as_spec)
         if task.clustering:
             whom = _Whom(None, frozenset(), "a clustering model's application is compared with a label, not "
                                             "scored here")
@@ -1139,8 +1477,9 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
         raise ValueError(f"application {application_id} records how its people were recruited as {recruitment!r}, "
                          f"not one of {list(apply_mod.REPRESENTATIVE_ANSWERS)}")
     if whom.scoring is not None:
-        rows = runs.read_scored_rows(root, application_id, level=task.level, filesystem=filesystem,
-                                     target_kind=task.target_kind, task_kind=task.kind)
+        rows = (written.scored_rows if written is not None else
+                runs.read_scored_rows(root, application_id, level=task.level, filesystem=filesystem,
+                                      target_kind=task.target_kind, task_kind=task.kind))
         if whom.people is not None:
             rows = rows.loc[rows["participant_id"].astype(str).isin(whom.people).to_numpy(dtype=bool)]
         rows = rows.reset_index(drop=True)
@@ -1148,19 +1487,32 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
         # Who the scores describe: on the kept cohort, its study's answer; on another, the application's own, or
         # none where it records none (unknown: no score depending on the mix of groups is read).
         if manifest.get("same_cohort"):
-            representative, as_written = task.representative, written.get("representative")
+            representative, as_written = task.representative, as_spec.get("representative")
         else:
             # The two answers' representatives are written as they are held ("all", None).
             representative = as_written = apply_mod.REPRESENTATIVE_ANSWERS.get(recruitment)
-        metrics = compose.reported_metrics({**written, "representative": as_written},
-                                           {"kept": {"model": record["learner"]["model"],
+        model = str(record["learner"]["model"])
+        metrics = compose.reported_metrics({**as_spec, "representative": as_written},
+                                           {"kept": {"model": model,
                                                      "params": (record.get("setting") or {}).get("params")}},
                                            threshold_policy=cutoff)
+        aggregation = rule.get("aggregation") or "mean_probability"
+        from riseup.analysis import aggregate
+        from riseup.analysis.metrics import get_metric
+        if aggregate.get_aggregator(aggregation).needs_threshold:
+            # A vote's share is not a probability: what reads one is left out, as an experiment under a vote
+            # refuses it (experiments.pipeline._check_vote, by the same property).
+            metrics = [m for m in metrics if not get_metric(m, task.kind).needs_probability]
+        # A reference metric is reported only where the kept model is the reference (compose.reported_metrics):
+        # it is read against the application's own rung, the reference rung reading itself.
+        rungs = [str(r) for r in rows["rung"].unique()]
+        references = ({"reference_rungs": {model: rungs[0]}} if task.target_kind == "value" and len(rungs) == 1
+                      else {})
         results, _ = evaluation.evaluate(
             rows, task_kind=task.kind, target_kind=task.target_kind, level=task.level,
             representative=representative, positive_class=task.positive_class, metrics=metrics,
             threshold_policy=cutoff, matched=False, report_groups=None, bootstrap_n=int(bootstrap_n), seed=0,
-            aggregation=rule.get("aggregation") or "mean_probability", progress=False)
+            aggregation=aggregation, progress=False, **references)
         out["scored_rows"] = rows
         out["metrics"] = results
     about = {"application_id": application_id, "reference": source.get("kept"), "kept_root": source.get("root"),
@@ -1176,3 +1528,197 @@ def application_frames(root: paths.StorePath, application_id: str, *, filesystem
     dtypes = {c: "string" for c in ABOUT_COLUMNS}
     dtypes.update({"same_cohort": "bool", "n_people_scored": "Int64", "cutoff": "Float64"})
     return {"about": pd.DataFrame([about], columns=ABOUT_COLUMNS).astype(dtypes), **out}
+
+
+class ApplicationScores(t.NamedTuple):
+    """One application read back with its scores (:func:`read_application`)."""
+
+    scores: pd.DataFrame
+    about: dict
+    metrics: pd.DataFrame | None
+    scored_rows: pd.DataFrame | None
+    predictions: pd.DataFrame
+
+
+def _plain(value: t.Any) -> t.Any:
+    """A cell of the ``about`` row as plain Python: ``None`` for a missing value, a number or a flag unboxed."""
+    if value is None or value is pd.NA or (isinstance(value, float) and value != value):
+        return None
+    return value.item() if hasattr(value, "item") else value
+
+
+def read_application(root: paths.StorePath, application_id: str, *, filesystem=None,
+                     bootstrap_n: int = 1000) -> ApplicationScores:
+    """Read an applied model's scores, and whom they were computed over.
+
+    Applying a kept model to a dataset folder (``riseup.experiments.apply``,
+    or ``python -m riseup.run.apply``) writes its predictions and, where the
+    folder holds the model's label file, each labelled window's prediction
+    beside its label, but no score. This function computes the scores from
+    those rows, as an experiment computes its results, each with its
+    interval, over the people the application may be scored on:
+
+    - on the model's *own cohort* (a folder whose ``dataset_description.json``
+      declares the ``Acronym`` the model was kept on), only the people its
+      experiment held out for evaluation: for a model kept by a single
+      split, its evaluation set; for the model a nested cross-validation or
+      a descriptive experiment kept, nobody, since everyone helped train or
+      choose it;
+    - on another cohort, everyone labelled: a check of the model on people
+      from elsewhere;
+    - on a folder without the model's label file, nobody.
+
+    Where the model was kept with a cut-off between two groups, every score
+    that needs one is computed at that cut-off, never chosen again on the
+    folder it was applied to. The scores that depend on how common each
+    group is, such as precision and the Brier score, are read only where the
+    people were drawn from the population the question is about: on the
+    model's own cohort, as its experiment said; on another, as the
+    application's ``representative`` says. The application is read as it
+    was written; nothing is written.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder the model was applied to. A cloud location such
+        as ``"gs://bucket/study"`` is read when ``filesystem`` is given.
+    application_id : str
+        The application's id, ``"apply-"`` and 16 characters: the name of
+        its folder under ``runs/``, and the ``run_id`` of what
+        ``riseup.experiments.apply`` returns.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+    bootstrap_n : int, default 1000
+        How many times the people scored are drawn again, with replacement,
+        for each interval, with the seed 0. 0 computes no interval.
+
+    Returns
+    -------
+    ApplicationScores
+        The application, with these attributes:
+
+        - ``scores`` (pandas.DataFrame): one row per score, with
+          ``metric`` (``string``: its name, such as ``"auroc"``),
+          ``on_everyone`` (``bool``: ``True`` where it is computed on
+          everyone scored, ``False`` on the people drawn from the
+          population only), ``greater_is_better`` (``boolean``, pandas'
+          type that can be missing: missing where the metric has no
+          better direction), ``value``, ``ci_low`` and ``ci_high``
+          (``float64``; the interval is the middle 95 % of the scores on
+          the people drawn again, missing where there is no interval) and
+          ``n_participants`` (``int64``: the people it is computed on).
+          Where nobody is scored it has no row, and the same columns of
+          the same types.
+        - ``about`` (dict): whom the scores are computed over and why:
+          ``scoring`` is ``"held_out"`` (the people the model's experiment
+          held out, on its own cohort), ``"external_check"`` (everyone
+          labelled, on another cohort) or ``None`` (nobody), with
+          ``reason`` saying why nobody; ``n_people_scored``;
+          ``same_cohort``; ``reference``, ``kept_root`` and ``model``, the
+          kept model applied; ``task_kind`` and ``positive_class``;
+          ``cutoff``, ``cutoff_policy`` and ``cutoff_objective``, the
+          kept cut-off and what set it, where one was kept;
+          ``recruitment``, the application's ``representative``.
+        - ``metrics`` (pandas.DataFrame or None): every row the scores are
+          read from, in the form of an experiment's results table, folds,
+          counts and strata included; ``None`` where nobody is scored.
+        - ``scored_rows`` (pandas.DataFrame or None): the labelled rows of
+          the people scored, each prediction beside its label; ``None``
+          where nobody is scored.
+        - ``predictions`` (pandas.DataFrame): every prediction the
+          application wrote, for everyone in the folder.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the folder holds no application of that id, or one still being
+        written or stopped before it finished.
+    ValueError
+        If ``root`` is a cloud location and no ``filesystem`` is given; if
+        the application records a cut-off that is not a number, or a
+        ``representative`` other than ``"none"`` or ``"all"``; if its scored
+        rows cannot be scored, with the reason (an experiment's evaluation
+        refuses them the same way).
+
+    See Also
+    --------
+    - ``riseup.experiments.apply``: apply a kept model, and get its
+      application's id.
+    - ``riseup.experiments.read_experiment``: read the experiment that kept
+      the model, with its own scores on the evaluation set.
+
+    Examples
+    --------
+    The example reads the application the models demo,
+    ``riseup-demo-models``, holds: its single-split experiment's logistic
+    regression applied to the demo itself, the model's own cohort, by these
+    commands, with the experiment's id in place of ``<experiment id>``:
+
+    ```bash
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-single-split.json
+    python -m riseup.run.apply --data-root riseup-demo-models --kept <experiment id>/logreg_steps
+    ```
+
+    The command prints where it wrote the application,
+    ``riseup-demo-models/runs/apply-<16 characters>``; the folder's name is
+    its id:
+
+    >>> from pathlib import Path
+    >>> from riseup import experiments
+    >>> application_id = next(Path("riseup-demo-models", "runs").glob("apply-*")).name
+    >>> applied = experiments.read_application("riseup-demo-models", application_id)
+
+    The demo is the model's own cohort, so it is scored only on the 12
+    people its experiment held out for evaluation:
+
+    >>> applied.about["scoring"], applied.about["n_people_scored"]
+    ('held_out', 12)
+    >>> columns = ["metric", "value", "ci_low", "ci_high", "n_participants"]
+    >>> print(applied.scores[columns].round(2).to_string(index=False))
+      metric  value  ci_low  ci_high  n_participants
+       auprc   0.69    0.49     0.95              12
+       auroc   0.64    0.28     0.94              12
+       brier   0.22    0.16     0.28              12
+    log_loss   0.63    0.50     0.76              12
+
+    Its AUROC is the one the experiment recorded for this model on its
+    evaluation set: on its own cohort a kept model adds no new evidence, and
+    on 12 people its interval is wide.
+    """
+    paths.location(root, filesystem)
+    return _scores_of(application_frames(root, application_id, filesystem=filesystem, bootstrap_n=bootstrap_n))
+
+
+def score_written_application(root: paths.StorePath, application, *, filesystem=None,
+                              bootstrap_n: int = 1000) -> ApplicationScores:
+    """An application this process has just written, scored from the frames it still holds.
+
+    :func:`read_application`'s rule and result, with the application's
+    manifest, predictions and scored rows taken from ``application`` (what
+    ``models.apply.run`` returns) instead of read back from ``root``: what
+    ``riseup.run.apply`` prints. Reading them back would read a second time,
+    unpriced by the byte budget, what the run has just written and holds in
+    memory; the kept record and the split, a few small files, are read as
+    :func:`read_application` reads them.
+
+    Raises
+    ------
+    FileNotFoundError
+        ``application`` did not complete (its manifest's status).
+    ValueError
+        As :func:`read_application`.
+    """
+    paths.location(root, filesystem)
+    return _scores_of(application_frames(root, application.run_id, filesystem=filesystem, bootstrap_n=bootstrap_n,
+                                         written=application))
+
+
+def _scores_of(frames: dict[str, pd.DataFrame]) -> ApplicationScores:
+    """:func:`application_frames`' frames with the scores stated as the Results tab states them."""
+    from riseup.experiments import results
+
+    about = {k: _plain(v) for k, v in frames["about"].iloc[0].items()}
+    metrics = frames.get("metrics")
+    return ApplicationScores(scores=results.application_scores(metrics), about=about, metrics=metrics,
+                             scored_rows=frames.get("scored_rows"), predictions=frames["predictions"])

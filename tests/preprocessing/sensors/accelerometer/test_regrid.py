@@ -137,12 +137,44 @@ def test_keeping_returns_every_tick_with_nan_where_unmatched():
     assert np.isnan(out).all(axis=1).sum() == 10
 
 
-def test_a_recording_already_on_the_grid_comes_back_as_recorded():
-    time = T0 + np.arange(50, dtype=np.int64) * 31_250_000  # 32 Hz exactly
-    values = np.column_stack([np.arange(50.0), np.arange(50.0)])
-    values[3, 0] = np.nan
+def _on_the_grid(n=50):
+    """A recording at 32 Hz exactly, as an E4 session is: a sample index and a temperature-like column."""
+    time = T0 + np.arange(n, dtype=np.int64) * 31_250_000
+    return time, np.column_stack([np.arange(float(n)), np.full(n, 31.0)])
+
+
+@pytest.mark.parametrize("drop_unmatched", [True, False])
+def test_a_recording_already_on_the_grid_without_a_nan_comes_back_as_recorded(drop_unmatched):
+    time, values = _on_the_grid()
+    ticks, out = regrid.nearest_regrid(time, values, hz=32.0, drop_unmatched=drop_unmatched)
+    assert ticks is time and out is values  # the very arrays given: nothing copied, nothing moved
+
+
+def test_on_the_grid_a_row_holding_a_nan_is_dropped_when_unmatched_ticks_are():
+    time, values = _on_the_grid()
+    values[3, 0] = np.nan  # a movement value missing
+    values[7, 1] = np.nan  # a temperature missing drops that sample's movement value too
     ticks, out = regrid.nearest_regrid(time, values, hz=32.0, drop_unmatched=True)
-    assert ticks is time and out is values  # NaN row included
+    kept = np.setdiff1d(np.arange(50), [3, 7])
+    assert np.array_equal(ticks, time[kept]) and np.array_equal(out, values[kept])
+    assert not np.isnan(out).any()
+
+
+def test_on_the_grid_the_rule_is_the_regrids_own(monkeypatch):
+    """The shortcut drops what the re-grid itself drops from the same recording: every row holding a NaN."""
+    time, values = _on_the_grid()
+    values[[3, 20, 49], [0, 1, 0]] = np.nan
+    shortcut = regrid.nearest_regrid(time, values, hz=32.0, drop_unmatched=True)
+    monkeypatch.setattr(regrid, "is_uniform_at", lambda *a: False)
+    regridded = regrid.nearest_regrid(time, values, hz=32.0, drop_unmatched=True)
+    assert np.array_equal(shortcut[0], regridded[0]) and np.array_equal(shortcut[1], regridded[1])
+
+
+def test_on_the_grid_keeping_returns_the_rows_holding_a_nan():
+    time, values = _on_the_grid()
+    values[3, 0] = np.nan
+    ticks, out = regrid.nearest_regrid(time, values, hz=32.0, drop_unmatched=False)
+    assert ticks is time and out is values  # NaN row included, as the re-grid keeps every tick
 
 
 def test_two_samples_make_a_grid():

@@ -321,7 +321,7 @@ def test_scr_counts_sum_to_the_number_of_events_detected():
 def test_an_out_of_range_coverage_threshold_raises():
     signal = _simulated(duration_s=120)
     time, valid, events = _epoch_inputs(signal)
-    with pytest.raises(ValueError, match="fraction in \\[0, 1\\]"):
+    with pytest.raises(ValueError, match="must be a share from 0 to 1"):
         epoching.epoch_eda(time, signal, valid, events, epoch_length_s=60, min_eda_coverage=1.5)
 
 
@@ -391,8 +391,87 @@ def test_neurokit_s_highpass_phasic_is_a_zero_phase_second_order_butterworth_at_
     assert decompose.DEFAULT_PHASIC_METHOD == "highpass"
     eda = _simulated(duration_s=600)
     phasic = nk.eda_phasic(eda, sampling_rate=FS, method="highpass")["EDA_Phasic"].to_numpy()
-    sos = signal.butter(2, 0.05, btype="highpass", output="sos", fs=FS)
+    sos = signal.butter(2, decompose.PHASIC_HIGHPASS_CUTOFF_HZ, btype="highpass", output="sos", fs=FS)
     np.testing.assert_allclose(phasic, signal.sosfiltfilt(sos, eda), rtol=0, atol=1e-12)
+    assert decompose.PHASIC_HIGHPASS_CUTOFF_HZ == 0.05
+
+
+def test_the_neurokit2_values_the_rate_checks_rest_on_are_the_installed_ones():
+    """``check_scr_rate`` refuses rates and stretch lengths by NeuroKit2's own values: the high-pass cut-off
+    (0.05 Hz) and the running median's window (4 s). Pinned by NeuroKit2's defaults and by what its median method
+    computes, so an upgrade that moved either fails here rather than leaving the refusals wrong."""
+    import importlib
+    import inspect
+
+    nk = pytest.importorskip("neurokit2")
+    from scipy import signal
+
+    # The module, not the function the package exports under the same name.
+    phasic_module = importlib.import_module("neurokit2.eda.eda_phasic")
+
+    defaults = {name: inspect.signature(f).parameters for name, f in (
+        ("highpass", phasic_module._eda_phasic_highpass), ("median", phasic_module._eda_phasic_mediansmooth))}
+    assert defaults["highpass"]["cutoff"].default == decompose.PHASIC_HIGHPASS_CUTOFF_HZ == 0.05
+    assert defaults["median"]["smoothing_factor"].default == decompose.PHASIC_MEDIAN_WINDOW_S == 4.0
+    eda = _simulated(duration_s=600)
+    tonic = nk.eda_phasic(eda, sampling_rate=FS, method="smoothmedian")["EDA_Tonic"].to_numpy()
+    window = int(decompose.PHASIC_MEDIAN_WINDOW_S * FS)
+    np.testing.assert_allclose(tonic, signal.medfilt(eda, kernel_size=window | 1), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("fs", "method", "fewest"),
+    [
+        (1.0, "highpass", decompose.PHASIC_HIGHPASS_MIN_SAMPLES),
+        (4.0, "highpass", decompose.PHASIC_HIGHPASS_MIN_SAMPLES),
+        (8.0, "highpass", decompose.EDA_CLEAN_MIN_SAMPLES),
+        (64.0, "highpass", decompose.EDA_CLEAN_MIN_SAMPLES),
+        (1.0, "smoothmedian", 4),
+        (4.0, "smoothmedian", 16),
+        (8.0, "smoothmedian", 32),
+    ],
+)
+def test_the_fewest_samples_neurokit2_processes_are_the_bound_the_check_reads(fs, method, fewest):
+    """A stretch one sample shorter than the bound stops inside NeuroKit2 or SciPy; one of the bound's length is
+    processed. The high-pass bound is SciPy's padding of a second-order filter run both ways (9 samples), the
+    cleaning filter's (above 6 Hz) a fourth-order one's (15); the median's is its window."""
+    nk = pytest.importorskip("neurokit2")
+    assert decompose._shortest_stretch(fs, method)[0] == fewest
+
+    def run(n):
+        segment = 2 + 0.1 * np.sin(np.arange(n) / fs)
+        cleaned = nk.eda_clean(segment, sampling_rate=fs) if fs > decompose.EDA_CLEAN_MIN_FS_HZ else segment
+        nk.eda_phasic(cleaned, sampling_rate=fs, method=method)
+
+    with pytest.raises((ValueError, TypeError)):
+        run(fewest - 1)
+    run(fewest)
+
+
+@pytest.mark.parametrize(
+    ("fs", "refused", "accepted"),
+    [(4.0, 2.25, 2.3), (1.0, 9.0, 9.5), (2.0, 4.5, 5.0), (8.0, 1.875, 1.9)],
+)
+def test_a_shortest_stretch_too_short_to_filter_is_refused_at_its_rate(fs, refused, accepted):
+    """``ceil(min_segment_s * fs)`` samples is the shortest stretch kept, and it must reach the bound at that rate:
+    above 2.25 s at 4 Hz with the default method, 9 s at 1 Hz, and 15/8 s at 8 Hz, where the cleaning filter's 16
+    samples bind."""
+    with pytest.raises(ValueError, match=rf"min_segment_s must be above {refused:g} s at {fs:g} Hz"):
+        decompose.check_scr_rate(fs, min_segment_s=refused)
+    decompose.check_scr_rate(fs, min_segment_s=accepted)
+    decompose.check_scr_rate(fs)  # no stretch length given, nothing to check
+
+
+def test_scr_events_refuses_a_too_short_stretch_before_any_is_analysed():
+    """The refusal comes from RISE UP, naming the setting, instead of from inside SciPy partway through."""
+    pytest.importorskip("neurokit2")
+    eda = _simulated(duration_s=600)
+    with pytest.raises(ValueError, match="min_segment_s must be above 2.25 s at 4 Hz, got 1.0"):
+        decompose.scr_events(eda, fs=FS, min_segment_s=1.0)
+    # Stretches of exactly ten samples, the fewest the filter takes, are analysed.
+    valid = np.tile(np.r_[np.ones(10, bool), np.zeros(5, bool)], 160)
+    events = decompose.scr_events(eda, valid, fs=FS, min_segment_s=2.5)
+    assert events["n_segments"] == 160
 
 
 def test_neurokit_still_raises_on_a_span_with_no_peak():

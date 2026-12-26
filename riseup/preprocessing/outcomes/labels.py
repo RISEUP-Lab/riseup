@@ -47,8 +47,12 @@ session mode, write them out as a label file (:func:`label_rows_from_participant
 
 A file is read **leniently where nothing is lost**: dates stored as ``date32``
 or ``timestamp[us]`` are restored to the declared type (a time of day is still
-refused), text stored as ``object`` to ``string``, and the columns put in the
-mode's order when the set is the mode's.
+refused), and so are dates written as text where every one is a full calendar
+date in ISO 8601 without a time zone (``2025-02-18`` or ``20250218``), by the
+participants file's rule; text stored as ``object`` is restored to ``string``,
+and the columns put in the mode's order when the set is the mode's. A date in
+another form (``03/04/2025``, a time zone, a number) is never read as one: the
+gate refuses it with the column and the rows named.
 
 The catalogue (optional)
 ------------------------
@@ -115,6 +119,7 @@ import dataclasses
 import hashlib
 import json
 import typing as t
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -313,15 +318,48 @@ def read_catalogue(root: paths.StorePath, *, filesystem=None) -> dict | None:
     Raises
     ------
     ValueError
-        On a catalogue with no ``files`` mapping.
+        On a catalogue that is not JSON, is not a JSON object, or has no ``files`` mapping; or a cloud ``root``
+        without ``filesystem``. The files' entries are not checked here: :func:`catalogue_entry` and
+        :func:`selections_of` check one file's, so that a malformed entry refuses its own file and no other.
     """
+    root = paths.location(root, filesystem)
     path = paths.join(root, LABELS_DIRNAME, CATALOGUE_FILENAME)
     if not paths.exists(path, filesystem):
         return None
-    catalogue = json.loads(paths.read_text(path, filesystem))
+    where = f"{LABELS_DIRNAME}/{CATALOGUE_FILENAME}"
+    try:
+        catalogue = json.loads(paths.read_text(path, filesystem))
+    except ValueError as error:  # json.JSONDecodeError, or bytes that are not UTF-8
+        raise ValueError(f"{where} is not valid JSON: {error}") from None
+    if not isinstance(catalogue, dict):
+        raise ValueError(f"{where} is {_json_kind(catalogue)}, and a catalogue is a JSON object holding a 'files' "
+                         "mapping, from each label file's name to its entry")
     if not isinstance(catalogue.get("files"), dict):
-        raise ValueError(f"{LABELS_DIRNAME}/{CATALOGUE_FILENAME} has no 'files' mapping")
+        raise ValueError(f"{where} has no 'files' mapping, from each label file's name to its entry")
     return catalogue
+
+
+def _json_kind(value: t.Any) -> str:
+    """What a JSON value is, in words, for a refusal."""
+    if value is None:
+        return "null"
+    kinds = {bool: "true or false", str: "a text", int: "a number", float: "a number", list: "a list", dict: "an object"}
+    return kinds.get(type(value), f"a {type(value).__name__}")
+
+
+def catalogue_entry(catalogue: t.Mapping[str, t.Any] | None, name: str) -> dict | None:
+    """The entry of ``labels/<name>.parquet`` in a catalogue as read; ``None`` when it has none.
+
+    Raises
+    ------
+    ValueError
+        An entry that is not an object of keys and values, so that nothing can be read from it.
+    """
+    entry = ((catalogue or {}).get("files") or {}).get(f"{name}.parquet")
+    if entry is not None and not isinstance(entry, t.Mapping):
+        raise ValueError(f"the {LABELS_DIRNAME}/{CATALOGUE_FILENAME} entry of {name}.parquet is {_json_kind(entry)}, and "
+                         "an entry is an object of keys and values, 'label_source_version' among them")
+    return entry
 
 
 def built_from_columns(entry: t.Mapping | None) -> tuple[str, ...]:
@@ -370,13 +408,26 @@ def selections_of(
     Raises
     ------
     ValueError
-        A selection naming a state it cannot select (a control, or outside a
-        trait entry's ``control_states``), or declared twice.
+        Keys that do not have the shape of a selection (``selections`` that is
+        not a mapping, a selection with no list of ``states``, a control list
+        that is not a list of states); a selection naming a state it cannot
+        select (a control, or outside a trait entry's ``control_states``), or
+        declared twice.
     """
     if not entry:
         return {}
     out: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
     hot = entry.get("selections") or {}
+    if not isinstance(hot, t.Mapping):
+        raise ValueError(f"'selections' is {_json_kind(hot)}, and it maps each selection's name to an object holding "
+                         "its 'states'")
+    for name, sel in hot.items():
+        if not isinstance(sel, t.Mapping) or sel.get("states") is None:
+            raise ValueError(f"selection {name!r} has no 'states', the list of the states it chooses")
+        _assert_state_list(sel["states"], f"the 'states' of selection {name!r}")
+    for key in ("states", "control_states", *(k for k in entry if k.endswith(_CONTROL_SUFFIX))):
+        if entry.get(key) is not None:
+            _assert_state_list(entry[key], repr(key))
     controls = entry.get("control_states")
     if hot:
         named = frozenset(s for sel in hot.values() for s in sel["states"])
@@ -392,7 +443,7 @@ def selections_of(
     if controls is not None:
         selectable = frozenset(controls)
         for key, chosen in entry.items():
-            if key.endswith(_CONTROL_SUFFIX) and key != "control_states":
+            if key.endswith(_CONTROL_SUFFIX) and key != "control_states" and chosen is not None:
                 name = key[: -len(_CONTROL_SUFFIX)]
                 if name in out:
                     raise ValueError(f"selection {name!r} is declared twice in one catalogue entry")
@@ -400,6 +451,16 @@ def selections_of(
                     raise ValueError(f"{key} names states outside control_states: {sorted(set(chosen) - selectable)}")
                 out[name] = (selectable, frozenset(chosen))
     return out
+
+
+def _assert_state_list(value: t.Any, what: str) -> None:
+    """Refuse a value that is not a list of states: a single text would be read letter by letter. A mapping whose
+    keys are the states (each with its count, say) is read by its keys."""
+    if not isinstance(value, (list, tuple, set, frozenset, t.Mapping)):
+        raise ValueError(f"{what} is {_json_kind(value)}, not a list of states")
+    other = [v for v in value if not isinstance(v, str)]
+    if other:
+        raise ValueError(f"{what} holds {other[:3]}, and a state is a text")
 
 
 def kept_states(states: t.Iterable[str], selectable: t.Iterable[str], chosen: t.Iterable[str]) -> tuple[str, ...]:
@@ -422,21 +483,134 @@ def kept_states(states: t.Iterable[str], selectable: t.Iterable[str], chosen: t.
 
 
 def list_labellings(root: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
-    """The labellings under ``labels/``: one row per file, with what its catalogue entry says.
+    """List the label files of a dataset folder, with what the catalogue says about each.
 
-    Reads listings and the catalogue only, never a label file. A file with a
-    reserved stem suffix (:data:`RESERVED_SUFFIXES`: ``<stem>.reasons.parquet``,
-    ``<stem>.pairs.parquet``) is not a labelling and is not listed.
+    A *label file* gives some of a study's participants a label: a category,
+    such as ``case`` or ``episode`` (the file calls it a state), or a number,
+    such as a questionnaire total. A study keeps each labelling in a file of
+    its own, ``labels/<name>.parquet`` in its dataset folder, so that several
+    labellings of the same people can sit side by side. Beside them, the
+    *catalogue*, ``labels/_CATALOGUE.json``, describes each file and records
+    its *fingerprint*: a short code computed from the file's identifiers and
+    labels, so that a change to them changes it. A file changed after it was
+    written is therefore refused when it is read.
+
+    Use this function to see which labellings a folder holds, before reading
+    one with ``riseup.preprocessing.read_labelling``. It reads the folder's
+    list of files and the catalogue, and never opens a label file, so it
+    checks nothing in the files themselves and takes the same time however
+    large they are.
+
+    Every file in ``labels/`` whose name ends in ``.parquet`` is listed, except
+    one whose name ends in ``.reasons.parquet``, ``.pairs.parquet`` or
+    ``__other_events.parquet``: those names are kept for files that sit beside
+    a label file and are not labellings, and no labelling may take one. A file
+    in another format, such as ``labels/mood.csv``, is not a label file until
+    ``python -m riseup.run.labels --from-file`` writes it as one.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``labels/``. A cloud location
+        such as ``"gs://bucket/study"`` is accepted when ``filesystem`` is
+        given.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
 
     Returns
     -------
     pandas.DataFrame
-        ``name``, ``in_catalogue``, ``family``, ``task``, ``role``, ``variant_of``
-        (as the entry gives them, else null), ``label_source_version``,
-        ``selections`` (the resolvable selection names) and ``events_role``
-        (:data:`EVENTS_ROLE_KEY`: the role an events labelling is read in, else
-        null).
+        One row per label file, sorted by name, with nine columns:
+
+        - ``name``: the file's name without ``.parquet``, the name
+          ``read_labelling`` takes;
+        - ``in_catalogue``: ``True`` when the catalogue has an entry for the
+          file. While the folder has a catalogue, ``read_labelling`` refuses
+          a file it does not list;
+        - ``family``, ``task``, ``role`` and ``variant_of``: descriptions a
+          study may write into an entry, or ``None``: the family of
+          labellings the file belongs to, the analysis it was made for, its
+          role there (the main file or a variant, say), and the name of the
+          label file it is a variant of. RISE UP's label command writes none
+          of them;
+        - ``label_source_version``: the fingerprint the entry records,
+          ``"sha256:"`` followed by 16 hexadecimal digits, or ``None``;
+        - ``selections``: the names of the selections the entry declares, as
+          a sorted list, empty when it declares none. A selection names
+          which of the file's categories an analysis counts (the
+          ``selection`` of ``read_labelling``); one the entry declares only
+          in part, so that it cannot be applied, is left out, and the list is
+          empty when the entry's selections cannot be read (see Warns);
+        - ``events_role``: for a file of events, each on a single day, the
+          role in which an analysis reads it, as its entry records it;
+          otherwise ``None``.
+
+        A folder with no ``labels/`` directory gives an empty frame with the
+        same columns.
+
+    Raises
+    ------
+    ValueError
+        If ``root`` is a cloud location and no ``filesystem`` is given; or if
+        ``labels/_CATALOGUE.json`` is not valid JSON, is not a JSON object,
+        or has no ``files`` mapping.
+
+    Warns
+    -----
+    UserWarning
+        If one file's entry cannot be read, which hides none of the other
+        files: the warning names the file and the reason, and its row has no
+        selections. The entry is not an object of keys and values; its
+        ``selections`` is not a mapping, or holds a selection with no list of
+        ``states``; or its selections contradict its control categories: a
+        selection under ``selections`` that names a category listed in
+        ``control_states``, a selection declared both there and as a list
+        ``<selection>_control_states``, or such a list naming a category
+        outside ``control_states``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_labelling``: read one of the label files
+      listed, and check it.
+    - ``riseup.preprocessing.write_label_file``: write a label file from
+      Python and record it in the catalogue.
+
+    Notes
+    -----
+    The function does not check that ``root`` is a dataset folder: a folder
+    that does not exist, or a file, gives an empty listing, not an error.
+
+    Examples
+    --------
+    The examples use the study demo, a demo dataset of twenty invented
+    people with three label files. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling group --column group --mode session
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling mood_state --column mood_state --mode session
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling symptom_score --column symptom_score --mode session --kind value
+    ```
+
+    Each label command wrote one file and its entry in the catalogue:
+
+    >>> from riseup.preprocessing import list_labellings
+    >>> listing = list_labellings("riseup-demo-study")
+    >>> listing[["name", "in_catalogue", "selections"]]
+                name  in_catalogue selections
+    0          group          True         []
+    1     mood_state          True         []
+    2  symptom_score          True         []
+    >>> listing.loc[0, "label_source_version"]
+    'sha256:…'
+
+    A folder with no label files gives an empty listing:
+
+    >>> len(list_labellings("riseup-demo-episodic"))
+    0
     """
+    root = paths.location(root, filesystem)
     directory = paths.join(root, LABELS_DIRNAME)
     names: list[str] = []
     if paths.exists(directory, filesystem):
@@ -447,13 +621,19 @@ def list_labellings(root: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
     files = catalogue["files"] if catalogue else {}
     rows = []
     for name in names:
-        entry = files.get(f"{name}.parquet")
+        entry, selections = {}, []
+        try:
+            entry = catalogue_entry(catalogue, name) or {}
+            selections = sorted(selections_of(entry))
+        except ValueError as error:  # one bad entry hides no other file; reading that file says the reason again
+            warnings.warn(f"{LABELS_DIRNAME}/{CATALOGUE_FILENAME}: the entry of {name}.parquet cannot be read as it "
+                          f"stands, so no selection is listed for that file: {error}", UserWarning, stacklevel=2)
         rows.append({
             "name": name,
-            "in_catalogue": entry is not None,
-            **{k: (entry or {}).get(k) for k in ("family", "task", "role", "variant_of", "label_source_version")},
-            "selections": sorted(selections_of(entry)),
-            "events_role": (entry or {}).get(EVENTS_ROLE_KEY),
+            "in_catalogue": files.get(f"{name}.parquet") is not None,
+            **{k: entry.get(k) for k in ("family", "task", "role", "variant_of", "label_source_version")},
+            "selections": selections,
+            "events_role": entry.get(EVENTS_ROLE_KEY),
         })
     columns = ["name", "in_catalogue", "family", "task", "role", "variant_of", "label_source_version", "selections",
                "events_role"]
@@ -478,6 +658,11 @@ _TEXT_COLUMNS: tuple[str, ...] = tuple(dict.fromkeys(
     if column not in schema.LABEL_SPAN_COLUMNS
 ))
 
+#: The columns a supplied tsv or csv label file is read with as text (:func:`read_label_table`): the text columns,
+#: and the span dates, so that a date is read from what is written (``tables/participants.dates_as_written``)
+#: rather than from the number pandas would make of ``20250218``.
+_READ_AS_TEXT: tuple[str, ...] = (*_TEXT_COLUMNS, *schema.LABEL_SPAN_COLUMNS)
+
 
 def _restore_types(frame: pd.DataFrame) -> pd.DataFrame:
     """Restore the declared types a file's format could not carry, as ``read_participants`` does.
@@ -486,9 +671,13 @@ def _restore_types(frame: pd.DataFrame) -> pd.DataFrame:
     dtype is lossless. A numeric one is left for the gate to refuse: a state
     code ``2`` is the owner's to write as the text ``"2"``. A date written as
     ``date32`` or ``timestamp[us]`` (polars, R, arrow) is restored to the
-    declared ``datetime64[ns]``; a time of day survives the restoration and
-    is refused by the gate's midnight check, and an unparseable value is left
-    for the gate's dtype check. A value file's ``label_value`` stored as an
+    declared ``datetime64[ns]``, and dates written as text only where every
+    one is a full calendar date in ISO 8601 (``2025-02-18`` or ``20250218``)
+    with no time zone, by the participants file's rule
+    (``tables/participants.dates_as_written``). A time of day survives the
+    restoration and is refused by the gate's midnight check; a column holding
+    a number, a time zone or text in another form (``03/04/2025``) is left as
+    it is, and the gate names its rows. A value file's ``label_value`` stored as an
     integer (``int64``, or ``Int64`` with its nulls) or ``float32`` is restored
     to the declared ``float64``, and only where every value
     survives the round trip unchanged; anything else (text, a truth value) is
@@ -499,35 +688,15 @@ def _restore_types(frame: pd.DataFrame) -> pd.DataFrame:
             frame[column] = frame[column].astype(schema.ID_DTYPE)
     value = schema.LABEL_VALUE_COLUMN
     if value in frame.columns:
-        frame[value] = _as_float64(frame[value])
+        frame[value] = participants_table.numbers_as_float64(frame[value])
     for column in schema.LABEL_SPAN_COLUMNS:
         declared = schema.PARTICIPANT_DTYPES[column]
         if column not in frame.columns or str(frame[column].dtype) == declared:
             continue
-        if isinstance(frame[column].dtype, pd.DatetimeTZDtype):
-            continue
-        try:
-            frame[column] = pd.to_datetime(frame[column]).astype(declared)
-        except (ValueError, TypeError):
-            continue
+        dates = participants_table.dates_as_written(frame[column])
+        if dates is not None:
+            frame[column] = dates.astype(declared)
     return frame
-
-
-def _as_float64(values: pd.Series) -> pd.Series:
-    """``values`` as ``float64`` where it is an integer or a narrower float and nothing is lost; else as it is.
-
-    A nullable integer's ``<NA>`` becomes ``NaN``, which the gate refuses as a row
-    with no value. An integer beyond 2**53 has no ``float64`` of its own, so a
-    column holding one is left for the gate to refuse.
-    """
-    dtype = values.dtype
-    if str(dtype) == "float64" or pd.api.types.is_bool_dtype(dtype) or not pd.api.types.is_numeric_dtype(dtype):
-        return values
-    if pd.api.types.is_integer_dtype(dtype):
-        magnitude = values[values.notna()].abs()
-        if len(magnitude) and float(magnitude.max()) > 2.0 ** 53:
-            return values
-    return values.astype("float64")
 
 
 def _price(path: paths.StorePath, *, filesystem, byte_budget: int | None, force_full_read: bool) -> None:
@@ -617,49 +786,260 @@ def read_labelling(
     byte_budget: int | None = None,
     force_full_read: bool = False,
 ) -> Labelling:
-    """Read one labelling, check it, and keep the states a selection asks for.
+    """Read one labelling of a dataset folder, check it, and keep the categories you ask for.
+
+    A *labelling* gives some of a study's participants a label: a category,
+    such as ``case`` or ``episode`` (the file calls it a state), or a number,
+    such as a questionnaire total. It is kept as a label file,
+    ``labels/<name>.parquet`` in the dataset folder, in one of two *modes*. In
+    *span mode* a row gives a participant a category on every day from
+    ``label_start`` to ``label_end``, both included. In *session mode* a row
+    gives one recording session (one deployment of a device on a participant)
+    a category, or a number. The file says nothing about a day or a session it
+    has no row for: that day or session has no label.
+
+    Use this function to load a labelling for an analysis, or to look at one.
+    It checks the file every time it reads it, and refuses a file that fails
+    rather than repairing it (Notes list the checks). When the folder has a
+    catalogue, ``labels/_CATALOGUE.json``, the file must be listed there with
+    the fingerprint it was written with, so a file changed after it was
+    written is refused. You can keep only some of a file's categories, by
+    naming them (``states``) or by a selection that the catalogue declares
+    (``selection``): the rows of the others are dropped, and no row is
+    relabelled.
 
     Parameters
     ----------
-    root : Path or str
-        The dataset root, local or ``gs://`` (with ``filesystem``).
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``labels/``. A cloud location
+        such as ``"gs://bucket/study"`` is accepted when ``filesystem`` is
+        given.
     name : str, optional
-        The stem of ``labels/<name>.parquet``, in either mode. ``None`` reads
-        the participants file's own span-mode label columns.
+        The labelling's name: the file's name without ``.parquet``, as
+        ``riseup.preprocessing.list_labellings`` lists it (``"group"`` for
+        ``labels/group.parquet``). By default (``None``), the label columns of
+        the participants file itself are read: ``label_state``,
+        ``label_start`` and ``label_end``, which give categories over dated
+        days, so in span mode only.
     selection : str, optional
-        A named selection of the file's catalogue entry (:func:`selections_of`).
-        Refused on a value file, which holds no states.
-    states : sequence of str, optional
-        Keep exactly these states' rows. Every one must be a state of the file.
-        Not with ``selection``; refused on a value file.
+        The name of a selection that the file's catalogue entry declares. A
+        selection names which of the file's categories an analysis counts:
+        the entry says which categories it can choose from. Reading under it
+        keeps the rows of the categories it chooses and of every category it
+        cannot choose, and drops the rows of the categories it could have
+        chosen and did not, so that their days or sessions have no label.
+        For example, in a file of ``episode``, ``remission`` and ``well``, a
+        selection that can choose between ``episode`` and ``remission``, and
+        chooses ``episode``, keeps the rows of ``episode`` and ``well``. Not
+        with ``states``. By default, no selection.
+    states : list of str, optional
+        Keep the rows of these categories only, such as ``["episode"]``.
+        Each must be a category the file holds. Not with ``selection``. By
+        default, every category is kept.
     filesystem : pyarrow.fs.FileSystem, optional
-        Required for a ``gs://`` root.
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
     byte_budget : int, optional
-        ``io/budget.BYTE_BUDGET_WARN`` when ``None``.
-    force_full_read : bool
-        Read above the budget.
+        The largest file, in bytes, that is read: a larger one is refused
+        before it is opened, unless ``force_full_read`` is set. The file
+        measured is the label file, or the participants file when ``name``
+        is ``None``. By default, 3 GiB.
+    force_full_read : bool, default False
+        Read the file whatever its size.
 
     Returns
     -------
     Labelling
-        For a value file (``labeling.label_file_kind``): ``kind == "value"``,
-        every row, ``kept_states == ()``, ``selection`` ``None`` and
-        ``labelling_id == labelling_id(label_source_version, ())``.
+        The labelling as read, with these attributes:
+
+        - ``name``: the name given, or ``None``;
+        - ``mode``: ``"span"`` or ``"session"``, read from the file's
+          columns;
+        - ``kind``: ``"state"`` for a file of categories (``label_state``),
+          ``"value"`` for a file of numbers (``label_value``);
+        - ``rows``: a pandas DataFrame of the rows kept. In span mode its
+          columns are ``participant_id``, ``label_start``, ``label_end`` and
+          ``label_state``. In session mode they are ``participant_id`` and
+          ``session_id``, then ``occasion_id`` where the file groups
+          sessions into occasions (an occasion is one assessment of a
+          person: the sessions of one person that one row of the
+          participants file describes, through the sessions table
+          ``wearables/sessions.parquet``, labelled together), then
+          ``label_state``, or ``label_value`` for a file of numbers. The
+          identifiers and
+          ``label_state`` are pandas strings, the two dates
+          ``datetime64[ns]`` at midnight, and ``label_value`` ``float64``.
+          With ``name`` ``None``, the rows of the participants file that
+          carry a label, in the four span-mode columns;
+        - ``kept_states``: the categories whose rows were kept, sorted;
+          ``()`` for a file of numbers;
+        - ``category_order``: the same categories in the order the rows
+          first hold them; ``()`` for a file of numbers;
+        - ``selection``: the name of the selection applied, or ``None``;
+        - ``label_source_version``: the fingerprint of the file as read,
+          before any category was dropped: ``"sha256:"`` followed by 16
+          hexadecimal digits, computed from the identifiers and label
+          columns, with the rows sorted first, so that their order does not
+          change it. It is the value the catalogue records. With ``name``
+          ``None``, it is computed from the identifiers and label columns of
+          the whole participants file;
+        - ``labelling_id``: a fingerprint of the file and the categories
+          kept, in the same form. Two selections of one file that keep
+          different categories give two, and the same categories kept, by a
+          selection or by ``states``, give one. An experiment records it, so
+          that its results say which labelling, and which of its categories,
+          they come from;
+        - ``entry``: the file's catalogue entry, as a dict; ``None`` when
+          the folder has no catalogue, and always with ``name`` ``None``.
 
     Raises
     ------
     FileNotFoundError
-        No such file.
+        If ``labels/<name>.parquet`` does not exist; with ``name`` ``None``,
+        if the folder holds no participants file.
     ValueError
-        Over the byte budget; a file missing from an existing catalogue, whose
-        entry lacks ``label_source_version``, or whose version disagrees with it; a selection the
-        entry does not declare (or cannot resolve); a state not in the file;
-        ``selection`` and ``states`` together; ``selection`` or ``states`` on a
-        value file, or a value file whose entry names state keys; a file that
-        fails ``labeling.assert_label_file``.
-    schema.SchemaError
-        From the participants gate.
+        If ``root`` is a cloud location and no ``filesystem`` is given; if
+        ``selection`` and ``states`` are both given; if ``name`` cannot be
+        a labelling's (a character other than a letter, a digit, ``.``,
+        ``_`` or ``-``, or a name ending in ``.reasons``, ``.pairs`` or
+        ``__other_events``); if the file is larger than ``byte_budget``; if
+        its columns are not exactly one mode's, a file of numbers in span
+        mode included; if the folder has a catalogue that does not list the
+        file, lists it without a fingerprint, or records another one; if
+        ``labels/_CATALOGUE.json`` is not valid JSON, is not a JSON object or
+        has no ``files`` mapping, or the file's entry in it is not an object
+        of keys and values; if, with ``selection``, the entry's selections
+        cannot be read or contradict its control categories
+        (``list_labellings`` says how); if
+        ``selection`` is not one the entry declares, or ``states`` names a
+        category the file does not hold; if ``selection`` or ``states`` is
+        given for a file of numbers, or a file of numbers has an entry that
+        names categories; with ``name`` ``None``, if the participants file
+        cannot be read (``riseup.preprocessing.read_participants``), has no
+        label columns, or labels whole sessions (``label_state`` with
+        ``session_id`` and no dates), which only a label file can do.
+    riseup.preprocessing.SchemaError
+        If the rows fail a check of a label file (Notes); with ``name``
+        ``None``, if the participants file fails its own checks
+        (``riseup.preprocessing.validate_participants_file`` says which). It
+        is a subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.list_labellings``: the label files a folder
+      holds.
+    - ``riseup.preprocessing.write_label_file``: write a label file from
+      Python.
+    - ``riseup.preprocessing.read_participants``: read the participants
+      file, whose ``participant_id`` the rows share.
+
+    Notes
+    -----
+    A label file must pass these checks whenever it is read:
+
+    - it has exactly the columns of one form, in any order: the four
+      span-mode columns, or ``participant_id``, ``session_id`` and
+      ``label_state`` or ``label_value``, with or without ``occasion_id``.
+      A file of numbers is in session mode only;
+    - every row carries its label, since a missing label is no row: a
+      category, which is text and not empty, or a number, which is finite.
+      In span mode a row fills its category and both dates;
+    - in span mode, every date is a date (see below) at midnight, with no
+      time of day; no range ends before it begins; and no two ranges of one
+      participant overlap;
+    - ``participant_id`` is filled on every row, and the identifiers hold
+      only letters, digits, ``.``, ``_`` and ``-``, since they end up in
+      file names. In session mode ``session_id`` is filled too, and no
+      session has two rows;
+    - where the file has ``occasion_id``, every row has one, and the rows of
+      one occasion carry one label.
+
+    The function does not check that the participants and sessions the rows
+    name are in the dataset folder's canonical tables.
+
+    The dates are read leniently where nothing is lost. Dates stored as
+    calendar dates, or as times without a time zone, are converted to
+    ``datetime64[ns]``, and so are dates stored as text when every one is a
+    full calendar date in ISO 8601 without a time zone, such as
+    ``2025-02-18`` or ``20250218``. A date in any other form, such as
+    ``03/04/2025`` or ``2025``, a date with a time zone, or a number such as
+    ``20250218`` stored as an integer, is never read as a date: the file is
+    refused, and the message names the column and up to five rows with
+    their values, counting the first row of values as row 1. A date with a
+    time of day is read, and then refused. The same rule holds
+    for the rows given to ``riseup.preprocessing.write_label_file``, and for
+    a CSV or TSV file given to ``python -m riseup.run.labels --from-file``.
+
+    Without a catalogue, a file is read as it is, and only ``states`` can
+    narrow it. A file put into ``labels/`` by hand is refused while the
+    folder has a catalogue that does not list it:
+    ``python -m riseup.run.labels --from-file`` lists it, with its
+    fingerprint.
+
+    Examples
+    --------
+    The examples use the study demo, a demo dataset of twenty invented
+    people with three label files. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling group --column group --mode session
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling mood_state --column mood_state --mode session
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling symptom_score --column symptom_score --mode session --kind value
+    ```
+
+    The file ``group`` gives each recording session the participant's study
+    group:
+
+    >>> from riseup.preprocessing import read_labelling
+    >>> group = read_labelling("riseup-demo-study", "group")
+    >>> group.mode, group.kind, group.kept_states
+    ('session', 'state', ('case', 'control'))
+    >>> group.rows.head(3)
+      participant_id session_id label_state
+    0       demo-001     ses-01     control
+    1       demo-001     ses-02     control
+    2       demo-001     ses-03     control
+    >>> group.entry["state_descriptions"]
+    {'case': 'Case (synthetic)', 'control': 'Control (synthetic)'}
+
+    A participant has several sessions, so count people on one row each:
+
+    >>> group.rows.drop_duplicates("participant_id")["label_state"].value_counts().sort_index()
+    label_state
+    case       10
+    control    10
+    Name: count, dtype: Int64
+
+    Keep only the sessions labelled ``episode`` in ``mood_state``. The file's
+    fingerprint is the same, and the identity of what was read is not:
+
+    >>> mood = read_labelling("riseup-demo-study", "mood_state")
+    >>> episodes = read_labelling("riseup-demo-study", "mood_state", states=["episode"])
+    >>> mood.kept_states, episodes.kept_states, len(mood.rows), len(episodes.rows)
+    (('episode', 'well'), ('episode',), 112, 13)
+    >>> episodes.label_source_version == mood.label_source_version
+    True
+    >>> episodes.labelling_id == mood.labelling_id
+    False
+
+    The file ``symptom_score`` holds a number per session, so it has no
+    categories to keep:
+
+    >>> score = read_labelling("riseup-demo-study", "symptom_score")
+    >>> score.kind, score.kept_states
+    ('value', ())
+    >>> score.rows.head(3)
+      participant_id session_id  label_value
+    0       demo-001     ses-01          0.0
+    1       demo-001     ses-02          0.0
+    2       demo-001     ses-03          0.0
+    >>> read_labelling("riseup-demo-study", "symptom_score", states=["high"])
+    Traceback (most recent call last):
+    ...
+    ValueError: labels/symptom_score.parquet is a value label file ('label_value', a number per session), so it holds no states to keep: read it without states=
     """
+    root = paths.location(root, filesystem)
     if selection is not None and states is not None:
         raise ValueError("pass a named selection or explicit states, not both")
 
@@ -674,7 +1054,7 @@ def read_labelling(
         catalogue = read_catalogue(root, filesystem=filesystem)
         entry = None
         if catalogue is not None:
-            entry = catalogue["files"].get(f"{name}.parquet")
+            entry = catalogue_entry(catalogue, name)
             if entry is None:
                 raise ValueError(
                     f"{LABELS_DIRNAME}/{name}.parquet is not in {CATALOGUE_FILENAME}: a file the catalogue does "
@@ -707,7 +1087,11 @@ def read_labelling(
 
     present = sorted(rows[schema.LABEL_STATE_COLUMN].unique().tolist())
     if selection is not None:
-        declared = selections_of(entry, present)
+        try:
+            declared = selections_of(entry, present)
+        except ValueError as error:
+            raise ValueError(f"selection {selection!r} cannot be applied: the {CATALOGUE_FILENAME} entry of "
+                             f"{LABELS_DIRNAME}/{name}.parquet cannot be read as it stands: {error}") from None
         if selection not in declared:
             if entry is None:
                 why = "this labelling has no catalogue entry, so no named selections"
@@ -919,6 +1303,30 @@ def check_labelling_name(name: str) -> None:
         )
 
 
+def _assert_entry(name: str, entry: t.Mapping[str, t.Any], *, kind: str) -> None:
+    """Refuse a label file's catalogue entry that could not describe it: the checks both writers make, so
+    :func:`write_label_file` can make them before a byte is written. ``kind`` is the file's (``labeling.LABEL_KINDS``).
+
+    Raises
+    ------
+    ValueError
+        An entry that is not JSON, that carries :data:`OTHER_EVENTS_KEY` (an other-events table's), that names states
+        for a value file, or whose selections :func:`selections_of` cannot read.
+    """
+    try:
+        json.dumps(dict(entry))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"the catalogue entry of {name!r} must be JSON-serialisable: {error}") from None
+    if entry.get(OTHER_EVENTS_KEY) is not None:
+        raise ValueError(f"{name!r} is a labelling: only an other-events table's entry carries {OTHER_EVENTS_KEY!r}")
+    if kind == "value" and (problem := _value_entry_problem(name, entry)):
+        raise ValueError(problem)
+    try:
+        selections_of(entry)
+    except ValueError as error:
+        raise ValueError(f"the catalogue entry of {name!r} declares selections that cannot be read: {error}") from None
+
+
 def write_catalogue(root: paths.StorePath, entries: t.Mapping[str, t.Mapping[str, t.Any]], *, filesystem=None) -> None:
     """Write or update catalogue entries: ``{stem: entry}`` into ``labels/_CATALOGUE.json``.
 
@@ -930,7 +1338,8 @@ def write_catalogue(root: paths.StorePath, entries: t.Mapping[str, t.Mapping[str
     ``label_source_version`` -- required in every entry -- must
     equal the file's own, which is read (priced) to compute it. A value file's
     entry may not carry a key about states (``selections``, ``control_states``,
-    ``<name>_control_states``, ``states``, ``state_descriptions``): it holds none. Every other key
+    ``<name>_control_states``, ``states``, ``state_descriptions``): it holds none; and a state file's
+    selections must be ones :func:`selections_of` can read. Every other key
     is the cohort's description, carried and never interpreted, except the read
     keys ``variant_of``, ``selections`` and ``control_states``
     (the dataset-root contract).
@@ -948,10 +1357,13 @@ def write_catalogue(root: paths.StorePath, entries: t.Mapping[str, t.Mapping[str
     FileNotFoundError
         An entry whose ``labels/<stem>.parquet`` does not exist.
     ValueError
-        A bad stem; an entry that is not JSON, lacks ``label_source_version`` or
+        A bad stem; an entry that is not JSON, declares selections that cannot be read, lacks
+        ``label_source_version`` or
         disagrees with its file (the file changed, or the entry is another
-        file's); a file over the byte budget or failing the gate.
+        file's); a file over the byte budget or failing the gate; a cloud
+        ``root`` without ``filesystem``.
     """
+    root = paths.location(root, filesystem)
     checked: dict[str, dict] = {}
     for stem, entry in entries.items():
         other_events_table = isinstance(stem, str) and stem.endswith(OTHER_EVENTS_SUFFIX)
@@ -985,11 +1397,8 @@ def write_catalogue(root: paths.StorePath, entries: t.Mapping[str, t.Mapping[str
                     f"{LABELS_DIRNAME}/{stem}.parquet is {version}: an entry seals the file as it is")
             checked[stem] = entry
             continue
-        if entry.get(OTHER_EVENTS_KEY) is not None:
-            raise ValueError(f"{stem!r} is a labelling: only an other-events table's entry carries {OTHER_EVENTS_KEY!r}")
         _, version, _, kind = _read_file(root, stem, filesystem=filesystem, byte_budget=None, force_full_read=False)
-        if kind == "value" and (problem := _value_entry_problem(stem, entry)):
-            raise ValueError(problem)
+        _assert_entry(stem, entry, kind=kind)
         if entry["label_source_version"] != version:
             raise ValueError(
                 f"the catalogue entry of {stem!r} records label_source_version {entry['label_source_version']}, "
@@ -1018,13 +1427,16 @@ def read_label_table(path: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
     The format is the file's suffix (:data:`SUPPLIED_FORMATS`). A csv or tsv is
     read as UTF-8 by the participants file's rule
     (``tables/participants.read_text_table``): only ``n/a`` and an empty cell
-    are missing, and the identifiers and the state (:data:`_TEXT_COLUMNS`) are
-    read as text, so a state ``2`` stays the text ``"2"`` rather than a number.
-    The declared types are then restored as the reader restores a parquet
-    file's (:func:`_restore_types`: dates from text or ``date32``, an integer
-    ``label_value`` to ``float64``). Nothing is checked here: the gate is the
-    writer's (:func:`write_label_file`), so a supplied file passes exactly the
-    checks a made one does.
+    are missing, and the identifiers, the state and the span dates
+    (:data:`_READ_AS_TEXT`) are read as text, so a state ``2`` stays the text
+    ``"2"`` rather than a number. The declared types are then restored as the
+    reader restores a parquet file's (:func:`_restore_types`: dates from
+    ``date32``, or from text where every date is a full calendar date in
+    ISO 8601 without a time zone; an integer ``label_value`` to ``float64``).
+    Nothing is checked here: the gate is the writer's (:func:`write_label_file`),
+    so a supplied file passes exactly the checks a made one does, and a date in
+    another form, such as ``03/04/2025``, is refused there with its rows named,
+    counting the first row of values as row 1.
 
     Parameters
     ----------
@@ -1035,8 +1447,9 @@ def read_label_table(path: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
     Raises
     ------
     ValueError
-        A suffix not in :data:`SUPPLIED_FORMATS`.
+        A suffix not in :data:`SUPPLIED_FORMATS`, or a cloud ``path`` without ``filesystem``.
     """
+    path = paths.location(path, filesystem)
     file_name = paths.basename(path)
     fmt = SUPPLIED_FORMATS.get(file_name[file_name.rfind("."):].lower() if "." in file_name else "")
     if fmt is None:
@@ -1051,10 +1464,10 @@ def read_label_table(path: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
             frame = pq.read_table(str(paths.fs_path(path, filesystem)), filesystem=filesystem).to_pandas()
     elif filesystem is None:
         with open(path, encoding="utf-8", newline="") as handle:
-            frame = participants_table.read_text_table(handle, fmt, text_columns=_TEXT_COLUMNS)
+            frame = participants_table.read_text_table(handle, fmt, text_columns=_READ_AS_TEXT)
     else:
         with filesystem.open_input_stream(str(paths.fs_path(path, filesystem))) as handle:
-            frame = participants_table.read_text_table(handle, fmt, text_columns=_TEXT_COLUMNS)
+            frame = participants_table.read_text_table(handle, fmt, text_columns=_READ_AS_TEXT)
     return _restore_types(frame)
 
 
@@ -1070,70 +1483,238 @@ def write_label_file(
     overwrite: bool = False,
     dry_run: bool = False,
 ) -> str:
-    """Write a labelling to ``labels/<name>.parquet`` and seal it in the catalogue.
+    """Write a label file into a dataset folder, and record it in the catalogue.
 
-    The rows are restored as a reader restores them (text from ``object``,
-    dates from ``date32``; columns in the mode's order when the set is the
-    mode's) and gated (``labeling.assert_label_file(rows, mode=mode,
-    name=name)``) before a byte is written. The catalogue entry is then
-    **always** written or updated through
-    :func:`write_catalogue`: ``{**entry, "label_source_version": <computed>}``.
-    With ``entry=None`` an existing entry's description is kept and only its
-    version updated; a new file gets ``{"label_source_version": ...}``.
-    ``dry_run`` makes every check the write makes, the file's existence
-    included, and writes nothing, so a runner's dry run refuses what its run
-    would.
+    A *label file* gives some of a study's participants a label: a category,
+    such as ``case`` or ``episode`` (the file calls it a state), or a number,
+    such as a questionnaire total. It labels dated days (*span mode*) or
+    whole recording sessions (*session mode*), and a study keeps each
+    labelling in a file of its own, ``labels/<name>.parquet`` in its dataset
+    folder.
+
+    This is how a labelling made in Python, by a study's own rules, reaches a
+    dataset folder. The rows are checked before anything is written, by the
+    same checks ``riseup.preprocessing.read_labelling`` makes on a file it
+    reads, and are written as ``labels/<name>.parquet``. The file's entry in
+    the catalogue, ``labels/_CATALOGUE.json``, is then written or updated
+    with the file's fingerprint, which seals it: ``read_labelling`` refuses
+    the file if it is changed afterwards. The command
+    ``python -m riseup.run.labels`` writes label files through this function,
+    from columns of the participants file or from a file the study wrote.
 
     Parameters
     ----------
-    root : Path or str
-        The dataset root, local or ``gs://`` (with ``filesystem``).
+    root : str or pathlib.Path
+        The dataset folder. ``labels/`` is made in it if it does not exist. A
+        cloud location such as ``"gs://bucket/study"`` is accepted when
+        ``filesystem`` is given.
     name : str
-        The labelling's name, the file's stem (``[A-Za-z0-9._-]``).
+        The labelling's name, which becomes the file's name:
+        ``labels/<name>.parquet``. It holds only letters, digits, ``.``,
+        ``_`` and ``-``, and may not end in ``.reasons``, ``.pairs`` or
+        ``__other_events``, which are kept for files that sit beside a label
+        file and are not labellings.
     rows : pandas.DataFrame
-        The label rows of ``mode`` (``labeling.label_file_columns(mode,
-        kind=...)``), their kind read from their columns
-        (``labeling.label_file_kind``): ``label_state`` for a state file,
-        ``label_value`` for a value file (session mode only). In
-        session mode they may carry ``occasion_id``
-        (``labeling.LABEL_FILE_OCCASION_COLUMNS``,
-        ``labeling.LABEL_FILE_VALUE_OCCASION_COLUMNS``), grouping the sessions
-        into occasions.
+        The label rows, with exactly the columns of one form, in any order.
+        In span mode, ``participant_id``, ``label_start``, ``label_end`` and
+        ``label_state``: a row says that the participant carried the category
+        on every day from ``label_start`` to ``label_end``, both included,
+        and two ranges of one participant may not overlap. In session mode,
+        ``participant_id``, ``session_id`` and ``label_state``, or
+        ``label_value`` for a number (a file of numbers is in session mode
+        only), with one row per session; an ``occasion_id`` column may group
+        sessions into occasions, whose rows then carry one label (an
+        occasion is one assessment of a person: the sessions of one person
+        that one row of the participants file describes, through the
+        sessions table ``wearables/sessions.parquet``). ``session_id`` names a
+        recording session as the canonical tables name it. A day or session
+        with no label has no row. The text columns may hold Python strings,
+        and the dates may be ``datetime64`` values, Python dates, or text in
+        ISO 8601 (Notes).
     mode : str
-        ``"span"`` or ``"session"`` (``labeling.LABEL_FILE_MODES``). Required:
-        it decides what every row means.
-    entry : mapping, optional
-        The catalogue entry's description (``family``, ``selections``, ...).
-        It may not carry ``label_source_version``: the writer computes it.
-    one_day_spans : bool
-        Refuse any span longer than one day (``label_start != label_end``): the
-        form an events labelling takes. Span mode only.
+        What a row labels: ``"span"`` for dated days, ``"session"`` for a
+        whole recording session. It has no default, because it decides what
+        every row means, and it must be the mode of the columns given.
+    entry : dict, optional
+        The description kept in the file's catalogue entry, beside the
+        fingerprint, which the function computes and ``entry`` may not
+        carry. It must be convertible to JSON, and it replaces the file's
+        existing entry whole. A key such as ``"description"`` describes the
+        file in words. The keys RISE UP reads include ``selections`` and
+        ``control_states``, with lists named ``<selection>_control_states``,
+        which declare the named selections that ``read_labelling`` applies;
+        ``variant_of``, which names another label file that this one is a
+        variant of; ``events_role``, which marks a file of one-day events
+        for the analysis that reads it in that role; and ``states_role``,
+        which marks a file meant to give each participant a category on
+        every day of their record. A file of numbers takes no key about
+        categories (``states``, ``state_descriptions``, ``selections``,
+        ``control_states`` or a list named ``<selection>_control_states``).
+        No label file takes ``other_events_of``, a key kept for the entry of a
+        file that sits beside a label file.
+        By default (``None``), an existing entry's description is kept and
+        only its fingerprint updated, and a new file's entry holds its
+        fingerprint alone.
+    one_day_spans : bool, default False
+        Refuse any range longer than one day, so that every row's
+        ``label_start`` equals its ``label_end``: for a file of events, each
+        on a single day. Span mode only.
     filesystem : pyarrow.fs.FileSystem, optional
-    overwrite : bool
-        Replace an existing file.
-    dry_run : bool
-        Check, and write nothing: neither the file nor its catalogue entry.
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+    overwrite : bool, default False
+        Replace a label file of the same name. Without it, an existing file
+        is refused.
+    dry_run : bool, default False
+        Make every check a write makes, and write nothing: neither the file
+        nor its catalogue entry. What a dry run accepts, a write accepts.
 
     Returns
     -------
     str
-        The file's ``label_source_version`` (the one it would be sealed with, on a dry run).
+        The file's fingerprint, ``label_source_version``: ``"sha256:"``
+        followed by 16 hexadecimal digits, computed from the identifiers and
+        label columns, with the rows sorted first, so that their order does
+        not change it. On a dry run, the fingerprint the file would be
+        sealed with.
 
     Raises
     ------
-    FileExistsError
-        The file exists and ``overwrite`` is not set (raised last, after every other check).
     ValueError
-        A bad name or mode; rows of no kind, or of both; a value file in span
-        mode; ``entry`` carrying ``label_source_version``, or for a value file a
-        key about states;
-        ``one_day_spans`` with a longer span, or in session mode; a refusal of
-        the gate or of :func:`write_catalogue`.
-    schema.SchemaError
-        From the gate.
+        If ``root`` is a cloud location and no ``filesystem`` is given; if
+        ``name`` cannot be a labelling's; if ``rows`` has neither
+        ``label_state`` nor ``label_value``, or both; if ``mode`` is neither
+        ``"span"`` nor ``"session"``; if the columns are not exactly one
+        form's, or not those of ``mode`` (a file of numbers in span mode
+        included); if ``entry`` carries ``label_source_version`` or
+        ``other_events_of``, cannot be converted to JSON, declares selections
+        that cannot be read or that contradict its control categories
+        (``riseup.preprocessing.list_labellings`` says how), or for a file of
+        numbers names categories; if ``one_day_spans`` is set in session mode,
+        or a range is longer than one day; or if the folder's catalogue cannot
+        be read. Every refusal, of this type or another, comes before anything
+        is written.
+    riseup.preprocessing.SchemaError
+        If the rows fail a check of a label file: a row with no label; a
+        category that is not text, such as a number, or is empty; a date
+        that is not one, or that has a time of day; a range that ends before
+        it begins, or two ranges of one participant that overlap; an
+        identifier that is missing or holds a character other than a letter,
+        a digit, ``.``, ``_`` or ``-``; a session with two rows; a number
+        that is not finite; an occasion whose rows carry two labels. It is a
+        subclass of ``ValueError``.
+    FileExistsError
+        If ``labels/<name>.parquet`` exists and ``overwrite`` is not set.
+        Raised after the checks of the name, the rows, ``entry`` and the
+        catalogue, so that a dry run finds their problems first.
+    riseup.preprocessing.OverBudget
+        If the file would be larger than 3 GiB, the most RISE UP reads at once
+        without being asked to. It is a subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_labelling``: read a label file back, and
+      check it.
+    - ``riseup.preprocessing.list_labellings``: the label files a folder
+      holds.
+    - ``riseup.preprocessing.read_participants``: read the participants
+      file, from which label rows are often built.
+
+    Notes
+    -----
+    The rows are prepared as ``read_labelling`` prepares a file it reads,
+    and nothing else is changed: the columns are put in the form's order,
+    text held as Python strings becomes pandas strings, a number given as an
+    integer becomes a float where nothing is lost, and the dates are read
+    leniently where nothing is lost. Dates given as ``datetime64``
+    values or Python dates are kept, and so are dates given as text when
+    every one is a full calendar date in ISO 8601 without a time zone, such
+    as ``2025-02-18`` or ``20250218``. A date in any other form, such as
+    ``03/04/2025`` or ``2025``, a date with a time zone, or a number, is
+    never read as a date: the rows are refused, and the message names the
+    column and up to five rows with their values, counting the first row of
+    values as row 1.
+
+    The function does not check that the participants and sessions the rows
+    name are in the dataset folder's canonical tables.
+
+    If ``labels/`` already holds label files that no catalogue lists (put
+    there by hand), the first file written with this function creates the
+    catalogue, and ``read_labelling`` then refuses those files until the
+    catalogue lists them: ``python -m riseup.run.labels --from-file`` lists
+    one.
+
+    Examples
+    --------
+    The examples write into ``my-write_label_file``, a copy of the study
+    demo, a demo dataset of twenty invented people. Make the study demo
+    first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    Its participants file has one row per recording session, dated on the
+    session's last day, with the participant's mood on that day. Label each
+    of those days with it, one day per row:
+
+    >>> import shutil
+    >>> import pandas as pd
+    >>> from riseup.preprocessing import read_labelling, read_participants, write_label_file
+    >>> folder = shutil.copytree("riseup-demo-study", "my-write_label_file")
+    >>> participants = read_participants(folder)
+    >>> rows = pd.DataFrame({
+    ...     "participant_id": participants["participant_id"],
+    ...     "label_start": participants["timestamp"],
+    ...     "label_end": participants["timestamp"],
+    ...     "label_state": participants["mood_state"],
+    ... })
+    >>> write_label_file(folder, "mood_on_the_day", rows, mode="span",
+    ...                  entry={"description": "Mood on the last day of each recording session"})
+    'sha256:…'
+    >>> mood = read_labelling(folder, "mood_on_the_day")
+    >>> mood.rows.head(3)
+      participant_id label_start  label_end label_state
+    0       demo-001  2025-02-09 2025-02-09        well
+    1       demo-001  2025-03-09 2025-03-09        well
+    2       demo-001  2025-04-06 2025-04-06        well
+    >>> mood.entry["description"]
+    'Mood on the last day of each recording session'
+
+    The name is taken now, so a second write is refused:
+
+    >>> write_label_file(folder, "mood_on_the_day", rows, mode="span")
+    Traceback (most recent call last):
+    ...
+    FileExistsError: labels/mood_on_the_day.parquet exists: pass overwrite=True to replace it
+
+    Rows typed by hand may write their dates as text, in ISO 8601. A dry run
+    checks them and writes nothing; a date with slashes is refused, and its
+    row named:
+
+    >>> by_hand = pd.DataFrame({
+    ...     "participant_id": ["demo-001", "demo-001"],
+    ...     "label_start": ["2025-02-03", "03/04/2025"],
+    ...     "label_end": ["2025-02-09", "2025-04-06"],
+    ...     "label_state": ["well", "well"],
+    ... })
+    >>> write_label_file(folder, "by_hand", by_hand, mode="span", dry_run=True)
+    Traceback (most recent call last):
+    ...
+    riseup.preprocessing.schema.SchemaError: label file 'by_hand': 'label_start' holds a value that is not a calendar date in ISO 8601 without a time zone on 1 row(s): row 2 ('03/04/2025'), counting the first row of values as row 1. …
+    >>> by_hand.loc[1, "label_start"] = "2025-03-04"
+    >>> write_label_file(folder, "by_hand", by_hand, mode="span", dry_run=True)
+    'sha256:…'
+
+    The examples made the folder ``my-write_label_file``: delete it before
+    you run them again, since ``shutil.copytree`` refuses a folder that
+    exists.
     """
+    # Every refusal is made before a byte is written, write_catalogue's own included, so a dry run and the write it
+    # stands for agree, and no label file is left without its entry.
     import io as _io
 
+    root = paths.location(root, filesystem)
     check_labelling_name(name)
     try:
         kind = labeling.label_file_kind(rows)
@@ -1157,24 +1738,25 @@ def write_label_file(
                 "every span be one day (label_start == label_end), the form of an events labelling")
     path = paths.join(root, LABELS_DIRNAME, f"{name}.parquet")
     version = labeling.label_source_version(frame)
+    catalogue = read_catalogue(root, filesystem=filesystem)  # refused here where the entry could not be added to it
     if entry is None:
-        catalogue = read_catalogue(root, filesystem=filesystem)
-        previous = (catalogue or {"files": {}})["files"].get(f"{name}.parquet") or {}
+        previous = catalogue_entry(catalogue, name) or {}
         description = {k: v for k, v in previous.items() if k != "label_source_version"}
     else:
         description = dict(entry)
-    if kind == "value" and (problem := _value_entry_problem(name, description)):
-        raise ValueError(problem)  # before a byte is written, as write_catalogue would refuse it after
-    try:
-        json.dumps(description)
-    except (TypeError, ValueError) as error:  # write_catalogue's refusal, made before a byte is written
-        raise ValueError(f"the catalogue entry of {name!r} must be JSON-serialisable: {error}") from None
+    _assert_entry(name, description, kind=kind)
     if paths.exists(path, filesystem) and not overwrite:
         raise FileExistsError(f"{LABELS_DIRNAME}/{name}.parquet exists: pass overwrite=True to replace it")
-    if dry_run:
-        return version
     buffer = _io.BytesIO()
     frame.to_parquet(buffer, index=False)
+    size = buffer.getbuffer().nbytes
+    if size > budget.BYTE_BUDGET_WARN:  # write_catalogue reads the file back, within the default budget
+        raise budget.OverBudget(
+            f"label file {name!r} would be {budget.human(size)}, above the byte budget of "
+            f"{budget.human(budget.BYTE_BUDGET_WARN)}, which a label file is read within: write it as several smaller "
+            "labellings")
+    if dry_run:
+        return version
     paths.write_bytes(path, buffer.getvalue(), filesystem)
     write_catalogue(root, {name: {**description, "label_source_version": version}}, filesystem=filesystem)
     return version

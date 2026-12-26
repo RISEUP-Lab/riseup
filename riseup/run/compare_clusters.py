@@ -1,55 +1,69 @@
-"""Compare a recorded clustering with a label file chosen afterwards, and keep the result.
+"""Compare a finished clustering with a label file chosen afterwards.
 
-    python -m riseup.run.compare_clusters --data-root <root> --experiment-id ex-<16 hex> \\
-        --labelling <name> --sampling {case-control,population,column} \\
-        [--sampling-column COL --sampling-value V [--sampling-value V ...]] [--reference-category CAT]
+A clustering of everyone reads no label file when it runs. This command reads
+the clusters it recorded beside any label file of categories in the dataset
+folder, trains nothing, and keeps the comparison as a record of its own under
+analysis/. The clustering's own record does not change.
 
-A clustering of everyone reads no label file when it runs, so it never says how
-anyone was chosen. This reads its clusters, as its record scored them, against
-any label file of categories on the root, refitting nothing
-(``riseup.experiments.cluster_comparisons``), and asks how **that file's**
-people were chosen (``--sampling``):
+--sampling says how the label file's people were chosen, which decides what
+the comparison can read:
 
-- ``case-control``: by category. AMI and ARI depend on the mix of categories, so
-  they are not read; each category's distribution over the clusters and each
-  cluster's odds ratio against a reference category (``--reference-category``,
-  by default the first in the file's order) are, with their intervals;
-- ``population``: drawn from the population; AMI and ARI are read on everyone
-  read, with their people-resampling intervals;
-- ``column``: the people a column of the clustering's split marks
-  (``--sampling-column``, one ``--sampling-value`` per value, read as the
-  column's type); AMI and ARI are read on them.
+  case-control  by their category: how each category spreads over the
+                clusters, and odds ratios against a reference category
+  population    drawn from the population: AMI and ARI, two scores of
+                agreement, over everyone read
+  column        only the people a column of the clustering's split marks were
+                drawn from the population: AMI and ARI over them
 
-The comparison is its own record, ``<data-root>/analysis/cc-<16 hex>/record.json``
-(``analysis.io.results``): it names the clustering, the label file and its
-version, the answer, and holds every model's reading. It chooses nothing, and
-nothing in the experiment's own record or under ``runs/`` changes. The same
-comparison asked again exits 3 (``--overwrite`` writes it again); a label file
-rewritten since is another comparison. Two launches of one comparison at once
-write the same record, the later one standing.
-
-Examples
---------
-
-    # What would be compared, who would be read, what it would cost; writes nothing.
-    python -m riseup.run.compare_clusters --data-root data/my_study --experiment-id ex-0123456789abcdef \\
-        --labelling diagnosis --sampling case-control --dry-run
-
-    # The people a split column marks as drawn from the population.
-    python -m riseup.run.compare_clusters --data-root data/my_study --experiment-id ex-0123456789abcdef \\
-        --labelling sex --sampling column --sampling-column recruited --sampling-value community
-
-Exit codes: 0 written (or a dry run, a recorded comparison's included), 1
-refused (one line on stderr starting ``REFUSED: ``), 2 bad arguments or over
-the byte budget, 3 already recorded (``--overwrite`` writes it again), 143
-stopped.
-
-What it writes
---------------
-One record under ``<data-root>/analysis/``: exact counts of people, aggregates
-over individual-level data, never exported as they are (the researcher floors
-them at export, as every ``analysis/`` record).
+No score is printed: read them on the dashboard's Results tab, or in Python
+with riseup.experiments.read_cluster_comparison. The same comparison asked
+again exits 3, and --overwrite writes it again.
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Compare a recorded clustering with a label file chosen afterwards, and keep the result.
+#
+#     python -m riseup.run.compare_clusters --data-root <root> --experiment-id ex-<16 hex> \
+#         --labelling <name> --sampling {case-control,population,column} \
+#         [--sampling-column COL --sampling-value V [--sampling-value V ...]] [--reference-category CAT]
+#
+# A clustering of everyone reads no label file when it runs, so it never says how
+# anyone was chosen. This reads its clusters, as its record scored them, against
+# any label file of categories on the root, refitting nothing
+# (``riseup.experiments.cluster_comparisons``), and asks how **that file's**
+# people were chosen (``--sampling``):
+#
+# - ``case-control``: by category. AMI and ARI depend on the mix of categories, so
+#   they are not read; each category's distribution over the clusters and each
+#   cluster's odds ratio against a reference category (``--reference-category``,
+#   by default the first in the file's order) are, with their intervals;
+# - ``population``: drawn from the population; AMI and ARI are read on everyone
+#   read, with their people-resampling intervals;
+# - ``column``: the people a column of the clustering's split marks
+#   (``--sampling-column``, one ``--sampling-value`` per value, read as the
+#   column's type); AMI and ARI are read on them.
+#
+# The comparison is its own record, ``<data-root>/analysis/cc-<16 hex>/record.json``
+# (``analysis.io.results``): it names the clustering, the label file and its
+# version, the answer, and holds every model's reading. It chooses nothing, and
+# nothing in the experiment's own record or under ``runs/`` changes. The same
+# comparison asked again exits 3 (``--overwrite`` writes it again); a label file
+# rewritten since is another comparison. Of two launches of one comparison at
+# once, the one that comes to write second finds the record written and exits 3
+# too; only two writing at the same instant both write it, the same record of the
+# same question.
+#
+# Exit codes: 0 written (or a dry run, a recorded comparison's included), 1
+# refused (one line on stderr starting ``REFUSED: ``), 2 bad arguments or over
+# the byte budget, 3 already recorded (``--overwrite`` writes it again), 143
+# stopped.
+#
+# What it writes
+# --------------
+# One record under ``<data-root>/analysis/``: exact counts of people, aggregates
+# over individual-level data, never exported as they are (the researcher floors
+# them at export, as every ``analysis/`` record).
 
 from __future__ import annotations
 
@@ -108,8 +122,11 @@ def run(args: argparse.Namespace) -> int:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
         _traceback(args)
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
     try:
         planned = cluster_comparisons.plan_cluster_comparison(
             root, args.experiment_id, args.labelling, sampling=args.sampling, sampling_column=args.sampling_column,
@@ -154,12 +171,10 @@ def run(args: argparse.Namespace) -> int:
 #: What ``--help`` ends with: usage examples, printed line for line (``_entry.ExamplesHelpFormatter``).
 HELP_EXAMPLES: str = """examples:
   # What would be compared, who would be read, what it would cost; writes nothing.
-  python -m riseup.run.compare_clusters --data-root data/my_study --experiment-id ex-0123456789abcdef \\
-      --labelling diagnosis --sampling case-control --dry-run
+  python -m riseup.run.compare_clusters --data-root my-study --experiment-id ex-0123456789abcdef --labelling diagnosis --sampling case-control --dry-run
 
   # The same comparison, recorded.
-  python -m riseup.run.compare_clusters --data-root data/my_study --experiment-id ex-0123456789abcdef \\
-      --labelling diagnosis --sampling case-control"""
+  python -m riseup.run.compare_clusters --data-root my-study --experiment-id ex-0123456789abcdef --labelling diagnosis --sampling case-control"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -167,28 +182,29 @@ def build_parser() -> argparse.ArgumentParser:
     from riseup.preprocessing.io import budget
     from riseup.run import _entry
 
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=HELP_EXAMPLES,
+    parser = argparse.ArgumentParser(description=_entry.help_description(__doc__, "compare_clusters"),
+                                     epilog=HELP_EXAMPLES,
                                      formatter_class=_entry.ExamplesHelpFormatter)
-    store = parser.add_argument_group("store")
+    store = parser.add_argument_group("the dataset folder")
     store.add_argument("--data-root", required=True, type=_entry.dataset_root,
-                       help="The root the clustering was recorded on, which holds the label file. A local path or a "
-                            "gs:// URI.")
+                       help="The dataset folder the clustering was recorded on, which holds the label file: a local "
+                            "path or a gs:// address.")
     what = parser.add_argument_group("what is compared")
     what.add_argument("--experiment-id", required=True, metavar="ex-<16 hex>",
-                      help="The clustering experiment, as its record names it.")
+                      help="The clustering experiment, by the id its record bears.")
     what.add_argument("--labelling", required=True, metavar="NAME",
-                      help="The label file of categories to compare its clusters with (labels/<NAME>.parquet); not the "
-                           "clustering's own labelling.")
+                      help="The label file of categories to compare its clusters with, labels/NAME.parquet; not the "
+                           "clustering's own label file.")
     sampled = parser.add_argument_group("how the label file's people were chosen")
     cluster_comparisons.add_sampling_arguments(sampled)
     sampled.add_argument("--reference-category", default=None, metavar="CATEGORY",
                          help="With --sampling case-control: the category every other is compared with in the odds "
-                              "ratios; the first in the file's order that someone read holds, when not given.")
-    operations = parser.add_argument_group("run")
+                              "ratios (default: the first in the file's order that someone read holds).")
+    operations = parser.add_argument_group("running")
     operations.add_argument("--overwrite", action="store_true",
                             help="Write a comparison already recorded again instead of refusing (exit 3).")
     operations.add_argument("--dry-run", action="store_true",
-                            help="Check everything, count the people, price the reads; write nothing.")
+                            help="Check everything, count the people and say how much would be read; write nothing.")
     operations.add_argument("--debug", action="store_true", help="Print the traceback of an error beside its message.")
     budget.add_budget_arguments(operations)
     return parser

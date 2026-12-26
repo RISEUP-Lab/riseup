@@ -17,6 +17,7 @@ import pandas as pd
 import pytest
 
 from riseup.preprocessing import schema
+from riseup.preprocessing.io import canonical
 from riseup.preprocessing.tables import participants as participants_table
 from riseup.viz import figures
 from riseup.viz.views import cohort
@@ -146,6 +147,16 @@ def test_the_sources_name_each_file_by_its_version_relative_to_the_root(outcome_
     assert str(outcome_root) not in json.dumps(sources)
     assert sources["label_files"][f.name]["label_source_version"].startswith("sha256:")
     assert "store_build_id" in sources
+
+
+def test_the_tables_are_named_by_their_complete_build_and_an_unfinished_one_is_unknown(tmp_path):
+    """While a build is unfinished the tables on disk are no finished build's, so the export names none
+    (``canonical.complete_build_id``), as a model reading the tables would."""
+    root = fx.write_root(tmp_path / "root")
+    build = canonical.start_build(root, command="test", overwrite=True)
+    assert export.sources_record(root)["store_build_id"] is None
+    canonical.finish_build(root, build)
+    assert export.sources_record(root)["store_build_id"] == build
 
 
 def test_the_filter_is_recorded_as_plain_json():

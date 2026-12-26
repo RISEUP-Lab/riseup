@@ -73,8 +73,15 @@ def test_a_stop_file_runs_the_sigterm_handler_and_the_marker_goes(tmp_path):
 
 
 def test_ctrl_c_still_interrupts_a_run_that_listens_for_a_stop_file(tmp_path):
+    """A Ctrl-C reaches the handler the listener replaced: Python's own, which raises ``KeyboardInterrupt``.
+
+    The child is given Python's own handler first. A process started with SIGINT ignored (a shell's ``&`` job,
+    ``nohup``) passes it on, Python keeps it at start, and the listener rightly honours it, so a test started that
+    way would otherwise see no interrupt. Where SIGINT is not ignored, Python installs this very handler at start.
+    """
     script = textwrap.dedent("""
         import signal, sys
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         from riseup.preprocessing.io import processes
         processes.listen_for_stop(sys.argv[1])
         try:

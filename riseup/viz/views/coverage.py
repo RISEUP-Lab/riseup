@@ -66,7 +66,7 @@ def summary_words(cov: "Coverage") -> str:
 
     A recording with no named sessions (All of Us) says nothing about sessions.
     """
-    day = pd.Timedelta(days=1)
+    day = pd.Timedelta(1, "D")
     span = (cov.days["date"].max() + day - cov.days["date"].min()).days
     n_sessions = int(cov.sessions["session_id"].astype("string").fillna("").ne("").sum())
     parts = [f"{plural(len(cov.days), 'recorded day')} over {plural(span, 'calendar day')}"]

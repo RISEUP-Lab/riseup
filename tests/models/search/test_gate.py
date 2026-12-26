@@ -66,6 +66,13 @@ def _raw(*, rungs=None, selection=None, report=("auroc", "brier"), policy=None, 
     }
 
 
+def _apply(*, report=("auroc",)) -> dict:
+    """An ``apply`` spec: its rung a kept model's reference, no selection and no threshold policy (the loader
+    refuses one under ``apply``); the reference is resolved at planning, after the checks pinned here."""
+    raw = {k: v for k, v in _raw(report=report).items() if k != "selection"}
+    return {**raw, "protocol": "apply", "rungs": {"boost": {"kept": "ex-0123456789abcdef/boost"}}}
+
+
 def _svc_search(parameters: dict, **extra) -> dict:
     return {**copy.deepcopy(SVC), "search": {"method": "grid", "seed": 0, "parameters": parameters, **extra}}
 
@@ -108,6 +115,13 @@ REFUSED = [
     ("goal-against-a-falling-metric", _raw(selection={**_root.SELECTION, "metric": "brier", "goal": "maximize"}),
      [r"goal", r"brier", r"minimi[sz]e"]),
     ("goal-unknown", _raw(selection={**_root.SELECTION, "goal": "upwards"}), [r"goal", r"upwards"]),
+    # What analysis would refuse after the rounds are fitted, refused before (its one definition of each rule).
+    ("threshold-metric-without-a-policy", _raw(report=("auroc", "recall")), [r"recall", r"threshold_policy"]),
+    ("accuracy-without-balanced-accuracy", _raw(report=("auroc", "accuracy"), policy=FIXED),
+     [r"\baccuracy\b", r"balanced_accuracy"]),
+    ("a-metric-named-twice", _raw(report=("auroc", "brier", "auroc")), [r"auroc", r"twice"]),
+    ("threshold-metric-under-apply", _apply(report=("auroc", "recall")),
+     [r"recall", r"\bapply\b", r"threshold polic"]),
 ]
 
 #: Refusals of scikit-learn's own validation: (id, the rung, a pattern per name the reason must give).
@@ -202,15 +216,15 @@ def test_a_model_not_declared_for_the_task_kind_is_refused_at_load(logreg_multic
 
 @pytest.mark.parametrize("metric", ["accuracy", "balanced_accuracy"])
 def test_an_argmax_metric_is_refused_as_the_target_of_a_multiclass_task(metric):
-    """A multiclass target reads scores (``auroc_ovr_macro``, ``log_loss``), never the most probable class."""
-    raw = _raw(task=MULTICLASS_TASK, selection={**_root.SELECTION, "metric": metric},
-               report=("auroc_ovr_macro", metric))
+    """A multiclass target reads scores (``auroc_ovr_macro``, ``log_loss``), never the most probable class.
+    The report names both argmax metrics, as accuracy is never reported without balanced accuracy."""
+    report = ("auroc_ovr_macro", "accuracy", "balanced_accuracy")
+    raw = _raw(task=MULTICLASS_TASK, selection={**_root.SELECTION, "metric": metric}, report=report)
     with pytest.raises(experiments.SpecRefused) as refused:
         experiments.load(raw)
-    _assert_names(str(refused.value), [rf"\b{metric}\b"])
+    _assert_names(str(refused.value), [rf"\b{metric}\b", r"target|select"])
     for target in ("auroc_ovr_macro", "log_loss"):
-        experiments.load(_raw(task=MULTICLASS_TASK, selection={**_root.SELECTION, "metric": target},
-                              report=("auroc_ovr_macro", metric)))
+        experiments.load(_raw(task=MULTICLASS_TASK, selection={**_root.SELECTION, "metric": target}, report=report))
 
 
 @pytest.mark.parametrize("selection, report, policy", [
@@ -331,13 +345,58 @@ def test_a_generic_rung_is_built_with_no_choice_left_inside_its_fit():
 
     hgb = table_models.sklearn_estimator(estimator="sklearn.ensemble.HistGradientBoostingClassifier")
     assert hgb.params["estimator_params"] == {"early_stopping": False}
-    # Where early_stopping exists, n_iter_no_change watches the training loss: not a choice, allowed.
+    # Where early_stopping exists, n_iter_no_change watches the training loss: the optimiser's convergence test, which
+    # compares no candidates, so it is allowed (by default too); the internal validation split is what is refused.
     sgd = table_models.sklearn_estimator(estimator="sklearn.linear_model.SGDClassifier",
                                          estimator_params={"loss": "log_loss", "n_iter_no_change": 3})
     assert sgd.params["estimator_params"] == {"loss": "log_loss", "n_iter_no_change": 3, "early_stopping": False}
     assert table_models.sklearn_estimator(estimator="sklearn.svm.SVC").params["estimator_params"] == {}
     with pytest.raises(ValueError, match="RidgeCV chooses a setting by its own cross-validation"):
         table_models.sklearn_regressor_estimator(estimator="sklearn.linear_model.RidgeCV")
+    assert table_models.sklearn_estimator(estimator="sklearn.linear_model.SGDClassifier").params[
+        "estimator_params"] == {"early_stopping": False}
+    # A criterion computed on the fit data chooses too: LassoLarsIC's alpha by AIC or BIC is refused, with what to name
+    with pytest.raises(ValueError, match=r"LassoLarsIC chooses its penalty \(alpha\) by AIC or BIC computed on the "
+                                         r"data it is fitted on, and only task_select chooses: name "
+                                         r"sklearn.linear_model.LassoLars, with a search over alpha"):
+        table_models.sklearn_regressor_estimator(estimator="sklearn.linear_model.LassoLarsIC")
+    # ... and so does the marginal likelihood (empirical Bayes): two classes with no off switch, ...
+    for name in ("BayesianRidge", "ARDRegression"):
+        with pytest.raises(ValueError, match=rf"{name} chooses .* by maximising the marginal likelihood of the data it "
+                                             r"is fitted on, and only task_select chooses: name "
+                                             r"sklearn.linear_model.Ridge, with a search over alpha"):
+            table_models.sklearn_regressor_estimator(estimator=f"sklearn.linear_model.{name}")
+    # ... and the Gaussian process regressor's kernel optimiser, unless optimizer=None keeps the default kernel fixed.
+    estimator = "sklearn.gaussian_process.GaussianProcessRegressor"
+    for refused in ({}, {"optimizer": "fmin_l_bfgs_b"}):
+        with pytest.raises(ValueError, match=r"chooses its default kernel's hyperparameters .* give optimizer=None"):
+            table_models.sklearn_regressor_estimator(estimator=estimator, estimator_params=refused)
+    assert table_models.sklearn_regressor_estimator(estimator=estimator, estimator_params={"optimizer": None}).params[
+        "estimator_params"] == {"optimizer": None}
+    # ... and the classifier's, only when it is given a kernel (a spec file cannot give one; a mapping can).
+    from sklearn.gaussian_process.kernels import RBF
+
+    estimator = "sklearn.gaussian_process.GaussianProcessClassifier"
+    with pytest.raises(ValueError, match=r"chooses the hyperparameters of the kernel it is given .* optimizer=None"):
+        table_models.sklearn_estimator(estimator=estimator, estimator_params={"kernel": RBF()})
+    assert table_models.sklearn_estimator(estimator=estimator, estimator_params={"kernel": RBF(), "optimizer": None})
+    assert set(table_models.CHOICES_ON_FIT_DATA) == {"LassoLarsIC", "BayesianRidge", "ARDRegression",
+                                                     "GaussianProcessRegressor", "GaussianProcessClassifier"}
+
+
+def test_the_gaussian_process_classifier_has_nothing_to_choose_and_the_regressor_has():
+    """Why the classifier is refused only when given a kernel: its default kernel's hyperparameters are fixed, so its
+    optimiser moves nothing; the regressor's default kernel has two free ones. A scikit-learn that frees the
+    classifier's would fail here, and the classifier would be refused with its defaults."""
+    import numpy as np
+    from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
+
+    from riseup.models.tabular import models as table_models
+
+    X = np.random.default_rng(0).normal(size=(30, 3))
+    assert GaussianProcessClassifier().fit(X, (X[:, 0] > 0).astype(int)).kernel_.n_dims == 0
+    assert GaussianProcessRegressor().fit(X, X[:, 0]).kernel_.n_dims == 2
+    assert table_models.sklearn_estimator(estimator="sklearn.gaussian_process.GaussianProcessClassifier")
     with pytest.raises(ValueError, match="early_stopping=True"):
         table_models.sklearn_regressor_estimator(estimator="sklearn.neural_network.MLPRegressor",
                                                  estimator_params={"early_stopping": True})

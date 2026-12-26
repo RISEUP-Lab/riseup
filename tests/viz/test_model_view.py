@@ -7,6 +7,7 @@ import pathlib
 import sys
 
 import pandas as pd
+import pytest
 
 from riseup.preprocessing.io import processes
 from riseup.run import labels as labels_runner
@@ -154,6 +155,25 @@ def test_splits_are_listed_with_their_parts_subsets_and_how_they_were_made(tmp_p
     assert summary.how == ("drawn by RISE UP: 3 folds, the three sets made from whole folds, balanced on z, "
                            "seed 0") and summary.recorded
     assert len(summary.assignment_hash) == 16
+
+
+def test_a_split_whose_file_has_no_pretrain_set_is_listed_with_everyone_held_out(tmp_path):
+    """A study's own frozen file without the column: read through the gate as everyone in pretrain_held_out."""
+    from riseup.preprocessing.outcomes import split_files, splits
+
+    root = _root(tmp_path)
+    people = pd.read_parquet(root / "participants.parquet")["participant_id"].astype(str).tolist()
+    frame = pd.DataFrame({"participant_id": people, "task_fold": [i % 3 for i in range(len(people))]})
+    (root / "splits").mkdir()
+    frame.to_parquet(root / "splits" / "theirs.parquet", index=False)
+    record = {"split": "theirs", "file": "splits/theirs.parquet",
+              "assignment_hash": splits.assignment_hash({splits.PRETRAIN_HELD_OUT: sorted(people)}),
+              "provenance": {"strategy": "supplied", "source": "theirs.parquet"}}
+    (root / "splits" / split_files.frozen_record_file("theirs")).write_text(json.dumps(record), encoding="utf-8",
+                                                                          newline="\n")
+    (summary,) = mv.split_summaries(root)
+    assert summary.problem is None and summary.sets == {splits.PRETRAIN_HELD_OUT: 12}
+    assert summary.parts == {0: 4, 1: 4, 2: 4} and summary.assignment_hash == record["assignment_hash"]
 
 
 def test_the_commands_are_those_the_runners_parse(monkeypatch):
@@ -420,14 +440,6 @@ def test_a_new_label_files_form_says_what_it_still_needs_in_its_own_words():
     assert mv.new_label_file_needs(["a name", "the ranges"]) == "The new label file still needs: a name, the ranges."
 
 
-def _slug(heading: str) -> str:
-    """A heading's anchor as the docs build makes it (Python-Markdown's toc slugify)."""
-    import re
-
-    text = re.sub(r"[^\w\s-]", "", heading).strip().lower()
-    return re.sub(r"[-\s]+", "-", text)
-
-
 def test_the_own_split_file_words_say_the_pre_training_parts_are_not_the_training_set():
     """A study designed here reads the ``pretrain_held_out`` people alone, and
     ``pretrain_fit`` and ``pretrain_select`` are self-supervised pre-training's (``models.pretrain.TRAINED_SPLITS``),
@@ -437,10 +449,11 @@ def test_the_own_split_file_words_say_the_pre_training_parts_are_not_the_trainin
 
     fit, select, held_out = splits.PRETRAIN_SETS
     bullets = mv.OWN_SPLIT_FILE_WORDS.split("\n- ")
-    split_bullet = next(b for b in bullets if b.startswith(f"`{splits.PRETRAIN_SET_COLUMN}`:"))
+    split_bullet = next(b for b in bullets if b.startswith(f"`{splits.PRETRAIN_SET_COLUMN}` (optional):"))
     assert split_bullet == (
-        f"`{splits.PRETRAIN_SET_COLUMN}`: who a study may use. Write `{held_out}` for every person a study designed "
-        f"here may use; for most studies, that is everyone. The other two values, `{fit}` and `{select}`, set a "
+        f"`{splits.PRETRAIN_SET_COLUMN}` (optional): who a study may use. Write `{held_out}` for every person a "
+        "study designed here may use; for most studies, that is everyone, and a file without this column says just "
+        f"that. The other two values, `{fit}` and `{select}`, set a "
         "person aside for a separate step, run before any study and not from this page: a person given either is "
         "left out of every study designed here, and is **not** in the training set below. Leave the cell empty "
         "(`n/a`) for a person in none of the three, who is left out too;")
@@ -483,10 +496,10 @@ def test_the_explanations_picker_names_each_set_in_the_glossarys_words():
 
 def test_the_own_file_words_name_the_contracts_columns_and_link_sections_that_exist():
     """What the page says a label file or a split file of the user's own holds is the contract's own columns, and
-    each links a docs section that exists."""
+    each links a section of the documentation site that exists."""
     from riseup.preprocessing import labeling
     from riseup.preprocessing.outcomes import splits
-    from riseup.viz import docs
+    from tests._docs_site import check_link
 
     for columns in (labeling.LABEL_FILE_COLUMNS, labeling.LABEL_FILE_SESSION_COLUMNS,
                     labeling.LABEL_FILE_VALUE_SESSION_COLUMNS, labeling.LABEL_FILE_OCCASION_COLUMNS):
@@ -500,15 +513,8 @@ def test_the_own_file_words_name_the_contracts_columns_and_link_sections_that_ex
                  *splits.TASK_SETS):
         assert f"`{word}`" in mv.OWN_SPLIT_FILE_WORDS, word
     assert "\u2014" not in mv.OWN_LABEL_FILE_WORDS + mv.OWN_SPLIT_FILE_WORDS + mv.UNCATALOGUED_WORDS
-    from tests._requires import require_path
-
-    require_path("docs", what="the docs pages")
-    root = pathlib.Path(__file__).resolve().parents[2] / "docs"
     for link in (mv.LABEL_FILES_PAGE, mv.OWN_SPLIT_PAGE):
-        page, anchor = docs.split_anchor(link)
-        headings = {_slug(line.lstrip("#").strip().replace("`", ""))
-                    for line in (root / page).read_text(encoding="utf-8").splitlines() if line.startswith("#")}
-        assert anchor in headings, link
+        check_link(link)
 
 
 def test_the_night_measures_a_root_holds_no_value_of_are_measured_on_its_table(tmp_path):
@@ -522,3 +528,45 @@ def test_the_night_measures_a_root_holds_no_value_of_are_measured_on_its_table(t
     nights.to_parquet(intervals, index=False)
     assert mv.night_columns_without_values(root) == ("sleep_latency", "prv_sdnn_mean")
     assert mv.night_columns_without_values(fx.write_root(tmp_path / "bare", with_store=False)) == ()
+
+
+@pytest.mark.parametrize("provenance, words", [
+    ({"strategy": "hash", "seed": 3, "n_folds": 5}, "drawn by RISE UP: 5 folds, seed 3"),
+    ({"strategy": "hash"}, "drawn by RISE UP: seed ?"),
+    ({"strategy": "supplied", "source": "theirs.tsv"}, "supplied by the study (theirs.tsv)"),
+    ({"strategy": "by clinic", "seed": 3, "n_folds": 5, "balanced_on": [{"column": "group"}]},
+     'drawn by the study ("by clinic"): 5 folds, balanced on group, seed 3'),
+    ({"strategy": "by clinic"}, 'drawn by the study ("by clinic")'),
+    ({"n_folds": 4}, "drawn by the study: 4 folds"),
+    ({}, "saved before RISE UP recorded how"),
+])
+def test_only_a_split_rise_up_drew_is_said_to_be_drawn_by_it(provenance, words):
+    assert mv._how({"provenance": provenance}) == words
+
+
+def test_one_label_files_bad_catalogue_entry_hides_no_other(tmp_path):
+    root = _root(tmp_path)
+    for name in ("a", "b", "c"):
+        assert labels_runner.main(mv.labels_argv(root, labelling=name, column="zustand", mode="session")) == 0
+    path = root / "labels" / "_CATALOGUE.json"
+    catalogue = json.loads(path.read_text(encoding="utf-8"))
+    catalogue["files"]["a.parquet"] = "a text"
+    catalogue["files"]["b.parquet"].update(selections=["main"], built_from="by hand, a column", state_descriptions=["x"])
+    path.write_text(json.dumps(catalogue), encoding="utf-8", newline="\n")
+    with pytest.warns(UserWarning, match="cannot be read as it stands"):
+        files = {f.name: f for f in mv.label_files(root)}
+    assert list(files) == ["a", "b", "c"]
+    assert "an entry is an object of keys and values" in files["a"].problem and not files["a"].uncatalogued
+    assert files["b"].problem is None and files["c"].problem is None and files["c"].n_rows == 12
+
+
+# --- whether the app shows the Explain tab ---------------------------------------------------------------------------
+
+
+def test_the_explain_tab_is_shown_only_where_the_environment_asks_with_a_1_read_at_every_call(monkeypatch):
+    assert mv.EXPLAIN_TAB_VARIABLE == "RISEUP_EXPLAIN_TAB"
+    monkeypatch.delenv(mv.EXPLAIN_TAB_VARIABLE, raising=False)
+    assert mv.explain_shown() is False
+    for value, shown in (("1", True), (" 1 ", True), ("0", False), ("", False), ("true", False)):
+        monkeypatch.setenv(mv.EXPLAIN_TAB_VARIABLE, value)
+        assert mv.explain_shown() is shown, value

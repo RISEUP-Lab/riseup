@@ -136,3 +136,22 @@ def test_an_epoch_scheduler_refuses_a_setting_outside_its_range(builder, setting
     optimiser = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=1.0)
     with pytest.raises(ValueError, match=words):
         builder(optimiser, **setting)
+
+
+def test_each_departure_from_a_librarys_default_says_why_in_the_code():
+    """Weight decay's exemptions, the plateau's 0.5 and 2 and k-means' stated n_init each carry their reason beside
+    the code: the sources for the exemptions, torch's defaults against early stopping, the count recorded."""
+    import inspect
+
+    from riseup.models import domains
+
+    optimiser = inspect.getsource(optim)
+    for source in ("Trainer.get_decay_parameter_names", "minGPT", "nanoGPT"):
+        assert source in optimiser, source
+    settings = inspect.getsource(domains)
+    assert "not torch's ReduceLROnPlateau defaults (factor 0.1, patience 10)" in settings
+    assert "early stopping's patience of 5" in settings
+    assert "never scikit-learn's default \"auto\"" in settings
+    training = domains.MLP.model_fields
+    assert (training["plateau_factor"].default, training["plateau_patience"].default, training["patience"].default) == (
+        0.5, 2, 5)

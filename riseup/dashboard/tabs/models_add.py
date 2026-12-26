@@ -44,6 +44,7 @@ from riseup.experiments import compose
 from riseup.experiments import design as design_reads
 from riseup.viz.views import foundation as foundation_view
 from riseup.viz.views import models_view
+from riseup.viz.views import study_design as study_design_view
 
 PREFIX = "riseup.models"
 _KEY = f"{PREFIX}.add"
@@ -330,13 +331,22 @@ def render_table_inputs(root: str, filesystem, task: dict, model: str, *, nights
     sources: list[str] = []
     missing: list[str] = []
     pending: list[str] = []
-    stores = cache.unit_feature_sets(root, int(unit["epoch_length_s"]), int(unit["length"]),
-                                     int(unit["step_size"]), int(unit["max_gap_days"]), filesystem)
+    windows = (root, int(unit["epoch_length_s"]), int(unit["length"]), int(unit["step_size"]),
+               int(unit["max_gap_days"]), filesystem)
+    # A set a model refuses is listed too, marked, and refused once chosen, so one chosen before it was refused (or
+    # in an opened experiment) stays on screen, saying why.
+    refused = cache.refused_unit_feature_sets(*windows)
+    stores = [*cache.unit_feature_sets(*windows), *refused]
     families = compose.feature_families()
     c1, c2 = st.columns(2)
     with c1:
         store = st.selectbox("Feature set", stores, index=None, key=_k(f"store.{model}", root),
-                             placeholder="No feature set" if stores else "None has these windows")
+                             placeholder="No feature set" if stores else "None has these windows",
+                             format_func=lambda s: models_view.store_option(s, refused.get(s)))
+    if store in refused:
+        st.warning(study_design_view.refused_set_words(refused[store]), icon="⚠️")
+        missing.append(models_view.REFUSED_SET_MISSING)
+        store = None
     config = None if store is None else _set_config(root, filesystem, store)
     offered, unavailable = models_view.families_offered(list(families), design_reads.circadian_families(), config)
     with c2:

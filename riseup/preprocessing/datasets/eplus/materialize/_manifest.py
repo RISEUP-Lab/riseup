@@ -42,6 +42,7 @@ import enum
 import json
 
 from riseup.preprocessing import build_settings
+from riseup.preprocessing.io import canonical
 from riseup.preprocessing.io import paths
 
 from ._constants import DEPLOYMENT_COLUMNS
@@ -130,6 +131,51 @@ def build_manifest(
     }
 
 
+#: The command that builds the index, as the messages that send a user to it write it.
+INDEX_COMMAND: str = "python -m riseup.run.eplus_materialize"
+
+
+def index_command(manifest: dict | None = None, *, overwrite: bool = False) -> str:
+    """The command line that builds the index, with the two settings it needs.
+
+    Every message that sends a user to build or rebuild the index writes it
+    here, so none leaves out ``--gap-hours`` or ``--join-tolerance-days``,
+    which the command requires.
+
+    Parameters
+    ----------
+    manifest : dict, optional
+        An index's manifest (:func:`read_manifest`): its two settings are
+        written in, to rebuild the index as it was built. ``None`` writes
+        placeholders.
+    overwrite : bool
+        Add ``--overwrite``, which a rebuild over an existing index needs.
+
+    Returns
+    -------
+    str
+        One line, the dataset folder as ``<folder>``.
+
+    >>> index_command()
+    'python -m riseup.run.eplus_materialize --data-root <folder> --gap-hours <hours> --join-tolerance-days <days>'
+    >>> index_command({"gap_hours": 6.0, "join_tolerance_days": 7.0}, overwrite=True)
+    'python -m riseup.run.eplus_materialize --data-root <folder> --gap-hours 6 --join-tolerance-days 7 --overwrite'
+    """
+    gap = (manifest or {}).get("gap_hours")
+    join = (manifest or {}).get("join_tolerance_days")
+    words = [INDEX_COMMAND, "--data-root <folder>",
+             "--gap-hours " + ("<hours>" if gap is None else f"{float(gap):g}"),
+             "--join-tolerance-days " + ("<days>" if join is None else f"{float(join):g}")]
+    if overwrite:
+        words.append("--overwrite")
+    return " ".join(words)
+
+
+def _shown(value) -> str:
+    """A setting as the command line types it (``6``, not ``6.0``), for the index's status."""
+    return f"{value:g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+
 def manifest_path(root: paths.StorePath) -> paths.StorePath:
     return paths.join(root, MANIFEST_PATH)
 
@@ -149,6 +195,50 @@ def read_manifest(root: paths.StorePath, *, filesystem=None) -> dict | None:
         return json.loads(paths.read_text(manifest_path(root), filesystem))
     except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
+
+
+def rebuilt_since(built_from: str | None, root: paths.StorePath, *, filesystem=None) -> str | None:
+    """Why tables made from the index built at ``built_from`` were made from another index than the one now on disk.
+
+    ``built_from`` is what the tables' build record says (its setting ``index_built_at``), compared with the
+    manifest's ``built_at``. ``None`` where both say the same, or either says nothing: a record that does not say
+    which index it was made from (a build from before the key) is unknown, never out of date. The ``eplus`` command
+    refuses such tables rather than count them complete, and a page offers to build them again.
+    """
+    now = _built_again(built_from, root, filesystem)
+    return None if now is None else _rebuilt_words(built_from, now)
+
+
+def index_rebuilt(built_from: str | None, root: paths.StorePath, *, filesystem=None) -> "canonical.StaysOpen | None":
+    """:func:`rebuilt_since`, as what stands in the way of a build's record: ``None`` where it says nothing.
+
+    Tables made from another index than the one on disk are rebuilt, never finished: the ``eplus`` command refuses
+    them where it finds them complete, and refuses to resume their build, whose fingerprint holds the index's
+    ``built_at``. A page asks this to say so before offering either.
+
+    Returns
+    -------
+    canonical.StaysOpen or None
+        :data:`canonical.OPEN_REBUILD` for :data:`canonical.WHY_INPUT_REBUILT`, with both times.
+    """
+    now = _built_again(built_from, root, filesystem)
+    if now is None:
+        return None
+    said = _rebuilt_words(built_from, now)
+    return canonical.StaysOpen(canonical.OPEN_REBUILD, canonical.WHY_INPUT_REBUILT, f"{said[:1].upper()}{said[1:]}.",
+                               "Rebuild with --overwrite.", built_from=built_from, built_again=now)
+
+
+def _built_again(built_from: str | None, root: paths.StorePath, filesystem) -> str | None:
+    """When the index on disk was built, where that is not ``built_from``; ``None`` where either says nothing."""
+    now = (read_manifest(root, filesystem=filesystem) or {}).get("built_at")
+    return None if built_from is None or now is None or built_from == now else now
+
+
+def _rebuilt_words(built_from: str, now: str) -> str:
+    """:func:`rebuilt_since`'s words, for tables made from the index built ``built_from``."""
+    return (f"the canonical tables were made from the segment index built {built_from}, and the index was built "
+            f"again {now}, so they may not hold the sessions it now describes")
 
 
 def classify(
@@ -187,10 +277,10 @@ def classify(
 
     version = manifest.get("manifest_version")
     if version != MANIFEST_VERSION:
-        return Status.STALE, f"manifest_version {version!r}, this code writes {MANIFEST_VERSION}"
+        return Status.STALE, f"written in index format {version!r}, and this version of RISE UP writes format {MANIFEST_VERSION}"
     layout = manifest.get("layout_version")
     if layout != LAYOUT_VERSION:
-        return Status.STALE, f"built under index layout {layout!r}, this code reads {LAYOUT_VERSION}"
+        return Status.STALE, f"built in index layout {layout!r}, and this version of RISE UP reads layout {LAYOUT_VERSION}"
 
     recorded = manifest.get("columns") or {}
     for table, expected in (("segments", SEGMENT_COLUMNS), ("deployments", DEPLOYMENT_COLUMNS)):
@@ -198,21 +288,23 @@ def classify(
         if set(have) != set(expected):
             missing = sorted(set(expected) - set(have))
             extra = sorted(set(have) - set(expected))
-            return Status.STALE, f"{table} columns disagree: missing {missing}, unexpected {extra}"
+            return Status.STALE, (f"{table} columns disagree: missing {', '.join(missing) or 'none'}, "
+                                  f"unexpected {', '.join(extra) or 'none'}")
 
     if gap_hours is not None and manifest.get("gap_hours") != float(gap_hours):
         return (
             Status.STALE,
-            f"built at gap_hours={manifest.get('gap_hours')!r}, asked for {float(gap_hours)!r} "
-            "-- a different cut is a different set of deployments",
+            f"built with --gap-hours {_shown(manifest.get('gap_hours'))}, asked for --gap-hours "
+            f"{_shown(float(gap_hours))}: a different gap cuts the recordings into a different set of sessions",
         )
     if join_tolerance_days is not None and manifest.get("join_tolerance_days") != float(
         join_tolerance_days
     ):
         return (
             Status.STALE,
-            f"built at join_tolerance_days={manifest.get('join_tolerance_days')!r}, asked for "
-            f"{float(join_tolerance_days)!r} -- a different join is a different ownership",
+            f"built with --join-tolerance-days {_shown(manifest.get('join_tolerance_days'))}, asked for "
+            f"--join-tolerance-days {_shown(float(join_tolerance_days))}: a different tolerance can match a session "
+            "to a different participant",
         )
     if participants_sha256 is not None and manifest.get("participants_sha256") != participants_sha256:
         return (
@@ -224,22 +316,24 @@ def classify(
     if n_files is not None and manifest.get("n_files") != int(n_files):
         return (
             Status.STALE,
-            f"built from {manifest.get('n_files')} raw-data files, the root now holds "
-            f"{int(n_files)} -- the index describes a root that has changed",
+            f"built from {manifest.get('n_files')} raw-data files, and the dataset folder now holds "
+            f"{int(n_files)}: the index describes a folder that has changed",
         )
 
     return Status.CURRENT, (
-        f"built {manifest.get('built_at')} at gap_hours={manifest.get('gap_hours')}, "
-        f"join_tolerance_days={manifest.get('join_tolerance_days')}"
+        f"built {manifest.get('built_at')} with --gap-hours {_shown(manifest.get('gap_hours'))} and "
+        f"--join-tolerance-days {_shown(manifest.get('join_tolerance_days'))}"
     )
 
 
 __all__ = [
+    "INDEX_COMMAND",
     "LAYOUT_VERSION",
     "MANIFEST_VERSION",
     "Status",
     "build_manifest",
     "classify",
+    "index_command",
     "manifest_path",
     "read_manifest",
     "write_manifest",

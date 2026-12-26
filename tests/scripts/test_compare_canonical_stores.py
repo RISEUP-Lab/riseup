@@ -21,7 +21,7 @@ def _store(root: Path, epochs: pd.DataFrame) -> Path:
     (root / "dataset_description.json").write_text(json.dumps({"TabularFileFormat": "parquet"}),
                                                    encoding="utf-8", newline="\n")
     daily = pd.concat(
-        [daily_table.build_daily_table(g, signal_column="enmo") for _, g in epochs.groupby("participant_id")],
+        [daily_table.build_daily_table(g) for _, g in epochs.groupby("participant_id")],
         ignore_index=True,
     )
     canonical.write_canonical_tables({"epochs": epochs, "daily": daily}, root)

@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from ...windowing.dense import epochs_per_day
+from .. import checks
 
 #: Fraction of an epoch's EDA samples that must be Kleckner-valid before
 #: ``eda_scl_mean`` is reported. Mirrors
@@ -40,6 +41,22 @@ EDA_CHANNELS: tuple[str, ...] = (
     "eda_scr_count",
     "eda_scr_amplitude_sum",
 )
+
+
+def check_min_eda_coverage(min_eda_coverage: float) -> None:
+    """Refuse a coverage threshold that is not a share from 0 to 1.
+
+    :func:`epoch_eda` calls it first, and ``eda.check_settings`` for
+    ``epoch_session``, before any sample is processed.
+
+    Raises
+    ------
+    TypeError
+        If ``min_eda_coverage`` is not a number.
+    ValueError
+        If it is outside 0 to 1, or ``NaN``.
+    """
+    checks.check_share("min_eda_coverage", min_eda_coverage)
 
 
 def epoch_eda(
@@ -87,10 +104,7 @@ def epoch_eda(
         fraction, or ``epoch_length_s`` does not divide a day.
     """
     epochs_per_day(epoch_length_s)
-    if not 0.0 <= min_eda_coverage <= 1.0:
-        raise ValueError(
-            f"min_eda_coverage must be a fraction in [0, 1], got {min_eda_coverage!r}"
-        )
+    check_min_eda_coverage(min_eda_coverage)
     values = np.asarray(eda, dtype=float)
     flags = np.asarray(valid, dtype=bool)
     stamps = pd.to_datetime(np.asarray(time))

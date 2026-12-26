@@ -44,6 +44,8 @@ def _scores(values: dict[str, dict[str, np.ndarray]], *, burn_in: dict[str, list
         cols = np.array(sorted(days | burning), dtype="int64")
         frames.append(pd.DataFrame({"participant_id": person, "date": DAY0 + pd.to_timedelta(cols, unit="D"),
                                     "output": "burn_in", "value": [float(c in burning) for c in cols]}))
+        frames.append(pd.DataFrame({"participant_id": person, "date": DAY0 + pd.to_timedelta(cols, unit="D"),
+                                    "output": "frozen", "value": 0.0}))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -94,7 +96,7 @@ def _fixture() -> layout.Layout:
 
 
 def _detector(lay: layout.Layout, threshold: float = 0.9) -> readings.Detector:
-    return readings.Detector(configuration=Configuration(m=1, policy=THRESHOLD), threshold=threshold, refractory=56,
+    return readings.Detector(configuration=Configuration(m=1, policy=THRESHOLD), threshold=threshold, quiet_period=56,
                              budget=1.0, grid=np.array([threshold]), secondary={})
 
 
@@ -294,14 +296,14 @@ def test_the_threshold_is_the_smallest_candidate_from_which_every_larger_one_mee
     values["s"] = rng.uniform(0, 1, N_DAYS)
     lay = _calibration_layout(values)
     downstream = calibrate.parse_downstream({"strict": 4.0, "lenient": 4.0}, [1], [{"policy": "threshold"}],
-                                            refractory=7)
+                                            quiet_period=7)
     cal = calibrate.calibrate(lay, downstream.configurations()[0], downstream)
     assert cal.reachable and cal.grid.size <= calibrate.CANDIDATES
     # By brute force: every candidate's rate from its own alarm days on the core's cold days (one alarm a run at
     # R = 7), and the first candidate from which every larger one keeps within the budget.
     core = lay.controls & (lay.cold_days > 0)
     years = lay.cold_days[core].sum() / episodes.PERSON_YEAR_DAYS
-    rates = [(alarms.alarm_days(lay.series, THRESHOLD, 1, c, refractory=7) & lay.cold)[core].sum() / years
+    rates = [(alarms.alarm_days(lay.series, THRESHOLD, 1, c, quiet_period=7) & lay.cold)[core].sum() / years
              for c in cal.grid]
     first_ok = next(i for i in range(len(rates)) if all(r <= 4.0 for r in rates[i:]))
     assert cal.index == first_ok and cal.rate == pytest.approx(rates[first_ok]) and cal.rate <= 4.0
@@ -341,9 +343,9 @@ def test_the_threshold_rule_is_in_what_a_rounds_selection_score_hashes():
     """A round's ``metrics.json`` entry is keyed by its scoring configuration, which hashes ``Downstream.record``: with
     the rule in it, an entry calibrated by the earlier rule is never read back as this rule's."""
     downstream = calibrate.parse_downstream({"strict": 1.0, "lenient": 2.0}, [1], [{"policy": "threshold"}],
-                                            refractory=90)
+                                            quiet_period=90)
     assert downstream.record()["threshold_rule"] == calibrate.THRESHOLD_RULE
-    assert downstream.record()["refractory_days"] == 90
+    assert downstream.record()["quiet_period_days"] == 90
 
 
 @pytest.mark.parametrize("counted", [[9, 5, 3, 2, 1, 0], [2, 2, 1, 1, 0], [7, 7, 7], [0, 0, 0], [5, 3, 3, 0]])
@@ -369,7 +371,7 @@ def test_calibrate_passes_over_a_dip_the_alarm_runs_make_and_the_lenient_budget_
     # Strict 3 a person-year (1.49 false alarms here) and lenient 5 (2.48): the dip of one false alarm meets the
     # strict budget, the two that follow it do not; the lenient budget holds every candidate.
     downstream = calibrate.parse_downstream({"strict": 3.0, "lenient": 5.0}, [1], [{"policy": "threshold"}],
-                                            refractory=1)
+                                            quiet_period=1)
     cal = calibrate.calibrate(lay, downstream.configurations()[0], downstream)
     steps = [int(c) for i, c in enumerate(cal.counted) if i == 0 or c != cal.counted[i - 1]]
     assert steps == [1, 2, 0]
@@ -383,12 +385,12 @@ def test_calibrate_passes_over_a_dip_the_alarm_runs_make_and_the_lenient_budget_
 
 
 def test_a_configuration_that_cannot_reach_the_budget_is_recorded_and_left_out():
-    # Every day at the top of the scale: the top candidate still fires every refractory period.
+    # Every day at the top of the scale: the top candidate still fires every quiet period.
     values = {f"c{i}": np.ones(N_DAYS) for i in range(3)}
     values["s"] = np.ones(N_DAYS)
     lay = _calibration_layout(values)
     downstream = calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0}, [1], [{"policy": "threshold"}],
-                                            refractory=7)
+                                            quiet_period=7)
     cal = calibrate.calibrate(lay, downstream.configurations()[0], downstream)
     assert not cal.reachable and np.isnan(cal.score) and cal.record()["reachable"] is False
     with pytest.raises(calibrate.Unreachable, match="M1:threshold"):
@@ -409,15 +411,17 @@ def test_two_configurations_tied_on_sensitivity_go_to_the_fewer_false_alarms():
                     ("s", "hot", "2022-04-01", "2022-06-03", "2022-05-27", "task_select", True)])
     lay = _paired(layout.build(scores, units, None, outputs=["daily.m1", "daily.m2"]), units, [("s", "c")])
     downstream = calibrate.parse_downstream({"strict": 5.0, "lenient": 5.0}, [1, 2],
-                                            [{"policy": "threshold"}], refractory=7)
+                                            [{"policy": "threshold"}], quiet_period=7)
     selection = calibrate.select(lay, downstream, seed=0)
     by_label = {c.configuration.label(): c for c in selection.calibrations}
     assert by_label["M1:threshold"].improvement == by_label["M2:threshold"].improvement == 1.0
     assert by_label["M2:threshold"].false_alarms < by_label["M1:threshold"].false_alarms
     assert selection.chosen.configuration.label() == "M2:threshold" and not selection.tie_drawn
-    # The tie term is below half of one pair's share.
+    # The tie term is below half of one pair's share; the start holder has no cold day, so no within-person reference
+    # either, and both scores are marked for it.
     for cal in selection.calibrations:
-        assert 0 <= cal.improvement - cal.score < 0.5 / cal.counts.n_paired
+        score, marked = calibrate.unmarked(cal.score)
+        assert marked and 0 <= cal.improvement - score < 0.5 / cal.counts.n_paired
     assert selection.record()["downstream"]["label"] == "M2:threshold"
 
 
@@ -426,9 +430,32 @@ def test_an_exact_tie_is_drawn_with_the_seed_and_flagged():
     values["s"][120] = 0.9
     lay = _calibration_layout(values)
     downstream = calibrate.parse_downstream({"strict": 5.0, "lenient": 5.0}, [1, 2],
-                                            [{"policy": "threshold"}], refractory=7)
+                                            [{"policy": "threshold"}], quiet_period=7)
     one = calibrate.select(lay, downstream, seed=3)
     assert one.tie_drawn and one.chosen.configuration == calibrate.select(lay, downstream, seed=3).chosen.configuration
+
+
+def test_two_scores_a_rounding_error_apart_are_a_tie_drawn_with_the_seed(monkeypatch):
+    """One score computed as two floats a unit in the last place apart (``models.schema.scores_tie``) is a tie: the
+    seed draws between the two configurations and the draw is flagged, where exact equality took the larger float."""
+    values = {"c": np.full(N_DAYS, 0.1), "s": np.full(N_DAYS, 0.1)}
+    lay = _calibration_layout(values)
+    downstream = calibrate.parse_downstream({"strict": 5.0, "lenient": 5.0}, [1, 2],
+                                            [{"policy": "threshold"}], quiet_period=7)
+    scores = dict(zip((c.label() for c in downstream.configurations()), (0.5833333333333333, 0.5833333333333334)))
+
+    def stand_in(_layout, configuration, _downstream):
+        return dataclasses.make_dataclass("C", ["configuration", "reachable", "score"])(
+            configuration, True, scores[configuration.label()])
+
+    monkeypatch.setattr(calibrate, "calibrate", stand_in)
+    chosen = {calibrate.select(lay, downstream, seed=s).chosen.configuration.label() for s in range(20)}
+    assert chosen == set(scores)
+    assert all(calibrate.select(lay, downstream, seed=s).tie_drawn for s in range(3))
+    # A real difference is no tie.
+    scores["M1:threshold"] = 0.58
+    one = calibrate.select(lay, downstream, seed=0)
+    assert one.chosen.configuration.label() == "M2:threshold" and not one.tie_drawn
 
 
 
@@ -441,7 +468,7 @@ def test_the_configurations_calibrated_in_threads_give_what_one_thread_gives(mon
     lay = _calibration_layout(values)
     downstream = calibrate.parse_downstream({"strict": 5.0, "lenient": 5.0}, [1, 2],
                                             [{"policy": "threshold"}, {"policy": "k_of_n", "k": 2, "n": 3}],
-                                            refractory=7)
+                                            quiet_period=7)
     threaded = calibrate.select(lay, downstream, seed=1)
     monkeypatch.setattr(calibrate, "CALIBRATION_THREADS", 1)
     single = calibrate.select(lay, downstream, seed=1)
@@ -459,12 +486,165 @@ def test_the_configurations_calibrated_in_threads_give_what_one_thread_gives(mon
 ])
 def test_a_downstream_grid_off_its_form_is_refused(budget, top_m, policies, message):
     with pytest.raises(ValueError, match=message):
-        calibrate.parse_downstream(budget, top_m, policies, refractory=56)
+        calibrate.parse_downstream(budget, top_m, policies, quiet_period=56)
+
+
+# --- secondary budgets: read at the chosen configuration, choosing nothing ------------------------------------------
+
+
+#: A condition's two budgets with another condition's two as secondary budgets, both below the strict.
+WITH_SECONDARY = {"strict": 4.0, "lenient": 12.0, "secondary": {"other_strict": 1.0, "other_lenient": 2.0}}
+
+
+def _without_secondary(budget: dict) -> dict:
+    return {k: v for k, v in budget.items() if k != calibrate.SECONDARY}
+
+
+def test_secondary_budgets_are_parsed_by_name_after_the_conditions_own():
+    downstream = calibrate.parse_downstream(WITH_SECONDARY, [1], [{"policy": "threshold"}], quiet_period=7)
+    assert (downstream.budget, downstream.lenient) == (4.0, 12.0)
+    assert downstream.secondary_budgets == {"other_strict": 1.0, "other_lenient": 2.0}
+    assert list(downstream.budgets.items()) == [("strict", 4.0), ("lenient", 12.0), ("other_strict", 1.0),
+                                                ("other_lenient", 2.0)]
+    assert calibrate.budget_names(WITH_SECONDARY) == {4.0: "strict", 12.0: "lenient", 1.0: "other_strict",
+                                                      2.0: "other_lenient"}
+    # Without the entry, exactly the two budgets as before; a lenient equal to the strict is named once.
+    plain = calibrate.parse_downstream({"strict": 1, "lenient": 2}, [1], [{"policy": "threshold"}], quiet_period=7)
+    assert plain.secondary == () and plain.budgets == {"strict": 1.0, "lenient": 2.0}
+    assert calibrate.budget_names({"strict": 1, "lenient": 1}) == {1.0: "strict"}
+    # The grid parser reads the same field.
+    grid = calibrate.parse_grid("g", WITH_SECONDARY, [{"top_m": [1], "alarm_policies": [{"policy": "threshold"}]}],
+                                quiet_period=7)
+    assert grid.secondary == downstream.secondary
+
+
+@pytest.mark.parametrize("secondary, message", [
+    ({"strict": 1.0}, "other than 'strict' and 'lenient'"),
+    ({"lenient": 1.0}, "other than 'strict' and 'lenient'"),
+    ({"1st": 1.0}, "identifier"),
+    ({"other strict": 1.0}, "identifier"),
+    ({"": 1.0}, "identifier"),
+    ({"other": 0}, "positive"),
+    ({"other": -1.0}, "positive"),
+    ({"other": float("inf")}, "positive"),
+    ({"other": float("nan")}, "positive"),
+    ({"other": True}, "positive"),
+    ({"other": "1"}, "positive"),
+    ({"other": 4.0}, "prints as the 'strict' budget does"),
+    ({"other": 12}, "prints as the 'lenient' budget does"),
+    ({"one": 1.0, "two": 1.0}, "prints as the 'one' budget does"),
+    # Values that differ but print alike (``f"{v:g}"``, the form the record and leaderboard (b) key budgets by).
+    ({"one": 1.0, "two": 1.0000001}, r"prints as the 'one' budget does \(1\)"),
+    ({"other": 4.0000001}, r"prints as the 'strict' budget does \(4\)"),
+    ({"other": 11.9999999}, r"prints as the 'lenient' budget does \(12\)"),
+    ([1.0, 2.0], "maps each secondary budget's name"),
+    (1.0, "maps each secondary budget's name"),
+    ({}, "at least one"),
+])
+def test_a_secondary_budget_off_its_form_is_refused(secondary, message):
+    with pytest.raises(ValueError, match=message):
+        calibrate.parse_downstream({"strict": 4.0, "lenient": 12.0, "secondary": secondary}, [1],
+                                   [{"policy": "threshold"}], quiet_period=7)
+
+
+def test_a_lenient_budget_printing_as_the_strict_one_is_refused_and_one_equal_to_it_is_not():
+    """The record keys each budget by ``f"{value:g}"``: a lenient budget that differs from the strict one only past
+    its sixth significant digit would share the strict one's threshold and stratum. One equal to it is read once."""
+    with pytest.raises(ValueError, match="prints as the strict one"):
+        calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0000001}, [1], [{"policy": "threshold"}],
+                                   quiet_period=7)
+    same = calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0}, [1], [{"policy": "threshold"}], quiet_period=7)
+    assert same.budgets == {"strict": 1.0, "lenient": 1.0}
+
+
+def test_a_budget_field_with_another_entry_is_refused():
+    with pytest.raises(ValueError, match="secondary"):
+        calibrate.parse_downstream({"strict": 1.0, "lenient": 2.0, "extra": {"x": 1.0}}, [1],
+                                   [{"policy": "threshold"}], quiet_period=7)
+
+
+def _random_layout(seed: int = 0) -> layout.Layout:
+    rng = np.random.default_rng(seed)
+    values = {f"c{i}": rng.uniform(0, 1, N_DAYS) for i in range(6)}
+    values["s"] = rng.uniform(0, 1, N_DAYS)
+    return _calibration_layout(values)
+
+
+def test_a_secondary_budget_below_the_strict_gives_a_threshold_at_or_above_the_strict_one():
+    """A secondary budget is read off the same calibration with the chosen configuration fixed, by the threshold
+    rule: below the strict budget, the threshold is the strict one's or higher, and it keeps its budget."""
+    lay = _random_layout()
+    downstream = calibrate.parse_downstream(WITH_SECONDARY, [1], [{"policy": "threshold"}], quiet_period=7)
+    selection = calibrate.select(lay, downstream, seed=0)
+    det = readings.detector(selection, downstream)
+    chosen = selection.chosen
+    assert list(det.thresholds()) == [4.0, 12.0, 1.0, 2.0]
+    for budget in (1.0, 2.0):
+        k = calibrate.threshold_at(chosen, budget)
+        assert det.secondary[budget] == chosen.grid[k] >= det.threshold
+        assert chosen.counted[k] <= budget * chosen.cold_years
+    assert det.secondary[1.0] >= det.secondary[2.0] >= det.threshold >= det.secondary[12.0]
+
+
+def test_a_secondary_budget_follows_the_threshold_rule_past_a_dip_the_strict_threshold_keeps():
+    """False alarms that rise again as the threshold rises (9, 4, 1, 3, 1, 0 along the candidates): at the strict
+    budget of 3 the threshold is candidate 2, from which every larger candidate keeps within 3. At a secondary budget
+    of 2, candidate 2 also keeps within it, but candidate 3 above it does not: the threshold rule
+    (``calibrate.threshold_at``) takes candidate 4, where the smallest candidate within the budget would take the
+    dip, candidate 2."""
+    cal = dataclasses.replace(_hand([9, 4, 1, 3, 1, 0]), budget=3.0, index=2)
+    assert calibrate.threshold_at(cal, 3.0) == 2 and _smallest_within(cal, 2.0) == 2
+    selection = calibrate.Selection(calibrations=(cal,), chosen=cal, tie_drawn=False)
+    downstream = calibrate.parse_downstream({"strict": 3.0, "lenient": 3.0, "secondary": {"tighter": 2.0}}, [1],
+                                            [{"policy": "threshold"}], quiet_period=7)
+    det = readings.detector(selection, downstream)
+    assert det.threshold == cal.grid[2]
+    assert det.secondary == {2.0: cal.grid[4]}
+    assert det.thresholds() == {3.0: cal.grid[2], 2.0: cal.grid[4]}
+
+
+def test_the_secondary_budgets_choose_nothing():
+    """Adding secondary budgets leaves what a round's selection score hashes (``Downstream.record``), every
+    configuration's calibration, the choice and its record as they were, and moves no threshold the record holds."""
+    lay = _random_layout(1)
+    policies = [{"policy": "threshold"}, {"policy": "k_of_n", "k": 2, "n": 3}]
+    plain = calibrate.parse_downstream(_without_secondary(WITH_SECONDARY), [1, 2], policies, quiet_period=7)
+    more = calibrate.parse_downstream(WITH_SECONDARY, [1, 2], policies, quiet_period=7)
+    assert more.record() == plain.record()
+    one, two = calibrate.select(lay, plain, seed=0), calibrate.select(lay, more, seed=0)
+    assert two.record() == one.record() and two.chosen.configuration == one.chosen.configuration
+    det_one, det_two = readings.detector(one, plain), readings.detector(two, more)
+    assert det_two.record() == det_one.record()
+    assert {b: t for b, t in det_two.thresholds().items() if b in (4.0, 12.0)} == det_one.thresholds()
+
+
+def test_a_chosen_configuration_no_candidate_keeps_within_a_secondary_budget_reads_it_unreached():
+    """The highest candidate still raises one false alarm on the controls' cold days (c's 0.99 on a cold day), more
+    than a budget of 0.1 a person-year allows over their two cold person-years: the secondary budget has no
+    threshold, and the readings and the measures say so, as at the lenient budget."""
+    values = {f"c{i}": np.full(N_DAYS, 0.1) for i in range(3)}
+    values["c0"][10] = 0.99
+    values["s"] = np.full(N_DAYS, 0.1)
+    values["s"][120] = 0.9
+    lay = _calibration_layout(values)
+    budget = {"strict": 4.0, "lenient": 12.0, "secondary": {"tight": 0.1}}
+    downstream = calibrate.parse_downstream(budget, [1], [{"policy": "threshold"}], quiet_period=7)
+    selection = calibrate.select(lay, downstream, seed=0)
+    assert selection.chosen.reachable                              # the choice, at the strict budget, is unaffected
+    det = readings.detector(selection, downstream)
+    assert det.secondary[0.1] is None and det.thresholds()[0.1] is None
+    table = readings.read(lay, det, subset="task_select", bootstrap_n=0, seed=0, alpha=0.05, surrogate=False)
+    row = _get(table, "sensitivity", budget=0.1)
+    assert np.isnan(row["value"]) and row["note"] == readings.UNREACHED_NOTE == calibrate.UNREACHED_NOTE
+    found = measures.read(lay, det, subset="task_select", bootstrap_n=0, seed=0, alpha=0.05).rows
+    gain = _get(found, "improvement_over_chance", budget=0.1)
+    assert np.isnan(gain["value"]) and gain["note"] == calibrate.UNREACHED_NOTE
+    assert not ((found["budget"] == 0.1) & (found["metric"] == "warns")).any()
 
 
 def test_the_curve_aligned_table_and_score_contrast_read_the_fixture():
     lay = _fixture()
-    det = readings.Detector(configuration=Configuration(m=1, policy=THRESHOLD), threshold=0.9, refractory=56,
+    det = readings.Detector(configuration=Configuration(m=1, policy=THRESHOLD), threshold=0.9, quiet_period=56,
                             budget=1.0, grid=np.array([0.2, 0.9, 1.0]), secondary={})
     swept = measures.curve(lay, det, subset="task_evaluate")
     at = swept.set_index("threshold")
@@ -554,19 +734,19 @@ def test_the_time_shift_floor_equals_a_hand_count_when_no_shift_can_hit():
     assert _get(table, "chance_analytic", lead_days=28)["value"] == 0.0
 
 
-def test_floor_a_is_not_a_number_where_a_stretch_is_longer_than_the_refractory_period():
+def test_floor_a_is_not_a_number_where_a_stretch_is_longer_than_the_quiet_period():
     # The fixture's detector at R = 30: p1's stretch is 56 calendar days and p4's 39, so either can hold two alarms
     # 30 days apart and floor (a) is not exact. The row is NaN and its note names floor (b) and the longest
     # stretch at that lead (p1's: the anchor is column 146, so a lead of 1 still ends it on column 145, 56 days; 7,
     # on 139, 50 days; 14, on 132, 43). At a lead of at least 28 days each stretch ends on column 118, 29 days: no
     # longer than R, so floor (a) applies there, at the same six alarms over 750 scored windows.
     lay = _fixture()
-    det = dataclasses.replace(_detector(lay), refractory=30)
+    det = dataclasses.replace(_detector(lay), quiet_period=30)
     table = readings.read(lay, det, subset="task_evaluate", bootstrap_n=0, seed=0, alpha=0.05, surrogate=True)
     for lead, longest in ((0, 56), (1, 56), (7, 50), (14, 43)):
         row = _get(table, "chance_analytic", lead_days=lead)
         assert np.isnan(row["value"]) and row["n"] == 2
-        assert row["note"] == (f"not applicable: a stretch longer than the refractory period (R = 30 < {longest} "
+        assert row["note"] == (f"not applicable: a stretch longer than the quiet period (R = 30 < {longest} "
                                "days) can hold two alarms; read chance_time_shift (floor b)")
         # Floor (b) is read as before: it shifts the alarm series and needs no exactness condition.
         assert np.isfinite(_get(table, "chance_time_shift", lead_days=lead)["value"])
@@ -584,7 +764,7 @@ def test_floor_a_is_not_a_number_where_a_stretch_is_longer_than_the_refractory_p
 
 
 def test_a_secondary_budget_rows_say_why_where_the_budget_is_out_of_reach():
-    # Budget 12 at R = 56 is above the 6.52 alarms a person-year the refractory period allows: its rows carry the
+    # Budget 12 at R = 56 is above the 6.52 alarms a person-year the quiet period allows: its rows carry the
     # note. Budget 0.5, here with no candidate meeting it, says the calibration reached none; budget 2 is plain.
     lay = _fixture()
     det = dataclasses.replace(_detector(lay), secondary={0.5: None, 1.0: 0.9, 2.0: 0.9, 12.0: 0.9})
@@ -619,7 +799,7 @@ def test_the_rate_matched_floor_reads_the_start_holders_own_cold_windows():
     row = _get(drawn, "holder_cold_alarm_ratio")
     assert np.isfinite(row["ci_low"]) and row["ci_low"] <= row["value"] <= row["ci_high"]
     # Where a stretch is longer than R the rate-matched floor is not applicable either.
-    short = readings.read(lay, dataclasses.replace(_detector(lay), refractory=30), subset="task_evaluate",
+    short = readings.read(lay, dataclasses.replace(_detector(lay), quiet_period=30), subset="task_evaluate",
                           bootstrap_n=0, seed=0, alpha=0.05, surrogate=False)
     row = _get(short, "chance_rate_matched", lead_days=0)
     assert np.isnan(row["value"]) and row["note"].startswith("not applicable")
@@ -813,7 +993,8 @@ def test_a_reading_whose_control_is_only_in_its_own_label_file_keeps_its_pair():
     assert len(before.pairs) == 0
     assert before.pairs.refused.set_index("reason").loc["control_outside_layout", "n_pairs"] == 1
     # The reading's own file: x is cold throughout the case's hot days, so the pair is kept.
-    own, cold = novelty._reading_layout(scores, ["task_select"], starts, None, reading_cold, outputs=["daily.m1"])
+    own, cold = novelty._reading_layout(scores, ["task_select"], starts, None, reading_cold, outputs=["daily.m1"],
+                                        records=None)
     after = novelty._paired(own, pairs, "x_state__own", cold)
     assert len(after.pairs) == 1 and after.people[after.pairs.control[0]] == "x"
     assert after.controls.tolist() == [after.people[i] == "x" for i in range(after.n_people)]
@@ -824,3 +1005,43 @@ def test_a_reading_whose_control_is_only_in_its_own_label_file_keeps_its_pair():
     fa = table.loc[(table["metric"] == "false_alarms_per_person_year") & (table["population"] == "controls")
                    & (table["budget"] == 1.0) & table["stratum"].isna()]
     assert fa["value"].iloc[0] == pytest.approx(1 / (200 / episodes.PERSON_YEAR_DAYS))
+
+
+# --- the candidate thresholds ----------------------------------------------------------------------------------------
+
+
+def test_the_candidates_are_spread_evenly_in_the_log_of_the_share_of_days_at_or_above():
+    """A million days valued 1 … 1,000,000: the steps are a constant ratio of the share at or above, so the largest
+    candidates are one day apart, where evenly spaced quantiles leave a thousand days between the two largest."""
+    grid = calibrate.spread(np.random.default_rng(0).permutation(np.arange(1.0, 1_000_001.0)))
+    assert 700 < grid.size <= calibrate.CANDIDATES and (np.diff(grid) > 0).all()
+    assert grid[:3].tolist() == [1.0, 13_735.0, 27_281.0]              # 100 %, 98.6 % and 97.3 % of days at or above
+    assert grid[-3:].tolist() == [999_998.0, 999_999.0, 1_000_000.0]   # three days, two days, one day
+    share = (1_000_001 - grid) / 1_000_000
+    ratio = share[1:200] / share[:199]
+    assert ratio.max() - ratio.min() < 1e-3 and ratio.mean() == pytest.approx(10 ** (-6 / 999), rel=1e-3)
+    # About one false alarm a person-year of single days: the share of days is 1 / 365.25, and a step moves it 1.4 %.
+    near = np.searchsorted(-share, -1 / 365.25)
+    assert share[near - 1] / share[near] < 1.02
+
+
+def test_a_statistic_of_few_distinct_values_gives_every_one_of_them():
+    """A count of days in alarm takes few values: none is skipped, however rare (one day in a million holds 7)."""
+    values = np.random.default_rng(0).choice([0.0, 1.0, 2.0, 3.0], 1_000_000, p=[0.9, 0.07, 0.02, 0.01])
+    values[123_456] = 7.0
+    assert calibrate.spread(values).tolist() == [0.0, 1.0, 2.0, 3.0, 7.0]
+    assert calibrate.spread(np.arange(900.0)).size == 900 and calibrate.spread(np.empty(0)).size == 0
+
+
+def test_every_candidate_is_a_value_the_statistic_takes_and_the_extremes_are_candidates():
+    values = np.random.default_rng(1).standard_normal(50_000)
+    grid = calibrate.spread(values.copy())
+    assert np.isin(grid, values).all() and grid[0] == values.min() and grid[-1] == values.max()
+    assert grid.size <= calibrate.CANDIDATES
+
+
+def test_the_scoring_configuration_records_the_candidates_rule():
+    """Entries calibrated on other candidates hash another configuration, so they are never read back."""
+    down = calibrate.parse_downstream({"strict": 1.0, "lenient": 2.0}, [1], [{"policy": "threshold"}], quiet_period=7)
+    assert down.record()["candidates"] == {"rule": "log_share_at_or_above", "n": 1000}
+    assert calibrate.CANDIDATES_RULE == "log_share_at_or_above"

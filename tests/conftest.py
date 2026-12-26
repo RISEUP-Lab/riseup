@@ -14,6 +14,16 @@ Every child process a test starts writes its output in UTF-8, as the tests read 
 (``encoding="utf-8"``, held by ``tests/test_portability.py``): Python on Windows would
 otherwise write a pipe in the code page. The dashboard's ``jobs.launch`` does the same
 for the runners it starts. macOS and Linux write UTF-8 already.
+
+Model weights load on the calling thread (``HF_DEACTIVATE_ASYNC_LOAD=1``):
+transformers otherwise loads safetensors weights in a pool of threads, and in a
+long session that loading has deadlocked, a thread holding the GIL, which hangs
+the whole run. transformers reads the variable at each load, and every child
+process a test starts inherits it.
+
+``RISEUP_EXPLAIN_TAB`` is unset, so the dashboard is tested as a user opens it,
+without its Explain tab, whatever the shell running the tests has set; a test
+of that tab sets it (``riseup.viz.views.model.explain_shown``).
 """
 
 import os
@@ -24,6 +34,8 @@ import pytest
 from riseup.models import openmp
 
 os.environ["PYTHONIOENCODING"] = "utf-8"
+os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+os.environ.pop("RISEUP_EXPLAIN_TAB", None)
 openmp.load_torch_first()
 openmp.guard_second_runtime("xgboost")
 

@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import pathlib
 
-from streamlit.testing.v1 import AppTest
+import pytest
 
-from riseup.dashboard import cli
-from riseup.dashboard import state
-from riseup.preprocessing.io import canonical
-from riseup.viz.views import recording
+pytest.importorskip("streamlit")  # the dashboard extra: the demo itself needs none of it
+
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+from riseup.dashboard import cli  # noqa: E402
+from riseup.dashboard import state  # noqa: E402
+from riseup.preprocessing.io import canonical  # noqa: E402
+from riseup.viz.views import recording  # noqa: E402
 
 APP = str(pathlib.Path(cli.app_script_path()))
 PICKER = "riseup.explore.participant"

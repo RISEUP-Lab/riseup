@@ -106,19 +106,31 @@ def test_a_rung_searched_by_a_criterion_its_model_never_reports_is_refused_at_pl
     """Its settings could never be told apart, so it could never have a model: a configuration, refused; with one
     fixed setting the same model is fitted and scored, and only does not compete (not refused)."""
     search = {"method": "grid", "seed": 0, "parameters": {"n_clusters": {"values": [2, 3]}}}
-    floor_searched = {"model": "dummy_cluster", "params": {}, "search": search}
-    kmeans = {"model": "kmeans", "sources": [kr.FEATURES], "params": {"n_clusters": 2}}
-    expected = gate.UNREPORTED_SEARCH_TARGET.format(rung="floor", model="dummy_cluster", metric="silhouette")
-    # By its own selection, under a label-based experiment target that scores it.
-    own = {"floor": {**floor_searched, "selection": {"metric": "silhouette"}}, "km": kmeans}
+    # log_likelihood is the Gaussian mixture's alone: k-means searched by it could never rank its settings.
+    searched = {"model": "kmeans", "sources": [kr.FEATURES], "params": {}, "search": search}
+    mixture = {"model": "gaussian_mixture", "sources": [kr.FEATURES], "params": {"n_clusters": 2}}
     with pytest.raises(experiments.SpecRefused) as refused:
-        experiments.load(_clustering_spec(tmp_path / "own", own, metric="ami"))
-    assert str(refused.value) == expected
-    # By the experiment's target.
-    with pytest.raises(experiments.SpecRefused) as refused:
-        experiments.load(_clustering_spec(tmp_path / "target", {"floor": floor_searched, "km": kmeans}))
-    assert str(refused.value) == expected
+        experiments.load(_clustering_spec(tmp_path / "target", {"km": searched, "gmm": mixture},
+                                          metric="log_likelihood"))
+    assert str(refused.value) == gate.UNREPORTED_SEARCH_TARGET.format(rung="km", model="kmeans",
+                                                                      metric="log_likelihood")
     # One fixed setting: fitted, scored, not competing.
+    fixed = {"km": {"model": "kmeans", "sources": [kr.FEATURES], "params": {"n_clusters": 2}}, "gmm": mixture}
+    experiments.load(_clustering_spec(tmp_path / "fixed", fixed, metric="log_likelihood"))
+
+
+def test_a_chance_floor_is_never_searched_and_its_one_setting_is_fitted(tmp_path):
+    """A floor reads no input, so its settings differ only in their random draw: a search would keep the luckiest
+    draw on the selection data, and is refused when the spec is read, whatever the criterion; with one setting it
+    loads, and is fitted and scored beside the models it is the floor of."""
+    search = {"method": "grid", "seed": 0, "parameters": {"n_clusters": {"values": [2, 3]}}}
+    kmeans = {"model": "kmeans", "sources": [kr.FEATURES], "params": {"n_clusters": 2}}
+    for own in (None, {"metric": "silhouette"}):
+        floor = {"model": "dummy_cluster", "params": {}, "search": search, **({"selection": own} if own else {})}
+        with pytest.raises(experiments.SpecRefused, match="'dummy_cluster' is a chance floor") as refused:
+            experiments.load(_clustering_spec(tmp_path / f"floor-{own is None}", {"floor": floor, "km": kmeans},
+                                              metric="ami"))
+        assert registry.search_refusal("dummy_cluster") in str(refused.value)
     fixed = {"floor": {"model": "dummy_cluster", "params": {"n_clusters": 2}, "selection": {"metric": "silhouette"}},
              "km": kmeans}
     experiments.load(_clustering_spec(tmp_path / "fixed", fixed, metric="ami"))

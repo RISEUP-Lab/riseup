@@ -260,16 +260,17 @@ def person_rows(gradients: GradientAttributions, inputs: t.Any, *, progress: boo
     return pd.concat(frames, ignore_index=True).astype(tables.ATTRIBUTION_DTYPES)[tables.ATTRIBUTION_COLUMNS]
 
 
-def mean_abs_rows(gradients: GradientAttributions, inputs: t.Any, *, n_people: int) -> pd.DataFrame:
+def mean_abs_rows(gradients: GradientAttributions, inputs: t.Any, *, n_people: int,
+                  round_: str = tables.ROUND_ALL) -> pd.DataFrame:
     """``importance.parquet`` rows: per channel (a group) and output, the mean over units of the absolute sum of
-    the channel's attributions over the unit's window."""
+    the channel's attributions over the unit's window. ``round_`` is the rows' ``round`` (``tables.round_label``)."""
     rows = []
     for output in gradients.outputs:
         values, mask = _as_units(inputs, gradients.values[output])
         by_channel = values.sum(axis=(1, 2))
         for c, channel in enumerate(inputs.channels):
             rows.append({"method": "integrated_gradients", "kind": "group", "input": channel, "output": output,
-                         "statistic": "mean_abs", "scale": gradients.scale,
+                         "statistic": "mean_abs", "round": round_, "scale": gradients.scale,
                          "value": float(np.abs(by_channel[:, c]).mean()) if len(by_channel) else 0.0,
                          "ci_low": np.nan, "ci_high": np.nan, "n_people": int(n_people),
                          "n_units": int(len(by_channel))})

@@ -78,7 +78,7 @@ def test_the_latest_state_wins_and_nothing_counted_is_getting_started():
     lines = [f"{ROUNDS}:  10%|#         | 2/18 [00:01<00:08]", "fitting...",
              f"{ROUNDS}:  22%|##2       | 4/18 [00:02<00:07]"]
     assert _main(lines).n_done == 4
-    nothing = view.read_progress(["store root   : /r", "task         : trait_supervised"])
+    nothing = view.read_progress(["dataset folder : /r", "task         : trait_supervised"])
     assert nothing == view.RunProgress(main=None) and nothing.fraction is None
     assert view.running_words(STARTED, nothing) == f"{_since()} · {view.STARTING_WORDS}"
     assert view.read_progress([]) == view.RunProgress(main=None)

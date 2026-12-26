@@ -118,8 +118,9 @@ def test_skdh_endpoints_nan_when_absent_from_nightly():
 def test_tst_waso_epoch_counted_from_epoch_sleep_stage():
     epochs = _epochs(
         [
-            ("2026-01-01 22:00:00", "awake_in_spt"),
+            ("2026-01-01 22:00:00", "awake_in_spt"),  # before the first asleep: latency
             ("2026-01-01 23:00:00", "asleep"),
+            ("2026-01-01 23:30:00", "awake_in_spt"),
             ("2026-01-02 00:00:00", "asleep"),
             ("2026-01-02 05:00:00", "wake"),  # unmatched-minute artifact, still in window
         ]
@@ -127,7 +128,64 @@ def test_tst_waso_epoch_counted_from_epoch_sleep_stage():
     result = sleep.aggregate_sleep_episodes(epochs, _nightly())
     assert len(result) == 1
     assert result["TST_epoch"].iloc[0] == pytest.approx(2 * 60 / 60.0)  # 2 asleep epochs
-    assert result["WASO_epoch"].iloc[0] == pytest.approx(1 * 60 / 60.0)  # 1 awake_in_spt epoch
+    assert result["WASO_epoch"].iloc[0] == pytest.approx(1 * 60 / 60.0)  # 1 awake between them
+
+
+def _minute_night(stages, *, start="2026-01-01 22:00:00", epoch_length_s=60):
+    """One night of consecutive epochs from ``start``, its sleep period exactly covering them."""
+    timestamps = pd.date_range(start, periods=len(stages), freq=f"{epoch_length_s}s")
+    epochs = _epochs(list(zip(timestamps, stages)), epoch_length_s=epoch_length_s)
+    end = timestamps[-1] + pd.Timedelta(epoch_length_s, unit="s")
+    return epochs, _nightly(tso_start=str(timestamps[0]), tso_end=str(end))
+
+
+def test_waso_epoch_counts_only_the_wake_between_the_first_and_last_epoch_asleep():
+    # Three minutes awake before the first minute asleep (the sleep latency), two awake after the
+    # last (the final awakening), and, between them, two awake and one not worn. WASO is the wake
+    # between the first and the last minute asleep: 2 minutes, not the 7 awake in the whole period.
+    # The not-worn epoch has no stage and counts as neither.
+    stages = [
+        "awake_in_spt", "awake_in_spt", "awake_in_spt",
+        "asleep", "awake_in_spt", None, "awake_in_spt", "asleep",
+        "awake_in_spt", "awake_in_spt",
+    ]
+    epochs, nightly = _minute_night(stages)
+    result = sleep.aggregate_sleep_episodes(epochs, nightly)
+    assert result["WASO_epoch"].iloc[0] == pytest.approx(2.0)
+    assert result["TST_epoch"].iloc[0] == pytest.approx(2.0)
+    assert result["sleep_latency_epoch"].iloc[0] == pytest.approx(3.0)
+
+
+def test_waso_epoch_is_counted_in_minutes_at_any_epoch_length():
+    stages = ["awake_in_spt", "asleep", "awake_in_spt", "awake_in_spt", "asleep", "awake_in_spt"]
+    epochs, nightly = _minute_night(stages, epoch_length_s=30)
+    result = sleep.aggregate_sleep_episodes(epochs, nightly)
+    assert result["WASO_epoch"].iloc[0] == pytest.approx(2 * 30 / 60.0)
+
+
+def test_waso_epoch_matches_skdh_wake_after_sleep_onset_on_a_worn_night():
+    # skdh's own endpoint, the one `WASO` is read from, on the same minutes: on a fully worn night of
+    # minute epochs the two agree, whatever the pattern of sleep and wake.
+    from skdh.sleep.endpoints import WakeAfterSleepOnset
+
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        asleep = rng.random(120) < 0.7
+        asleep[:5] = False  # some latency
+        stages = np.where(asleep, "asleep", "awake_in_spt").tolist()
+        epochs, nightly = _minute_night(stages)
+        result = sleep.aggregate_sleep_episodes(epochs, nightly)
+        assert result["WASO_epoch"].iloc[0] == pytest.approx(WakeAfterSleepOnset().predict(asleep))
+
+
+def test_waso_epoch_missing_when_no_epoch_is_asleep():
+    # Wake after sleep onset is undefined without a sleep onset: missing, as skdh's endpoint and
+    # sleep_latency_epoch are, never the whole awake period and never a zero.
+    epochs, nightly = _minute_night(["awake_in_spt"] * 4 + [None] * 2)
+    result = sleep.aggregate_sleep_episodes(epochs, nightly)
+    assert np.isnan(result["WASO_epoch"].iloc[0])
+    assert result["TST_epoch"].iloc[0] == pytest.approx(0.0)
+    assert np.isnan(result["sleep_latency_epoch"].iloc[0])
 
 
 def test_coverage_fraction_excludes_null_sleep_stage_epochs():
@@ -418,57 +476,242 @@ def test_low_coverage_night_is_flagged():
     assert "LOW_COVERAGE" in _qc_flags(result)
 
 
-def test_night_whose_day_window_runs_past_the_recording_is_flagged():
-    epochs = _fully_worn_night()
-    nightly = _plausible_night()
-    # skdh's own day-window columns; the window extends beyond the epochs, so
-    # the night had only part of its 24h to detect a sleep period in.
-    nightly["day_start_timestamp"] = pd.Timestamp("2026-01-01 12:00:00")
-    nightly["day_end_timestamp"] = pd.Timestamp("2026-01-02 12:00:00")
+def _recording(start, end, *, asleep=("2026-01-01 22:00", "2026-01-02 06:00"), session_id="ses-001",
+               off=None, epoch_length_s=60):
+    """Epochs from ``start`` up to ``end``, asleep between the two times of ``asleep``, not worn between those of
+    ``off``."""
+    times = pd.date_range(start, end, freq=f"{epoch_length_s}s", inclusive="left")
+    stage = np.where((times >= pd.Timestamp(asleep[0])) & (times < pd.Timestamp(asleep[1])), "asleep", "wake")
+    epochs = _epochs(list(zip(times, stage)), session_id=session_id, epoch_length_s=epoch_length_s)
+    worn = np.ones(len(times), dtype=bool)
+    if off is not None:
+        worn = ~((times >= pd.Timestamp(off[0])) & (times < pd.Timestamp(off[1])))
+    epochs["wear_flag"] = pd.array(worn, dtype="boolean")
+    return epochs
 
-    assert "TRUNCATED_DAY_WINDOW" in _qc_flags(sleep.aggregate_sleep_episodes(epochs, nightly))
+
+def _night_in(day_start, day_end, *, opens="2026-01-01 12:00", session_id="ses-001", **kwargs):
+    """The night of 1 January as ``detect_sleep`` gives it: its day window as recorded, and when that opens."""
+    nightly = _plausible_night(**kwargs)
+    nightly["session_id"] = pd.array([session_id], dtype="string")
+    nightly["day_start_timestamp"] = [f"{pd.Timestamp(day_start):%Y-%m-%d %H:%M:%S.%f}"]
+    nightly["day_end_timestamp"] = [f"{pd.Timestamp(day_end):%Y-%m-%d %H:%M:%S.%f}"]
+    if opens is not None:
+        nightly["day_window_start"] = [pd.Timestamp(opens)]
+    return nightly
+
+
+# --- too few valid hours in the night's noon-to-noon day: GGIR's includenightcrit --------------------
+
+
+def test_a_recording_that_stops_after_waking_keeps_its_last_night():
+    # Awake at 06:00, the device handed back at 08:00: 20 valid hours, and the sleep is whole. The check this
+    # replaced failed the night because the recording stopped before noon.
+    epochs = _recording("2026-01-01 08:00", "2026-01-02 08:00")
+    night = _night_in("2026-01-01 12:00", "2026-01-02 07:59:59.96")
+    result = sleep.aggregate_sleep_episodes(epochs, night)
+    assert _qc_flags(result) == set()
+    assert result["night_qc_pass"].iloc[0]
+
+
+@pytest.mark.parametrize(
+    "start, end, flagged",
+    [
+        ("2026-01-01 20:00", "2026-01-02 13:00", False),  # 16 hours to noon: exactly the bound passes
+        ("2026-01-01 20:01", "2026-01-02 13:00", True),   # a minute less does not
+        ("2026-01-01 08:00", "2026-01-02 07:00", False),  # 19 hours, cut short at the end
+        ("2026-01-01 14:59", "2026-01-02 06:59", False),  # 16 hours, cut short at both ends
+        ("2026-01-01 15:00", "2026-01-02 06:59", True),
+    ],
+)
+def test_the_first_and_the_last_night_are_judged_by_the_same_sixteen_hours(start, end, flagged):
+    epochs = _recording(start, end)
+    noon, next_noon = pd.Timestamp("2026-01-01 12:00"), pd.Timestamp("2026-01-02 12:00")
+    last_sample = pd.Timestamp(end) - pd.Timedelta(40, "ms")
+    night = _night_in(max(pd.Timestamp(start), noon), min(last_sample, next_noon))
+    flags = _qc_flags(sleep.aggregate_sleep_episodes(epochs, night))
+    assert flags == ({"TOO_FEW_VALID_HOURS"} if flagged else set())
+
+
+def test_time_not_worn_is_not_valid_wherever_in_the_day_it_falls():
+    night = _night_in("2026-01-01 12:00", "2026-01-02 12:00")
+    whole = ("2026-01-01 08:00", "2026-01-02 14:00")
+    eight_off = _recording(*whole, off=("2026-01-01 12:00", "2026-01-01 20:00"))
+    nine_off = _recording(*whole, off=("2026-01-01 12:00", "2026-01-01 21:00"))
+    # Off before the day opens: not this night's day.
+    before = _recording(*whole, off=("2026-01-01 08:00", "2026-01-01 12:00"))
+    assert _qc_flags(sleep.aggregate_sleep_episodes(eight_off, night)) == set()
+    assert _qc_flags(sleep.aggregate_sleep_episodes(nine_off, night)) == {"TOO_FEW_VALID_HOURS"}
+    assert _qc_flags(sleep.aggregate_sleep_episodes(before, night)) == set()
+
+
+def test_wear_that_is_not_known_is_not_valid():
+    epochs = _recording("2026-01-01 08:00", "2026-01-02 14:00")
+    epochs.loc[epochs["timestamp"].between("2026-01-01 12:00", "2026-01-01 21:00"), "wear_flag"] = pd.NA
+    night = _night_in("2026-01-01 12:00", "2026-01-02 12:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == {"TOO_FEW_VALID_HOURS"}
+
+
+def test_epochs_without_wear_are_refused_where_the_valid_hours_need_it():
+    epochs = _recording("2026-01-01 08:00", "2026-01-02 14:00").drop(columns="wear_flag")
+    night = _night_in("2026-01-01 12:00", "2026-01-02 12:00")
+    with pytest.raises(ValueError, match="epochs has no column 'wear_flag'.*valid hours.*min_night_valid_hours=0"):
+        sleep.aggregate_sleep_episodes(epochs, night)
+    # With the check switched off nothing reads the column, and the other checks still run.
+    whole = sleep.aggregate_sleep_episodes(epochs, night, min_night_valid_hours=0)
+    assert _qc_flags(whole) == set()
+    late = _night_in("2026-01-01 12:00", "2026-01-02 12:00", tso_end="2026-01-01 23:00", total_sleep_time=50.0,
+                     wake_after_sleep_onset=0.0)
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, late, min_night_valid_hours=0)) == {"TSO_TOO_SHORT"}
+
+
+def test_the_bound_on_valid_hours_is_the_callers_and_zero_switches_it_off():
+    epochs = _recording("2026-01-01 20:01", "2026-01-02 13:00")
+    night = _night_in("2026-01-01 20:01", "2026-01-02 12:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night, min_night_valid_hours=15)) == set()
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night, min_night_valid_hours=0)) == set()
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == {"TOO_FEW_VALID_HOURS"}
+
+
+def test_a_later_deployment_adds_no_valid_hours_and_a_back_to_back_one_does():
+    # ses-001 is handed back at 07:00 with 14 valid hours in the night's day; ses-002 records 09:00 to 14:00.
+    first = _recording("2026-01-01 17:00", "2026-01-02 07:00")
+    night = _night_in("2026-01-01 17:00", "2026-01-02 06:59:59.96")
+    later = _recording("2026-01-02 09:00", "2026-01-02 14:00", session_id="ses-002")
+    apart = pd.concat([first, later], ignore_index=True)
+    assert _qc_flags(sleep.aggregate_sleep_episodes(apart, night)) == {"TOO_FEW_VALID_HOURS"}
+    # Back to back, the two are one recording: 19 hours to noon.
+    straight_on = _recording("2026-01-02 07:00", "2026-01-02 14:00", session_id="ses-002")
+    together = pd.concat([first, straight_on], ignore_index=True)
+    assert _qc_flags(sleep.aggregate_sleep_episodes(together, night)) == set()
+
+
+def test_a_back_to_back_deployment_before_the_nights_own_counts_too():
+    # The night is found in ses-002, which starts at 21:00; ses-001 ran up to then from 14:00. Only the time the
+    # day window opens at (noon) says that ses-001's hours are this night's.
+    first = _recording("2026-01-01 14:00", "2026-01-01 21:00", session_id="ses-001")
+    second = _recording("2026-01-01 21:00", "2026-01-02 11:00", session_id="ses-002")
+    epochs = pd.concat([first, second], ignore_index=True)
+    night = _night_in("2026-01-01 21:00", "2026-01-02 10:59:59.96", session_id="ses-002")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == set()
+    without = night.drop(columns="day_window_start")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, without)) == {"TOO_FEW_VALID_HOURS"}
+
+
+@pytest.mark.parametrize(
+    "start, day_start, end, day_end",
+    [
+        ("2026-01-01 20:00", "2026-01-01 20:00:40.5", "2026-01-02 13:00", "2026-01-02 12:00:00.02"),
+        ("2026-01-01 20:00", "2026-01-01 20:00:40.5", "2026-01-02 13:00", "2026-01-02 11:59:59.98"),
+        ("2026-01-01 08:00", "2026-01-01 11:59:59.98", "2026-01-02 04:00", "2026-01-02 03:59:20.5"),
+        ("2026-01-01 08:00", "2026-01-01 12:00:00.02", "2026-01-02 04:00", "2026-01-02 03:59:20.5"),
+    ],
+)
+def test_nights_given_without_the_time_their_day_opens_at_are_judged_the_same(start, day_start, end, day_end):
+    # Sixteen hours either way: an edge epoch recorded in part counts whole, and the sample nearest noon, just
+    # before it or just after, moves no epoch from one day to the next.
+    epochs = _recording(start, end, asleep=("2026-01-01 22:00", "2026-01-02 02:00"))
+    night = _night_in(day_start, day_end, tso_end="2026-01-02 02:00", total_sleep_time=200.0, wake_after_sleep_onset=0.0)
+    for nightly in (night, night.drop(columns="day_window_start")):
+        assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, nightly)) == set()
+        assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, nightly, min_night_valid_hours=16.01)) == {
+            "TOO_FEW_VALID_HOURS"}
+
+
+def test_the_valid_hours_are_the_same_at_an_hourly_epoch():
+    epochs = _recording("2026-01-01 20:00", "2026-01-02 13:00", epoch_length_s=3600)
+    night = _night_in("2026-01-01 20:00", "2026-01-02 12:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == set()
+    epochs = _recording("2026-01-01 21:00", "2026-01-02 13:00", epoch_length_s=3600)
+    night = _night_in("2026-01-01 21:00", "2026-01-02 12:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == {"TOO_FEW_VALID_HOURS"}
+
+
+# --- sleep that runs up to the start or the end of the recording --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "gap_s, flagged",
+    [(0, True), (149.95, True), (154.95, True), (155, False), (600, False)],
+)
+def test_sleep_under_way_as_the_recording_stops_is_flagged(gap_s, flagged):
+    # 149.95 to 154.95 s is the nearest the method can place the end of a period to the last sample.
+    last_sample = pd.Timestamp("2026-01-02 06:00:20")
+    epochs = _recording("2026-01-01 08:00", "2026-01-02 06:01")
+    night = _night_in("2026-01-01 12:00", last_sample, tso_end=last_sample - pd.Timedelta(gap_s, "s"))
+    flags = _qc_flags(sleep.aggregate_sleep_episodes(epochs, night))
+    assert flags == ({"SLEEP_AT_RECORDING_EDGE"} if flagged else set())
+
+
+@pytest.mark.parametrize("gap_s, flagged", [(0, True), (150, True), (155, False), (600, False)])
+def test_sleep_under_way_as_the_recording_starts_is_flagged_alike(gap_s, flagged):
+    first_sample = pd.Timestamp("2026-01-01 19:30:40.123456789")
+    epochs = _recording("2026-01-01 19:30", "2026-01-02 14:00")
+    night = _night_in(first_sample, "2026-01-02 12:00", tso_start=first_sample + pd.Timedelta(gap_s, "s"))
+    flags = _qc_flags(sleep.aggregate_sleep_episodes(epochs, night))
+    assert flags == ({"SLEEP_AT_RECORDING_EDGE"} if flagged else set())
+
+
+def test_the_edge_is_the_first_sample_and_not_the_first_epochs_start():
+    # At hourly epochs the first epoch starts 40 minutes before the first sample.
+    first_sample = pd.Timestamp("2026-01-01 19:40")
+    epochs = _recording("2026-01-01 19:00", "2026-01-02 14:00", epoch_length_s=3600)
+    night = _night_in(first_sample, "2026-01-02 12:00", tso_start=first_sample + pd.Timedelta(150, "s"))
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == {"SLEEP_AT_RECORDING_EDGE"}
+
+
+def test_sleep_at_a_day_windows_edge_inside_the_recording_is_not_at_the_recordings():
+    # The window opens at noon, and the recording two hours before it.
+    epochs = _recording("2026-01-01 10:00", "2026-01-02 14:00")
+    night = _night_in("2026-01-01 12:00", "2026-01-02 12:00", tso_start="2026-01-01 12:02:30",
+                      tso_end="2026-01-01 20:00", total_sleep_time=400.0)
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == set()
 
 
 def _night_at_a_deployment_edge(second_session_start):
-    """ses-001's last night, whose day window runs past ses-001's final epoch.
-
-    A later ses-002 starts at ``second_session_start``. The night's window ends
-    at noon on 01-02 and ses-001's last epoch is 01-02 06:00.
-    """
-    first = _epochs(
-        [(t, "asleep") for t in pd.date_range("2026-01-01 22:00", "2026-01-02 06:00", freq="60s")],
-        session_id="ses-001",
-    )
-    second = _epochs(
-        [(t, "wake") for t in pd.date_range(second_session_start, periods=600, freq="60s")],
-        session_id="ses-002",
-    )
-    nightly = _plausible_night()
-    nightly["session_id"] = pd.array(["ses-001"], dtype="string")
-    nightly["day_start_timestamp"] = pd.Timestamp("2026-01-01 22:00:00")
-    nightly["day_end_timestamp"] = pd.Timestamp("2026-01-02 12:00:00")
-    return pd.concat([first, second], ignore_index=True), nightly
+    """ses-001 stops at 06:00 with the person asleep; a later ses-002 starts at ``second_session_start``."""
+    first = _recording("2026-01-01 08:00", "2026-01-02 06:00", session_id="ses-001")
+    second = _recording(second_session_start, pd.Timestamp(second_session_start) + pd.Timedelta(10, "h"),
+                        session_id="ses-002")
+    night = _night_in("2026-01-01 12:00", "2026-01-02 05:59:59.96", tso_end="2026-01-02 05:57:30")
+    return pd.concat([first, second], ignore_index=True), night
 
 
 def test_a_night_cut_off_by_its_deployments_end_is_flagged_despite_a_later_one():
-    # Measured against the participant's whole recording, a deployment weeks
-    # later made this night look complete, and it passed QC as a real one.
-    epochs, nightly = _night_at_a_deployment_edge("2026-02-01 10:00")
-    assert "TRUNCATED_DAY_WINDOW" in _qc_flags(sleep.aggregate_sleep_episodes(epochs, nightly))
+    # Measured against the participant's whole recording, a deployment weeks later made this night look complete.
+    epochs, night = _night_at_a_deployment_edge("2026-02-01 10:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == {"SLEEP_AT_RECORDING_EDGE"}
 
 
-def test_a_night_whose_deployment_runs_straight_into_the_next_is_not_truncated():
-    # Back-to-back sessions are one recording, so the window is fully covered.
-    epochs, nightly = _night_at_a_deployment_edge("2026-01-02 06:01")
-    assert "TRUNCATED_DAY_WINDOW" not in _qc_flags(sleep.aggregate_sleep_episodes(epochs, nightly))
+def test_a_night_whose_deployment_runs_straight_into_the_next_is_at_no_edge():
+    # Back-to-back sessions are one recording, which goes on.
+    epochs, night = _night_at_a_deployment_edge("2026-01-02 06:00")
+    assert _qc_flags(sleep.aggregate_sleep_episodes(epochs, night)) == set()
 
 
-def test_missing_day_window_columns_skip_the_truncation_check():
-    # nightly's day-window columns aren't part of any schema this package
-    # owns, so their absence must not raise.
-    result = sleep.aggregate_sleep_episodes(_fully_worn_night(), _plausible_night())
+def test_missing_day_window_columns_skip_both_checks():
+    # A night at both edges of a recording of eight hours, given without its day window: nothing to judge it by.
+    # The epochs need no wear_flag then either.
+    epochs = _recording("2026-01-01 22:00", "2026-01-02 06:00").drop(columns="wear_flag")
+    result = sleep.aggregate_sleep_episodes(epochs, _plausible_night())
+    assert _qc_flags(result) == set()
 
-    assert "TRUNCATED_DAY_WINDOW" not in _qc_flags(result)
+
+def test_no_check_writes_the_retired_code():
+    assert "TRUNCATED_DAY_WINDOW" not in sleep.NIGHT_QC_FLAGS
+    assert sleep.RETIRED_NIGHT_QC_FLAGS == ("TRUNCATED_DAY_WINDOW",)
+
+
+# --- the night ends at waking ----------------------------------------------------------------------
+
+
+def test_an_epoch_that_starts_exactly_at_wake_time_is_not_in_the_night():
+    epochs = _recording("2026-01-01 08:00", "2026-01-02 14:00", asleep=("2026-01-01 22:00", "2026-01-02 06:01"))
+    exact = sleep.aggregate_sleep_episodes(epochs, _plausible_night(tso_end="2026-01-02 06:00:00"))
+    # One nanosecond past the minute, as the times used to be stored, took the next minute in.
+    late = sleep.aggregate_sleep_episodes(epochs, _plausible_night(tso_end="2026-01-02 06:00:00.000000001"))
+    assert exact["TST_epoch"].iloc[0] == 480.0
+    assert late["TST_epoch"].iloc[0] == 481.0
 
 
 def test_absent_skdh_endpoints_do_not_flag():
@@ -568,6 +811,7 @@ def test_every_flag_attach_night_qc_writes_is_in_the_declared_vocabulary():
             "wake_time": pd.to_datetime(["2026-01-02 00:30:00"]),
             "day_start_timestamp": pd.to_datetime(["2025-12-31 12:00:00"]),
             "day_end_timestamp": pd.to_datetime(["2026-01-02 12:00:00"]),
+            "night_valid_hours": [3.0],
             "tso_duration_min": [60.0],
             "TST": [200.0],
             "WASO": [-5.0],
@@ -577,9 +821,60 @@ def test_every_flag_attach_night_qc_writes_is_in_the_declared_vocabulary():
         }
     )
     sleep.attach_night_qc(result, epoch_span=(
-        pd.Timestamp("2026-01-01 00:00:00"), pd.Timestamp("2026-01-02 00:00:00")
+        pd.Timestamp("2026-01-01 00:00:00"), pd.Timestamp("2026-01-02 00:30:00")
     ))
     written = set(result["night_qc_flags"].iloc[0].split(","))
-    assert written <= set(sleep.NIGHT_QC_FLAGS)
-    assert len(written) >= 7
+    # Every code but the one that contradicts another raised here (a period cannot be both too short and too long).
+    assert written == set(sleep.NIGHT_QC_FLAGS) - {"TSO_TOO_LONG"}
     assert len(set(sleep.NIGHT_QC_FLAGS)) == len(sleep.NIGHT_QC_FLAGS)
+
+
+# --- the settings and the epoch length, refused before any work ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "settings, error, match",
+    [
+        ({"min_tso_duration_min": -1.0}, ValueError, "min_tso_duration_min must be 0 or more"),
+        ({"min_tso_duration_min": float("inf")}, ValueError, "min_tso_duration_min must be a finite number"),
+        ({"max_tso_duration_min": 120.0}, ValueError, "max_tso_duration_min must be at least"),
+        ({"max_tso_duration_min": float("nan")}, ValueError, "max_tso_duration_min must be"),
+        ({"min_night_coverage_fraction": 1.2}, ValueError, "min_night_coverage_fraction must be a share from 0 to 1"),
+        ({"min_night_coverage_fraction": None}, TypeError, "min_night_coverage_fraction must be a share"),
+        ({"min_night_valid_hours": -1}, ValueError, "min_night_valid_hours must be 0 or more"),
+        ({"min_night_valid_hours": 25}, ValueError, "min_night_valid_hours must be 24 or less"),
+        ({"min_night_valid_hours": "16"}, TypeError, "min_night_valid_hours must be a number"),
+    ],
+)
+def test_check_settings_refuses_by_name(settings, error, match):
+    with pytest.raises(error, match=match):
+        sleep.check_settings(**settings)
+
+
+def test_check_settings_allows_no_upper_bound_and_the_edges():
+    sleep.check_settings(min_tso_duration_min=0.0, max_tso_duration_min=float("inf"),
+                         min_night_coverage_fraction=1.0)
+    sleep.check_settings(min_tso_duration_min=180.0, max_tso_duration_min=180.0,
+                         min_night_coverage_fraction=0.0)
+
+
+def test_check_settings_takes_the_step_s_own_names_and_defaults():
+    import inspect
+
+    step = inspect.signature(sleep.aggregate_sleep_episodes).parameters
+    for name, parameter in inspect.signature(sleep.check_settings).parameters.items():
+        assert parameter.kind is parameter.KEYWORD_ONLY
+        assert step[name].default == parameter.default
+
+
+def test_bounds_out_of_order_are_refused_before_the_nights_are_read():
+    with pytest.raises(ValueError, match="max_tso_duration_min must be at least"):
+        sleep.aggregate_sleep_episodes(None, None, min_tso_duration_min=600.0, max_tso_duration_min=500.0)
+
+
+def test_an_epoch_length_that_does_not_divide_a_day_is_refused():
+    """Epochs start at midnight and the epoch holding onset is found counting from 1970: one grid
+    only where the length divides a day, so 7 s (which does not) is refused, not miscounted."""
+    epochs = _epochs([("2026-01-01 22:00:00", "asleep"), ("2026-01-01 22:00:07", "asleep")], epoch_length_s=7)
+    with pytest.raises(ValueError, match="must divide 86400"):
+        sleep.aggregate_sleep_episodes(epochs, _nightly())

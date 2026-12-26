@@ -265,6 +265,8 @@ def test_pool_moves_the_learner_alone_and_n_clusters_the_setting(base_root, tmp_
     ({"rungs": {"hgb": {"model": "hgb", "sources": [SOURCE]}}}, "not clustering models|clustering"),
     ({"selection": {"metric": "ami", "level": "unit"}}, "selection.level"),
     ({"weighting": "per_person"}, "weight"),
+    ({"metrics": {"report": [], "threshold_policy": None}}, "no metric asked for"),
+    ({"metrics": {"report": ["ami", "ami"], "threshold_policy": None}}, "a metric is named twice"),
 ])
 def test_a_clustering_spec_is_refused_at_loading(tmp_path, change, match):
     from riseup import experiments
@@ -279,8 +281,11 @@ def test_a_label_free_rung_stays_refused_in_a_supervised_task(tmp_path):
     from riseup import experiments
 
     body = json.loads(_spec(tmp_path, FIXED, task=kr.TASK).read_text(encoding="utf-8"))
-    with pytest.raises((ex.ExperimentError, ValueError), match="label"):
+    with pytest.raises((ex.ExperimentError, ValueError), match="label") as refused:
         experiments.load(body)
+    # It names the task where such a rung is admitted, and no task the public documentation holds out.
+    assert "admitted in a clustering task (trait_unsupervised), not in this" in str(refused.value)
+    assert "novelty" not in str(refused.value) and "(state)" not in str(refused.value)
 
 
 UNLABELLED = {"task": "trait_unsupervised", "labelling": None, "split": kr.SPLIT, "unit": dict(kr.TASK["unit"])}
@@ -430,6 +435,29 @@ def test_explaining_a_descriptive_kept_model_is_refused_naming_its_protocol(base
     assert code == 1 and "protocol is 'descriptive'" in capsys.readouterr().err
 
 
+def test_explaining_a_chosen_clustering_kept_model_is_refused_by_the_plan(base_root, tmp_path, capsys):
+    """A single_split clustering chosen on AMI records a selection, so the runner finds a metric to score
+    permutation importance by; its outputs are cluster assignments all the same, which no explanation reads.
+    The plan refuses it with the reason (exit 1), the dry run included, before anything is scored."""
+    from riseup.models import explain as explain_pkg
+    from riseup.models.explain import explanations
+    from riseup.run import explain as runner
+
+    root = _copy(base_root, tmp_path / "root")
+    assert kr.run_experiment(root, _spec(root / "specs", {"kmeans": FIXED["kmeans"]})) == 0
+    record = _record(root)
+    assert record["spec"]["protocol"] == "single_split" and record["spec"]["selection"]["metric"] == "ami"
+    reference = f"{record['analysis_id']}/kmeans"
+    capsys.readouterr()
+    code = runner.main(["--data-root", str(root), "--kept", reference, "--dry-run"])
+    err = capsys.readouterr().err
+    assert code == 1 and "REFUSED" in err and "clustering" in err, err
+    with pytest.raises(explain_pkg.ExplainRefused, match="clustering"):
+        explanations.plan(root, reference, methods=["permutation"],
+                          scoring=explanations.Scoring(metric="ami", level="participant", aggregation="key_value",
+                                                       n_draws=20, seed=0, source="default"))
+
+
 @pytest.mark.parametrize("change,match", [
     ({"selection": {"metric": "ami", "level": "participant"}}, "chooses nothing"),
     ({"refit": True}, "chooses nothing"),
@@ -549,6 +577,19 @@ def test_ami_needs_a_representative_sample(tmp_path):
         experiments.load(body)
 
 
+def test_the_enrichment_is_recorded_only_where_a_representative_sample_is_named(base_root, tmp_path):
+    """Each cluster's share of a class moves with the sampling fractions, so a case-control task (no representative
+    sample) records no enrichment in its readings, as its groupings' overlap reads none; ``"all"`` records it."""
+    label_free = {"metrics": ("silhouette", "davies_bouldin"), "selection": {"metric": "silhouette",
+                                                                              "level": "participant"}}
+    case_control = {k: v for k, v in TASK.items() if k != "representative"}
+    for task, recorded in ((case_control, False), (TASK, True)):
+        root = _copy(base_root, tmp_path / f"root-{recorded}")
+        assert kr.run_experiment(root, _spec(root / "specs", FIXED, task=task, **label_free)) == 0
+        readings = _record(root)["clustering"]["readings"]
+        assert readings and all(("enrichment" in r) is recorded for r in readings), task
+
+
 def test_a_value_label_file_the_package_wrote_is_refused_as_a_grouping_at_planning(base_root, tmp_path):
     """A value label file made by the package's own writer (``riseup.run.labels --kind value``), whose catalogue
     entry records its kind under ``built_from`` (``outcomes.labels``), named as a grouping: refused at planning,
@@ -590,3 +631,28 @@ def test_the_page_says_what_a_searched_number_of_clusters_tried_and_what_won(bas
     (line,) = results_view.search_words(_json.loads(record_path.read_text(encoding="utf-8")))
     assert line.startswith("kmeans tried 2, 3 and 4 clusters; ")
     assert " scored best " in line and "the next best " in line and "so the results below use " in line
+
+
+
+def test_a_descriptive_model_run_under_several_seeds_is_scored_and_recorded(base_root, tmp_path):
+    """Each seed's rows and their summary over seeds (``<base>@seeds``) take the rung's mark, as under a protocol
+    that chooses: a descriptive experiment with seeds is recorded, its rows listed without a choice."""
+    root = _copy(base_root, tmp_path / "root")
+    rungs = {"kmeans2": {**DESCRIBING["kmeans2"], "seeds": [0, 1, 2]}, "ward": DESCRIBING["ward"]}
+    assert kr.run_experiment(root, _descriptive(root / "specs", rungs)) == 0
+    results = pd.read_parquet(next((root / "analysis").glob("*/results.parquet")))
+    assert {"kmeans2@seed0", "kmeans2@seeds", "ward"} <= set(results["rung"])
+    assert set(results["choice"]) == {"no_choice"}
+
+
+def test_the_experiments_view_counts_a_descriptive_models_seeds_once(base_root, tmp_path):
+    """``n_rungs`` counts each model once wherever it is run with several seeds, a descriptive experiment's
+    included: k-means under three seeds and Ward are two models."""
+    from riseup.analysis import leaderboard
+
+    root = _copy(base_root, tmp_path / "root")
+    rungs = {"kmeans2": {**DESCRIBING["kmeans2"], "seeds": [0, 1, 2]}, "ward": DESCRIBING["ward"]}
+    assert kr.run_experiment(root, _descriptive(root / "specs", rungs)) == 0
+    assert set(_record(root)["described"]) == {"kmeans2@seed0", "kmeans2@seed1", "kmeans2@seed2", "ward"}
+    node = _round_dirs(root)[0].split("/")[0]
+    assert leaderboard.experiments_view(root, node)["n_rungs"].tolist() == [2]

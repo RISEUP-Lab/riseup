@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
-import importlib.metadata
 import json
 import math
 import pathlib
@@ -88,10 +87,10 @@ DEFAULT_SEED: int = 0
 SESSION_START_HOUR: int = 20
 
 #: And lasts this many hours: to 13:00 two days later. It holds calendar day 1
-#: whole and two complete nights for every subtype, and it runs an hour past
-#: the sleep detector's noon boundary between day windows: a recording ending
-#: exactly at noon leaves its last night's window ending at its last sample,
-#: which the night's quality check reads as truncated (``TRUNCATED_DAY_WINDOW``).
+#: whole and two complete nights for every subtype. From its start to the next
+#: noon there are 16 hours, the fewest valid hours the night's quality check
+#: accepts (``sleep_episodes.DEFAULT_MIN_NIGHT_VALID_HOURS``), so the first night
+#: passes only if the watch is worn through all of them.
 SESSION_HOURS: int = 41
 
 #: The first session starts on this date's evening; the next on the next
@@ -604,7 +603,7 @@ def start_days(n_participants: int, *, session_hours: int = SESSION_HOURS) -> li
     while len(days) < n_participants:
         day = next_start_day(day, session_hours=session_hours)
         days.append(day)
-        day += pd.Timedelta(days=1)
+        day += pd.Timedelta(1, "D")
     return days
 
 
@@ -614,12 +613,13 @@ def _n_days(session_hours: int) -> int:
 
 
 def _severity(people: pd.DataFrame, seed: int, n_days: int) -> np.ndarray:
-    """``(n_people, n_days)``: 0 for a control; one draw from :data:`CASE_SEVERITY` per case, held."""
+    """``(n_people, n_days)``, a row per row of ``people``: 0 for a control; one draw from :data:`CASE_SEVERITY` per
+    case, held, from the person's own stream (``cohort.person_rng`` of their index label)."""
     severity = np.zeros((len(people), n_days))
-    for i, group in enumerate(people["group"].tolist()):
+    for row, (i, group) in enumerate(people["group"].items()):
         if group == cohort.GROUPS[1]:
-            draw = cohort.person_rng(seed, STREAMS["severity"], i).uniform(*CASE_SEVERITY)
-            severity[i] = round(float(draw), 3)
+            draw = cohort.person_rng(seed, STREAMS["severity"], int(i)).uniform(*CASE_SEVERITY)
+            severity[row] = round(float(draw), 3)
     return severity
 
 
@@ -638,22 +638,22 @@ def off_wrist_period(rng: np.random.Generator, *, day0: pd.Timestamp, nights: pd
     begin = int(rng.integers(OFF_WRIST_START_MIN[0], OFF_WRIST_START_MIN[1] + 1))
     length = int(rng.integers(OFF_WRIST_MINUTES[0], OFF_WRIST_MINUTES[1] + 1))
     day0 = pd.Timestamp(day0)
-    start = day0 + pd.Timedelta(days=1, minutes=begin)
+    start = day0 + pd.Timedelta(1, "D") + pd.Timedelta(begin, "min")
     first_night = nights[nights["night_date"] == day0]
     if len(first_night):
-        start = max(start, pd.Timestamp(first_night["wake_time"].iloc[0]).ceil("min") + pd.Timedelta(hours=1))
-    end_of_session = day0 + pd.Timedelta(hours=SESSION_START_HOUR + session_hours)
-    end = min(start + pd.Timedelta(minutes=length), end_of_session)
+        start = max(start, pd.Timestamp(first_night["wake_time"].iloc[0]).ceil("min") + pd.Timedelta(1, "h"))
+    end_of_session = day0 + pd.Timedelta(SESSION_START_HOUR + session_hours, "h")
+    end = min(start + pd.Timedelta(length, "min"), end_of_session)
     return (start, end) if start < end else None
 
 
 def _events(people: pd.DataFrame, nights: pd.DataFrame, seed: int, *, starts: pd.Series,
             session_hours: int) -> pd.DataFrame:
     """The one off-wrist period of each session (:func:`off_wrist_period`), drawn per person from their own
-    ``events`` stream."""
+    ``events`` stream (``cohort.person_rng`` of their index label)."""
     rows = []
-    for i, pid in enumerate(people["participant_id"].tolist()):
-        rng = cohort.person_rng(seed, STREAMS["events"], i)
+    for i, pid in people["participant_id"].items():
+        rng = cohort.person_rng(seed, STREAMS["events"], int(i))
         period = off_wrist_period(rng, day0=starts[pid], nights=nights[nights["participant_id"] == pid],
                                   session_hours=session_hours)
         if period is not None:
@@ -714,23 +714,17 @@ def _dictionary() -> dict[str, dict[str, t.Any]]:
 
 
 def _description(seed: int, n_participants: int) -> dict[str, t.Any]:
-    """``dataset_description.json``, its keys in their stated order."""
-    version = importlib.metadata.version("riseup")
+    """``dataset_description.json``, its keys in their stated order, what every demo root says of itself
+    (``riseup.demo.description_about``) after ``DatasetType``."""
     return {
         "Name": NAME,
         "DatasetType": "raw",
-        "Description": "Invented people and invented data, made by RISE UP's demo generator for learning the "
-                       "software. Nobody's data; the effects are planted and have no clinical meaning.",
-        "License": "CC-BY-4.0",
-        "Authors": ["RISE UP"],
-        "HowToAcknowledge": "Synthetic data generated by RISE UP (https://github.com/RISEUP-Lab/riseup), "
-                            "Copyright (c) 2026 Imperial College London, CC BY 4.0.",
+        **riseup.demo.description_about(),
         "Acronym": ACRONYM,
         "TabularFileFormat": write.TABULAR_FORMAT,
         "DeploymentRegime": "episodic",
-        "RISEUPVersion": version,
-        "GeneratedBy": [{"Name": "riseup.run.demo", "Version": version,
-                         "CodeURL": "https://github.com/RISEUP-Lab/riseup"}],
+        "RISEUPVersion": riseup.demo.version(),
+        "GeneratedBy": riseup.demo.generated_by(),
         riseup.demo.DEMO_KEY: {"kind": "sessions", "seed": seed, "participants": n_participants},
     }
 
@@ -814,7 +808,7 @@ class SessionPlan:
     def session_start(self, i: int) -> pd.Timestamp:
         """Person ``i``'s recording start, naive local time."""
         pid = self.people["participant_id"].iloc[i]
-        return self.starts[pid] + pd.Timedelta(hours=SESSION_START_HOUR)
+        return self.starts[pid] + pd.Timedelta(SESSION_START_HOUR, "h")
 
     def minutes(self, i: int) -> pd.DataFrame:
         """Person ``i``'s minutes over their recording (``minutes.render``)."""
@@ -826,7 +820,7 @@ class SessionPlan:
             self.plan.days[self.plan.days["participant_id"] == pid],
             self.plan.nights[self.plan.nights["participant_id"] == pid],
             self.events[self.events["participant_id"] == pid],
-            start=start, end=start + pd.Timedelta(hours=self.session_hours), seed=self.seed,
+            start=start, end=start + pd.Timedelta(self.session_hours, "h"), seed=self.seed,
         )
 
 
@@ -884,8 +878,11 @@ def build(seed: int = DEFAULT_SEED, *, n_participants: int = N_PARTICIPANTS,
 
     def recordings() -> t.Iterator[tuple[str, bytes]]:
         # The one bar while a root is written: the writer has none of its own over the files.
+        # A person's row by position, their streams by index label (``cohort.person_rng``), as ``minutes.render``
+        # picks theirs.
         for i in tqdm(range(len(people)), desc="Making E4 recordings", unit="recording"):
-            rngs = {name: cohort.person_rng(seed, STREAMS[name], i) for name in ("acc", "temp", "eda", "bvp")}
+            label = int(people.index[i])
+            rngs = {name: cohort.person_rng(seed, STREAMS[name], label) for name in ("acc", "temp", "eda", "bvp")}
             yield from recording_files(e4, people["participant_id"].iloc[i], planned.session_start(i),
                                        planned.minutes(i), rngs, rates)
 

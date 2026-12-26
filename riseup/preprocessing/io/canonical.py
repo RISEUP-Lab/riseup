@@ -85,7 +85,7 @@ windows. This module does not write ``features/``; its sibling ``io/features.py`
 the derived feature store, does.
 
 **This module is the one writer of ``wearables/``**, and one of the package's
-few sanctioned writers (with ``io/features.py``, the QC record and the outcome
+few sanctioned writers (with ``io/features.py``, the quality record and the outcome
 writers). The rule they replace -- "no data written
 to disk inside the package" -- was aimed at writes happening as a *side effect*
 of computation, which is still forbidden. An explicit, opt-in store function is
@@ -157,14 +157,17 @@ storage, never on a local machine. Because ``root`` is always a parameter,
 identical code targets either location.
 """
 
+import dataclasses
 import datetime as dt
 import json
+import re
 import uuid
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, Mapping, NamedTuple, NoReturn
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.fs
@@ -280,6 +283,30 @@ _DATETIME_COLUMNS = {
     "daily": ["date"],
     "sessions": ["participants_timestamp"],
 }
+
+#: The columns of :data:`_DATETIME_COLUMNS` that hold a calendar date (a time
+#: at midnight), by table. A text file may write these as the date alone
+#: (``2025-03-03``); every other time column is a time of day, written in full.
+_CALENDAR_DATE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "coverage": ("date",),
+    "intervals": ("night_date",),
+    "daily": ("date",),
+}
+
+#: The declared dtypes a text table's parser reads as numbers itself; every
+#: other declared column is read as text and cast by :func:`_cast_text_column`.
+_NUMBER_DTYPES: tuple[str, ...] = ("float64", "int64", "Int64")
+
+#: A time as a text table may hold it: an ISO 8601 date, alone or with a time
+#: of day to the minute, second or a fraction of one (``2025-03-03``,
+#: ``2025-03-03 08:00:00``, ``2025-03-03T08:00:00.5``), and no time zone.
+_TEXT_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?")
+
+#: The date alone, as R's ``write.csv`` writes a time at midnight.
+_TEXT_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+#: A time of day followed by a time zone: ``Z``, or an offset such as ``+01:00``.
+_TEXT_ZONED = re.compile(r".*\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?(?:Z|[+-]\d{2}(?::?\d{2})?)")
 
 #: The columns of ``epochs`` the coverage table is built from. Reading only
 #: these is what keeps deriving it from a stored table cheap.
@@ -751,20 +778,31 @@ def resolve_format(
 
 
 def _epoch_length_of(epochs: pd.DataFrame, epoch_length_s: int | None) -> int:
-    """Derive the single ``epoch_length_s`` a frame carries.
+    """Derive the single ``epoch_length_s`` a frame carries, and refuse one the canonical tables do not hold.
 
-    Read off the frame rather than accepted as a parameter, because
-    ``assert_canonical_epochs`` has already proven it single-valued -- so the
-    filename and the data cannot disagree.
+    Read off the frame unless given, because ``assert_canonical_epochs`` has
+    already proven it single-valued -- so the filename and the data cannot
+    disagree. Whichever way it comes, it must be a whole number of seconds in
+    ``schema.ALLOWED_CANONICAL_EPOCH_LENGTHS_S``, checked here before anything is
+    written: the gates check the length of a table's rows, and an empty table
+    has none, so a length given for one (or ``7.9``, which ``int`` would make 7)
+    would otherwise name a file no reader expects. The writers' callers pass an
+    allowed length: the runners' parser choices and All of Us's 3,600 s.
     """
-    if epoch_length_s is not None:
-        return int(epoch_length_s)
-    if epochs.empty:
+    if epoch_length_s is None:
+        if epochs.empty:
+            raise ValueError(
+                "cannot derive epoch_length_s from an empty epochs frame -- pass "
+                "epoch_length_s= explicitly so the file is named correctly"
+            )
+        epoch_length_s = epochs["epoch_length_s"].iloc[0]
+    # `in` compares by value, so 60.0 is 60 and 7.9 is refused; a bool is refused by name, since True == 1.
+    if isinstance(epoch_length_s, bool) or epoch_length_s not in schema.ALLOWED_CANONICAL_EPOCH_LENGTHS_S:
         raise ValueError(
-            "cannot derive epoch_length_s from an empty epochs frame -- pass "
-            "epoch_length_s= explicitly so the file is named correctly"
+            f"epoch_length_s must be a whole number of seconds, one of "
+            f"{schema.ALLOWED_CANONICAL_EPOCH_LENGTHS_S}, got {epoch_length_s!r}"
         )
-    return int(epochs["epoch_length_s"].iloc[0])
+    return int(epoch_length_s)
 
 
 def table_stem(table: str, *, epoch_length_s: int | None = None) -> str:
@@ -917,9 +955,9 @@ def qc_path(root: Path, participant_id: str) -> Path:
 def discard_qc_summaries(
     root: StorePath, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> int:
-    """Remove every per-recording QC record under ``wearables/qc/``. Returns the count.
+    """Remove every per-participant quality record under ``wearables/qc/``. Returns the count.
 
-    What an ``overwrite`` rebuild calls before it writes: a QC record is written
+    What an ``overwrite`` rebuild calls before it writes: a quality record is written
     per participant as each batch lands, so without this a participant the
     rebuild refuses or no longer includes keeps the *previous* build's record
     beside tables that no longer describe them -- absence looking like data.
@@ -948,13 +986,13 @@ def discard_qc_summaries(
 
 
 def qc_records(root: StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None) -> list[StorePath]:
-    """The per-recording QC records the store holds (files named by :data:`QC_SUMMARY_STEM` under
+    """The per-participant quality records the store holds (files named by :data:`QC_SUMMARY_STEM` under
     ``wearables/qc/``), from a listing; no record is opened. Empty when there are none."""
     return _qc_records(root, filesystem)
 
 
 def _qc_records(root: StorePath, filesystem: "pyarrow.fs.FileSystem | None") -> list[StorePath]:
-    """The per-recording QC records under ``wearables/qc/``, from a listing: files named by
+    """The per-participant quality records under ``wearables/qc/``, from a listing: files named by
     :data:`QC_SUMMARY_STEM`, nothing else in the directory. Empty when it is absent."""
     directory = qc_dir(paths.location(root, filesystem))
     if not paths.is_dir(directory, filesystem):
@@ -1000,7 +1038,7 @@ class RebuildDiscard(NamedTuple):
     shard_files: int
     #: Shard directories, one per table and resolution present.
     tables: int
-    #: Per-recording QC records.
+    #: Per-participant quality records.
     qc_records: int
     #: Single-file tables (a coalesced build's form), one per table and resolution present.
     single_files: int
@@ -1071,7 +1109,7 @@ def discard_for_rebuild(
     without ``overwrite`` would finish over shards of two builds. The single
     files, because a rebuild that crashes before marking a table would
     otherwise leave the previous build's file alone, which reads as
-    ``complete`` (:func:`canonical_table_state`) without the QC records removed
+    ``complete`` (:func:`canonical_table_state`) without the quality records removed
     beside it -- the previous build passing as the current one. After this, a
     stopped rebuild reads as ``absent`` or ``partial`` until it finishes, and
     resumes without ``overwrite`` at the batch it stopped on.
@@ -1337,6 +1375,9 @@ def _read_frame(
     round, say, reads only the people held out from pre-training among them). Rows keep the file's
     order. A file the filter does not apply to (ids stored as numbers in a store someone brought) is read whole;
     the caller filters again (:func:`_keep_participants`) either way, and a text file is always read whole.
+
+    A text file of a canonical table is read strictly (:func:`_read_text_table`): every declared column it holds
+    comes back with its declared type, or the read is refused with the reason.
     """
     if fmt == "parquet":
         filters = None if participant_ids is None else [("participant_id", "in", list(participant_ids))]
@@ -1346,14 +1387,118 @@ def _read_frame(
             if filters is None:
                 raise
             return _read_parquet(path, filesystem, columns, None)
-    return pd.read_csv(
-        path,
-        sep=SEPARATORS[fmt],
-        usecols=columns,
-        parse_dates=[
-            c for c in _DATETIME_COLUMNS[table] if columns is None or c in columns
-        ],
-    )
+    if table not in _DTYPES:  # the shard index: two columns, no time; its identifiers text, as a table's are
+        return pd.read_csv(path, sep=SEPARATORS[fmt], usecols=columns, parse_dates=_DATETIME_COLUMNS[table],
+                           dtype={schema.PARTICIPANT_ID_COLUMN: schema.ID_DTYPE})
+    return _read_text_table(path, fmt, table, columns)
+
+
+def _read_text_table(path: StorePath, fmt: str, table: str, columns: list[str] | None) -> pd.DataFrame:
+    """Read one ``csv`` or ``tsv`` file of a canonical table, each declared column cast to its type or refused.
+
+    A text file holds no types, so this is the one place its values become typed, for every reader of the store
+    (:func:`read_canonical_tables`, the coverage derivation's :func:`_read_epoch_keys`, the backfill). Numbers are
+    parsed as pandas parses them; every other declared column is read as text and cast by
+    :func:`_cast_text_column`, which refuses what it cannot cast without guessing: a missing value in a column that
+    has none, text in a column of numbers, a time with a zone. Identifiers stay text, so ``001`` is ``"001"``. A
+    column the file does not hold is left out (the gate names it); one named in ``columns`` that it does not hold is
+    refused here.
+
+    Raises
+    ------
+    schema.SchemaError
+        Naming the table, the column and how many rows.
+    """
+    declared = _DTYPES[table]
+    sep = SEPARATORS[fmt]
+    header = list(pd.read_csv(path, sep=sep, nrows=0).columns)
+    if columns is not None:
+        absent = [c for c in columns if c not in header]
+        if absent:
+            raise schema.SchemaError(
+                f"{table}: missing column(s) {schema.listed(absent)}; the file holds {schema.listed(header)}")
+    wanted = header if columns is None else list(columns)
+    as_text = {c: "string" for c in wanted if c in declared and declared[c] not in _NUMBER_DTYPES}
+    frame = pd.read_csv(path, sep=sep, usecols=columns, dtype=as_text)
+    for column in frame.columns:
+        if column in declared:
+            frame[column] = _cast_text_column(frame[column], declared[column], table=table, column=column)
+    return frame
+
+
+def _cast_text_column(values: pd.Series, dtype: str, *, table: str, column: str) -> pd.Series:
+    """One column of a text table as its declared ``dtype``, or a :class:`schema.SchemaError` saying why not.
+
+    The rules, one per kind of type:
+
+    - a time (``datetime64[ns]``) is an ISO 8601 date and time with no zone (``2025-03-03 08:00:00``, or with a
+      ``T``). A calendar-date column (:data:`_CALENDAR_DATE_COLUMNS`) may hold the date alone. A time column may too
+      when every value is a midnight written that way, as pandas writes such a column; one mixing the date alone
+      with times in full, as R's ``write.csv`` writes midnights, is refused, as is a zone or anything else;
+    - a true-or-false (``bool``, ``boolean``) is a word of the participants file's (true, false, 1, 0, any case);
+      ``bool`` has no missing value, so an empty cell there is refused, where ``boolean`` keeps it as ``<NA>``;
+    - a number is what pandas reads as one; a whole number (``int64``, ``Int64``) has no fraction, and ``int64``
+      no missing value;
+    - text is kept as it is.
+    """
+    def refuse(n: int, what: str) -> NoReturn:
+        raise schema.SchemaError(f"{table}: {column!r} {what.format(n=f'{n:,}')}")
+
+    present = values.notna().to_numpy(dtype=bool)
+    if dtype == "datetime64[ns]":
+        text = values.astype("string")
+        readable = text.str.fullmatch(_TEXT_TIME.pattern).fillna(False).to_numpy(dtype=bool)
+        zoned = present & ~readable & text.str.fullmatch(_TEXT_ZONED.pattern).fillna(False).to_numpy(dtype=bool)
+        if zoned.any():
+            refuse(int(zoned.sum()), "holds {n} time(s) with a time zone; the canonical tables hold local clock "
+                   "times with no zone, such as 2025-03-03 08:00:00: convert the times to local time and remove "
+                   "the zone")
+        times = pd.to_datetime(text.where(readable), format="ISO8601", errors="coerce")
+        unreadable = present & times.isna().to_numpy(dtype=bool)
+        if unreadable.any():
+            refuse(int(unreadable.sum()), "holds {n} value(s) that are not a date and time in the form "
+                   "2025-03-03 08:00:00")
+        if column not in _CALENDAR_DATE_COLUMNS.get(table, ()):
+            bare = present & text.str.fullmatch(_TEXT_DATE.pattern).fillna(False).to_numpy(dtype=bool)
+            if bare.any() and not bare[present].all():
+                refuse(int(bare.sum()), "holds {n} time(s) written as the date alone among times written in "
+                       "full; write every time in full, 2025-03-03 00:00:00 for midnight (R's write.csv writes "
+                       "a midnight as the date alone: format the column with format(x, \"%Y-%m-%d %H:%M:%S\") "
+                       "before writing it)")
+        return times.astype(dtype)
+    if dtype in ("bool", "boolean"):
+        # The words of the participants file's boolean columns, the one definition of them.
+        from riseup.preprocessing.tables.participants import _BOOLEAN_TEXT
+
+        truth = values.astype("string").str.lower().map(_BOOLEAN_TEXT)
+        unknown = present & truth.isna().to_numpy(dtype=bool)
+        if unknown.any():
+            refuse(int(unknown.sum()), "holds {n} value(s) that are not true or false (True, False, 1 or 0)")
+        if dtype == "bool" and not present.all():
+            refuse(int((~present).sum()), "is missing on {n} row(s); it says true or false on every row, so "
+                   "write True or False in each")
+        return truth.astype(dtype)
+    if dtype in _NUMBER_DTYPES:
+        if pd.api.types.is_bool_dtype(values.dtype):
+            numbers, wrong = values, present
+        elif pd.api.types.is_numeric_dtype(values.dtype):
+            numbers, wrong = values, np.zeros(len(values), dtype=bool)
+        else:
+            numbers = pd.to_numeric(values, errors="coerce")
+            wrong = present & numbers.isna().to_numpy(dtype=bool)
+        if wrong.any():
+            refuse(int(wrong.sum()), "holds {n} value(s) that are not numbers; write a number, or leave the cell "
+                   "empty where the value is missing")
+        if dtype == "float64":
+            return numbers.astype(dtype)
+        floats = numbers.to_numpy(dtype=float, na_value=np.nan)
+        fractional = present & ~(np.isfinite(floats) & (floats == np.floor(floats)))
+        if fractional.any():
+            refuse(int(fractional.sum()), "holds {n} value(s) that are not whole numbers")
+        if dtype == "int64" and not present.all():
+            refuse(int((~present).sum()), "is missing on {n} row(s); it holds a whole number on every row")
+        return numbers.astype(dtype)
+    return values.astype(dtype)
 
 
 def _read_parquet(path: StorePath, filesystem, columns: list[str] | None, filters) -> pd.DataFrame:
@@ -1407,6 +1552,37 @@ def _normalise(frame: pd.DataFrame, table: str) -> pd.DataFrame:
     return frame.astype(declared)
 
 
+def _normalise_checked(frame: pd.DataFrame, table: str) -> pd.DataFrame:
+    """:func:`_normalise`, with a column it cannot cast refused as a text table's would be.
+
+    Only for a read that checks (``validate=True``): an ordinary read of a
+    parquet table casts exactly as :func:`_normalise` does, and raises what
+    ``astype`` raises. Here a column that does not cast (times with a time
+    zone, text in a column of numbers) is a :class:`schema.SchemaError`
+    naming the table and the column (:func:`_cast_text_column`). A missing
+    value in a ``bool`` column (``is_valid_day``, ``night_qc_pass``), which
+    ``astype`` would make ``True`` or ``False``, is refused as missing first.
+    """
+    for column, dtype in _DTYPES[table].items():
+        if dtype == "bool" and column in frame.columns and str(frame[column].dtype) != "bool":
+            missing = int(frame[column].isna().sum())
+            if missing:
+                raise schema.SchemaError(f"{table}: {column!r} is missing on {missing:,} row(s); it says true or "
+                                         "false on every row, so write True or False in each")
+    try:
+        return _normalise(frame, table)
+    except (ValueError, TypeError) as error:
+        for column, dtype in _DTYPES[table].items():
+            if column not in frame.columns:
+                continue
+            try:
+                frame[column].astype(dtype)
+            except (ValueError, TypeError):
+                _cast_text_column(frame[column], dtype, table=table, column=column)
+                raise schema.SchemaError(f"{table}: {column!r} cannot be read as {dtype!r}") from error
+        raise
+
+
 def _check_supplied(tables: dict[str, pd.DataFrame]) -> None:
     """Refuse a table name this store does not know, or one it derives itself."""
     unknown = set(tables) - set(STORE_TABLES)
@@ -1435,7 +1611,11 @@ def _coverage_of(epochs: pd.DataFrame, epoch_length_s: int) -> pd.DataFrame:
 def _read_epoch_keys(
     path: StorePath, fmt: str, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> pd.DataFrame:
-    """The columns of a stored epochs file the coverage table is built from, and no others."""
+    """The columns of a stored epochs file the coverage table is built from, and no others.
+
+    A text file is read as every text table is (:func:`_read_text_table`), so
+    its ``timestamp`` is a time here or the read is refused.
+    """
     if fmt == "parquet":
         if filesystem is None:
             frame = pd.read_parquet(path, columns=_COVERAGE_SOURCE_COLUMNS)
@@ -1446,9 +1626,7 @@ def _read_epoch_keys(
                 filesystem=filesystem,
             ).to_pandas()
     else:
-        frame = pd.read_csv(
-            path, sep=SEPARATORS[fmt], usecols=_COVERAGE_SOURCE_COLUMNS, parse_dates=["timestamp"]
-        )
+        frame = _read_text_table(path, fmt, "epochs", _COVERAGE_SOURCE_COLUMNS)
     return frame.astype(
         {schema.PARTICIPANT_ID_COLUMN: schema.ID_DTYPE, schema.SESSION_COLUMN: schema.ID_DTYPE}
     )
@@ -1460,14 +1638,21 @@ def _derive_coverage_file(
     fmt: str,
     epoch_length_s: int,
     filesystem: "pyarrow.fs.FileSystem | None" = None,
+    *,
+    check_epochs: bool = False,
 ) -> int:
     """Build one coverage file from one stored epochs file, gated, written atomically.
 
     The unit both a writer resuming over an old store and :func:`derive_coverage`
     use: a single file gives a single file, shard *n* gives shard *n*. Returns the
-    rows written.
+    rows written. With ``check_epochs`` the epoch keys are first held to the
+    epochs gate's rules on them (``schema.assert_epoch_keys``), and a file that
+    breaks one is refused before anything is written for it.
     """
-    table = _coverage_of(_read_epoch_keys(epochs_path, fmt, filesystem), epoch_length_s)
+    keys = _read_epoch_keys(epochs_path, fmt, filesystem)
+    if check_epochs:
+        schema.assert_epoch_keys(keys, epoch_length_s=epoch_length_s)
+    table = _coverage_of(keys, epoch_length_s)
     _GATES["coverage"](table)
     write_frame_atomic(table, coverage_path, fmt, filesystem)
     return len(table)
@@ -1536,7 +1721,8 @@ def plan_coverage(
     if not paths.is_dir(epochs_dir, filesystem):
         single = canonical_path(root, "epochs", tabular_format=fmt, epoch_length_s=length, filesystem=filesystem)
         if not paths.exists(single, filesystem):
-            raise FileNotFoundError(f"the store at {root} holds no epochs at {length} s to derive coverage from")
+            raise FileNotFoundError(
+                f"the dataset folder {root} holds no epochs at {length} s to derive coverage from")
         target = canonical_path(root, "coverage", tabular_format=fmt, epoch_length_s=length, filesystem=filesystem)
         return [CoverageTask(single, target, None)] if overwrite or not paths.exists(target, filesystem) else []
 
@@ -1828,6 +2014,7 @@ def derive_coverage(
     filesystem: "pyarrow.fs.FileSystem | None" = None,
     shards: list[int] | None = None,
     progress: bool = True,
+    check_epochs: bool = False,
 ) -> list[StorePath]:
     """Write the coverage table of a stored epochs table, in the layout the epochs have.
 
@@ -1851,11 +2038,27 @@ def derive_coverage(
     root, epoch_length_s, tabular_format, overwrite, filesystem, shards
         As :func:`plan_coverage`.
     progress : bool, optional
+    check_epochs : bool, optional
+        Hold each epochs file's keys to the epochs gate's rules on them
+        (``schema.assert_epoch_keys``: identifiers, no missing ``timestamp``,
+        no duplicated row, every row on the epoch grid) before deriving its
+        coverage. For epochs that never passed the gate: ``riseup.run.coverage``
+        on a study's own tables. A store's own writers leave it off, since
+        what they derive from passed the gate when it was written.
 
     Returns
     -------
     list
         The coverage files written by this call.
+
+    Raises
+    ------
+    schema.SchemaError
+        With ``check_epochs``, for an epochs file that breaks a rule: nothing
+        is written for it, nor for the files after it; the files before it keep
+        the coverage written for them, and a sharded table is left unmarked.
+        Whatever ``check_epochs`` says, for a text file that cannot be read
+        (:func:`_read_text_table`) and a coverage table its gate refuses.
     """
     root = paths.location(root, filesystem)
     fmt = resolve_format(root, tabular_format, filesystem)
@@ -1874,7 +2077,8 @@ def derive_coverage(
 
     written: list[StorePath] = []
     for task in tqdm(tasks, desc=f"Deriving coverage at {length} s", leave=False, disable=not progress):
-        _derive_coverage_file(task.epochs_path, task.coverage_path, fmt, length, filesystem)
+        _derive_coverage_file(task.epochs_path, task.coverage_path, fmt, length, filesystem,
+                              check_epochs=check_epochs)
         written.append(task.coverage_path)
 
     if index is not None and paths.exists(complete_marker_path(epochs_dir), filesystem) and not pending_canonical_shards(
@@ -1897,67 +2101,243 @@ def write_canonical_tables(
     overwrite: bool = False,
     filesystem: "pyarrow.fs.FileSystem | None" = None,
 ) -> dict[str, StorePath]:
-    """Write canonical tables into the store at ``root``.
+    """Write canonical tables into a dataset folder.
 
-    Every table is validated against its conformance gate **before any bytes
-    are written**, so a partially-written store cannot contain a
-    non-conformant table.
+    This is how tables you made yourself reach a dataset folder: for a device
+    that RISE UP has no adapter for, say, or from summaries that another
+    program exported. Every table is first checked against the canonical
+    schema, and a table that does not conform is refused with the reason,
+    before anything is written. The tables are then written under the
+    folder's ``wearables/`` directory, where
+    ``riseup.preprocessing.read_canonical_tables`` finds them.
+
+    You pass the ``epochs``, ``intervals`` and ``daily`` tables, or any of
+    them, and never ``coverage``. The coverage table records the days on which
+    each recording session has data, so it must agree with the epochs at all
+    times: the function builds it from the ``epochs`` table you pass, checks
+    it and writes it beside them.
+
+    An ``epochs`` table holds one epoch length (an *epoch* is the fixed slice
+    of time, such as a minute, that one row summarises). A folder can hold
+    several epoch lengths, each as a table of its own with its own coverage
+    table, so call the function once for each.
+
+    A table that the folder already holds is never replaced, or kept in place
+    of the one you pass, without a word: the call is refused and names it,
+    and nothing is written. Set ``overwrite=True`` to replace it, or leave it
+    out of ``tables`` to keep it.
 
     Parameters
     ----------
-    tables : dict
-        Table name -> frame. Keys must be a subset of
-        :data:`STORE_TABLES` other than the :data:`DERIVED_TABLES`; a caller
-        with only epochs passes only ``{"epochs": df}``. **The coverage table is
-        written with every epochs frame**, built from it here
-        (:data:`DERIVED_TABLES`): rewritten whenever the epochs are, and derived
-        from the stored epochs when those are kept and it is absent.
-    root : Path
-        Dataset root -- never hardcoded.
+    tables : dict of str to pandas.DataFrame
+        The tables to write, keyed by name: any of ``"epochs"``,
+        ``"intervals"``, ``"daily"`` and ``"sessions"``. Each must conform to
+        the canonical schema; the ``assert_canonical_*`` functions under See
+        Also say what that means for each table, and the Examples of
+        ``riseup.preprocessing.assert_canonical_epochs`` make a small table by
+        hand. The user guide's page "The canonical tables" says what each
+        column means and its unit. ``"sessions"`` is an optional
+        table that most studies do not need: it says which row of the
+        participants file describes each recording session, for a study whose
+        participants file does not name the sessions itself. ``"coverage"`` is
+        refused, because the function builds it from ``"epochs"``. Columns that
+        a table has beyond the canonical ones are written as they are.
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``dataset_description.json``. The
+        tables go under its ``wearables/`` directory, which is created if it
+        does not exist. A cloud location such as ``"gs://bucket/study"`` is
+        accepted when ``filesystem`` is given.
     tabular_format : str, optional
-        Defaults to the root's declared ``TabularFileFormat``.
+        The file format to write: ``"parquet"``, ``"csv"`` or ``"tsv"``. By
+        default, the ``TabularFileFormat`` that the folder's
+        ``dataset_description.json`` declares. That is also the format in
+        which ``read_canonical_tables`` looks for the tables by default, so
+        give another one only if you will name it again when reading. A
+        table that the folder holds as a file in another of the three formats
+        counts as already in the folder, and the call is refused, with or
+        without ``overwrite`` (see Raises): a table is held in one format
+        only, and the call never deletes a file in a format it does not
+        write.
     persons_per_shard : int, optional
-        ``None`` (default) writes one file per table. An integer writes a
-        directory of ``shard_XXXXX`` files, at most this many participants
-        each, plus an ``index`` mapping ``participant_id`` to ``shard_idx`` -- the
-        layout the All of Us vendor cache uses at scale. Use it when
-        a cohort is too large for one file per table.
+        The most participants one file may hold. By default each table is
+        written as one file. With a number, each table is written as a
+        directory of files instead: each file holds all the rows of at most
+        that many participants, an index says who is in which file, and a
+        marker, written last, says that the table is complete. Participants are
+        sorted by identifier, as text, and dealt out in that order, and no
+        participant's rows are split between files. Use it for a study too
+        large for one file per table: reading a few participants then opens
+        only the files that hold them. ``read_canonical_tables`` reads both
+        forms the same way.
     epoch_length_s : int, optional
-        Only needed to name the epochs file when the epochs frame is empty;
-        otherwise read off the frame.
-    validate : bool, optional
-        Run the conformance gates first. Default True, and leaving it True is
-        the recommended path.
-    overwrite : bool, optional
-        Default False: a table that already exists, **in either form** (a
-        single file or a shard directory), is left untouched, so a write
-        without ``overwrite`` never lands beside a table's other form, nor
-        removes it. A ``complete`` table's path is returned (the form it has);
-        a ``partial`` or ``stale`` one (:func:`canonical_table_state`) is
-        refused, since its path would name an unfinished table as if it were
-        written. With ``overwrite`` the table is replaced and its other form
-        removed: a single-file write first removes the table's shard directory
-        (:func:`_write_single_file`), a sharded write first removes its own
-        directory (:func:`_write_sharded`) and its marker the single file
-        (:func:`_mark_table_complete`).
+        The epoch length of the ``"epochs"`` table, in seconds: one of 1, 5,
+        10, 15, 30, 60, 300, 900, 1800 and 3600, the lengths a canonical
+        ``epochs`` table may have. Needed only when that table has no rows,
+        because there is then nothing to read the length from. Otherwise the
+        length is read from the table's ``epoch_length_s`` column, and a value
+        given here that differs from it raises ``ValueError``.
+    validate : bool, default True
+        Check every table against the canonical schema before writing: the
+        tables you pass, by the same checks as the ``assert_canonical_*``
+        functions, and the coverage table built from the epochs. ``False``
+        writes the tables unchecked. Leave it ``True`` unless the same tables
+        have just passed the checks.
+    overwrite : bool, default False
+        What happens when the folder already holds a table you pass. By
+        default the whole call is refused with ``FileExistsError``, which
+        names every such table, and nothing is written. With ``True``, every
+        table you pass replaces the one in the folder, in the form this call
+        writes (one file, or a directory of files with
+        ``persons_per_shard``), and the same table in the other form is
+        removed. The coverage table follows its epochs: it is written again
+        whenever they are. Either way, a table that the folder lacks is
+        added, and tables that you do not pass, and ``epochs`` tables of
+        other epoch lengths, are never touched.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk. Only parquet tables can be written through a
+        ``filesystem``.
 
     Returns
     -------
-    dict
-        Table name -> the path written (the file, or the directory when
-        sharded), or the path of the complete table kept.
+    dict of str to pathlib.Path
+        One entry per table written, keyed by the table's name, with
+        ``"coverage"`` added whenever ``"epochs"`` was passed. Each value is
+        where the table is: its file, or its directory when the table is
+        written as several files. For a cloud location the values are strings.
 
     Raises
     ------
     ValueError
-        For an unknown table name, or an empty epochs frame with no
-        ``epoch_length_s``.
-    schema.SchemaError
-        If a table fails its conformance gate.
+        If ``tables`` holds a name that is not ``"epochs"``, ``"intervals"``,
+        ``"daily"`` or ``"sessions"``, as ``"coverage"`` is not; if
+        ``persons_per_shard`` is less than 1; if the ``"epochs"`` table has
+        no rows and ``epoch_length_s`` is not given; if ``epoch_length_s``,
+        given or read from the table, is not one of the lengths above, or
+        differs from the table's own; if the folder's
+        ``dataset_description.json`` is missing or declares no supported
+        ``TabularFileFormat`` and ``tabular_format`` is not given, or
+        ``tabular_format`` is not a supported format; if the format is CSV or
+        TSV and a ``filesystem`` is given; if ``root`` is a cloud location and
+        no ``filesystem`` is given.
+    riseup.preprocessing.SchemaError
+        With ``validate=True``, if a table does not conform to the schema. The
+        message names the table and the check that it failed. It is a subclass
+        of ``ValueError``.
     FileExistsError
-        Without ``overwrite``, if a table this call would keep is ``partial``
-        or ``stale``. Checked for every table before any bytes are written.
+        Without ``overwrite``, if the folder already holds a table you pass;
+        the message names every such table. If the folder's ``epochs`` lack
+        only their coverage table, the message gives the command that adds
+        it. An unfinished table counts as held too: a directory of files that
+        lacks its marker, as an interrupted write leaves it, alone or beside
+        an earlier single file of the same table. The message calls the
+        directory of files a *shard directory* and its marker ``_COMPLETE``;
+        it calls the table *partial*, or *stale* when the earlier single file
+        lies beside it. With or without ``overwrite``, if the folder holds
+        a table you pass as a file in another format, such as ``daily.csv``
+        when the call writes Parquet; the message names the file. Give that
+        format as ``tabular_format`` to write in it, or move or delete the
+        file yourself. Like the errors above, it is raised before anything
+        is written.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_canonical_tables``: read the tables back.
+    - ``riseup.preprocessing.assert_canonical_epochs``,
+      ``riseup.preprocessing.assert_canonical_intervals``,
+      ``riseup.preprocessing.assert_canonical_daily`` and
+      ``riseup.preprocessing.assert_canonical_sessions``: the checks this
+      function runs, to run on one table yourself.
+    - ``riseup.preprocessing.aggregate_epochs``: make an ``epochs`` table of
+      longer epochs, hourly for instance, from one of shorter epochs.
+    - ``riseup.preprocessing.build_daily_table``: make one participant's
+      ``daily`` rows from their ``epochs`` rows.
+
+    Notes
+    -----
+    Parquet is the format to declare for a folder, because it keeps each
+    column's type exactly. CSV and TSV files hold text only; the Notes of
+    ``riseup.preprocessing.read_canonical_tables`` say what is lost when they
+    are read back.
+
+    You never write the coverage table yourself. Tables that other software
+    wrote straight into ``wearables/``, without this function, have none: the
+    command ``python -m riseup.run.coverage --data-root <folder> --apply``
+    adds it for them. Without ``--apply`` the command only says what it would
+    write.
+
+    The function writes the canonical tables and nothing else. The
+    participants file and ``dataset_description.json`` are yours to supply,
+    and the command ``python -m riseup.run.check_tables --data-root <folder>``
+    then checks the folder as a whole. A canonical table that does not
+    conform makes the command fail. A problem with the participants file is a
+    warning there, not a failure: the command still ends with ``passes``.
+
+    Examples
+    --------
+    The examples use a demo dataset: months of hourly data from an invented
+    wristband, for four invented people. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-longitudinal --kind longitudinal --participants 4
+    ```
+
+    A new dataset folder starts with its description, which declares the file
+    format of its tables. The examples make the folder
+    ``my-write_canonical_tables`` where you run them. Delete it before you run
+    them again: ``folder.mkdir()`` refuses a folder that exists.
+
+    >>> import json
+    >>> from pathlib import Path
+    >>> folder = Path("my-write_canonical_tables")
+    >>> folder.mkdir()
+    >>> with open(folder / "dataset_description.json", "w") as file:
+    ...     json.dump({"Name": "My study", "Acronym": "mystudy", "TabularFileFormat": "parquet"}, file)
+
+    The demo's tables stand in here for tables of your own. Only ``epochs``,
+    ``intervals`` and ``daily`` are passed, and the coverage table is written
+    with them:
+
+    >>> from riseup.preprocessing import read_canonical_tables, write_canonical_tables
+    >>> tables = read_canonical_tables("riseup-demo-longitudinal", tables=["epochs", "intervals", "daily"])
+    >>> written = write_canonical_tables(tables, folder)
+    >>> for name, path in written.items():
+    ...     print(name, path.as_posix())
+    epochs my-write_canonical_tables/wearables/epochs/epoch_3600s.parquet
+    coverage my-write_canonical_tables/wearables/coverage/coverage_3600s.parquet
+    intervals my-write_canonical_tables/wearables/intervals.parquet
+    daily my-write_canonical_tables/wearables/daily.parquet
+
+    A table that does not conform is refused and nothing is written. Here the
+    rows of the daily table are in reverse order:
+
+    >>> write_canonical_tables({"daily": tables["daily"].iloc[::-1]}, folder, overwrite=True)
+    Traceback (most recent call last):
+        ...
+    riseup.preprocessing.schema.SchemaError: daily: 'date' must be monotonically increasing within each participant_id; not sorted for 4 participant(s). …
+
+    A table already in the folder is replaced only with ``overwrite=True``.
+    The first call below is refused, so the folder still holds every day; the
+    second replaces the table with its first three rows:
+
+    >>> three_days = tables["daily"].head(3)
+    >>> write_canonical_tables({"daily": three_days}, folder)
+    Traceback (most recent call last):
+        ...
+    FileExistsError: Not written: the folder already holds daily (my-write_canonical_tables…
+    >>> len(read_canonical_tables(folder, tables=["daily"])["daily"])
+    672
+    >>> replaced = write_canonical_tables({"daily": three_days}, folder, overwrite=True)
+    >>> len(read_canonical_tables(folder, tables=["daily"])["daily"])
+    3
     """
+    # How `overwrite` treats a table's two forms. Without it, a table passed that is present in either form (a
+    # single file or a shard directory), in any state, refuses the call, so a write never lands beside a table's
+    # other form, nor removes it. With it, the table is replaced and its other form removed: a single-file write
+    # first removes the table's shard directory (`_write_single_file`); a sharded write first removes its own
+    # directory (`_write_sharded`) and, as it marks the new one, the single file (`_mark_table_complete`).
+    # The sharded layout (`shard_XXXXX` files, an `index` mapping `participant_id` to `shard_idx`, the
+    # `_COMPLETE` marker) is the one `plan_shards` gives every batched writer.
     root = paths.location(root, filesystem)
     fmt = resolve_format(root, tabular_format, filesystem)
 
@@ -1984,46 +2364,109 @@ def write_canonical_tables(
         name: canonical_table_state(root, name, tabular_format=fmt, epoch_length_s=lengths[name], filesystem=filesystem)
         for name in order
     }
-    # A table present in either form is kept without `overwrite`, whichever form this call writes. Coverage
-    # follows its epochs: rewritten whenever they are, so the two cannot disagree, and kept when they are --
-    # unless it is missing, when it is derived from the epochs on disk rather than from this frame, which
-    # was not written.
-    writes_epochs = "epochs" in frames and (overwrite or states["epochs"] == STATE_ABSENT)
-    kept = [
-        name for name in order
-        if states[name] != STATE_ABSENT and not (overwrite or (name == "coverage" and writes_epochs))
-    ]
-    # A kept table's path is returned as if written, so it must name a finished table. Refused here, before
-    # any bytes, like the gates above.
-    unfinished = {name: states[name] for name in kept if states[name] != STATE_COMPLETE}
-    if unfinished:
-        found = ", ".join(f"{name} is {state}" for name, state in unfinished.items())
+    # A table the folder holds as a single file in another supported format is held too: written beside it, the
+    # folder would hold two truths, and a reader finds only the declared format's. Refused with or without
+    # `overwrite`, which replaces only the format this call writes: the other file may be the user's own table, and
+    # a call never deletes a format it does not write.
+    elsewhere = {
+        name: files
+        for name in order
+        if (files := _held_in_other_formats(root, name, fmt=fmt, epoch_length_s=lengths[name], filesystem=filesystem))
+    }
+    if elsewhere:
+        found = "; ".join(f"{name} as {', '.join(map(str, files))}" for name, files in elsewhere.items())
         raise FileExistsError(
-            f"Not written: {found} in {wearables_dir(root)}. A partial table is a shard directory with no "
-            f"{COMPLETE_MARKER} marker (a build stopped part way); a stale one is the previous build's single "
-            "file beside such a directory. A write without overwrite keeps an existing table and returns its "
-            "path only when that table is complete. Pass overwrite=True to replace it, or finish the build "
-            "that is writing it first."
+            f"Not written: the folder holds {found}, in another format than the {fmt!r} this call writes, and "
+            "a table is held in one format only. Give that file's format as tabular_format= to write in it, or "
+            "move or delete the file yourself to write this format; overwrite=True replaces only a table in the "
+            "format the call writes."
         )
+    # Without `overwrite` a table passed that the folder holds, in any state, refuses the whole call: kept without
+    # a word, it would look written. Coverage is never passed, so it is judged by its epochs: written whenever they
+    # are, over a coverage table left without its epochs too, so the two cannot disagree.
+    held = {name: states[name] for name in order if name in tables and states[name] != STATE_ABSENT}
+    if held and not overwrite:
+        raise FileExistsError(_held_message(root, held, fmt=fmt, lengths=lengths, filesystem=filesystem,
+                                            coverage_missing=states.get("coverage") == STATE_ABSENT))
 
     written: dict[str, StorePath] = {}
     for name in order:
         single = canonical_path(root, name, tabular_format=fmt, epoch_length_s=lengths[name], filesystem=filesystem)
         sharded = canonical_shard_dir(root, name, tabular_format=fmt, epoch_length_s=lengths[name],
                                       filesystem=filesystem)
-        if name in kept:
-            written[name] = single if paths.exists(single, filesystem) else sharded
-            continue
         written[name] = single if persons_per_shard is None else sharded
-        if name == "coverage" and not writes_epochs:
-            derive_coverage(root, epoch_length_s=length, tabular_format=fmt, filesystem=filesystem, progress=False)
-            continue
         if persons_per_shard is None:
             _write_single_file(frames[name], single, sharded, fmt, filesystem)
         else:
             _write_sharded(frames[name], sharded, single, fmt, persons_per_shard, filesystem)
 
     return written
+
+
+def _held_message(
+    root: StorePath,
+    held: dict[str, str],
+    *,
+    fmt: str,
+    lengths: dict[str, int | None],
+    filesystem: "pyarrow.fs.FileSystem | None",
+    coverage_missing: bool,
+) -> str:
+    """Why :func:`write_canonical_tables` refuses tables the folder ``held`` (name to state), and what to do."""
+    complete, unfinished = [], []
+    for name, state in held.items():
+        if state != STATE_COMPLETE:
+            unfinished.append(f"{name} is {state}")
+            continue
+        form = {"tabular_format": fmt, "epoch_length_s": lengths[name], "filesystem": filesystem}
+        path = canonical_path(root, name, **form)
+        if not paths.exists(path, filesystem):
+            path = canonical_shard_dir(root, name, **form)
+        complete.append(f"{name} ({path})")
+    found = []
+    if complete:
+        found.append(f"the folder already holds {', '.join(complete)}")
+    if unfinished:
+        found.append(f"{', '.join(unfinished)} in {wearables_dir(root)}")
+    message = f"Not written: {'; '.join(found)}. "
+    if unfinished:
+        message += (f"A partial table is a shard directory with no {COMPLETE_MARKER} marker (a build stopped part "
+                    "way); a stale one is the previous build's single file beside such a directory: if a build is "
+                    "writing it, let that build finish first. ")
+    message += ("Pass overwrite=True to replace what the folder holds with the tables passed, or leave those out to "
+                "keep it.")
+    if coverage_missing and held.get("epochs") == STATE_COMPLETE:
+        message += (f" The folder's epochs lack only their coverage table, which this command adds without touching "
+                    f"them: {derive_coverage_command(root)}")
+    return message
+
+
+def _held_in_other_formats(
+    root: StorePath,
+    table: str,
+    *,
+    fmt: str,
+    epoch_length_s: int | None,
+    filesystem: "pyarrow.fs.FileSystem | None",
+) -> list[StorePath]:
+    """The single files of ``table`` that the folder holds in a supported format other than ``fmt``.
+
+    Asked of the single file's path (:func:`canonical_path`) in each other
+    format, not of :func:`canonical_table_state`, whose answer for another
+    format would also count the table's shard directory: its name carries no
+    format, so the state in ``fmt`` already sees it. A remote root holds
+    parquet only (:func:`resolve_format`), so it has no other format to hold.
+    """
+    if filesystem is not None:
+        return []
+    found = []
+    for other in SUPPORTED_FORMATS:
+        if other == fmt:
+            continue
+        path = canonical_path(root, table, tabular_format=other, epoch_length_s=epoch_length_s)
+        if paths.exists(path, None):
+            found.append(path)
+    return found
 
 
 def plan_shards(participant_ids, *, persons_per_shard: int) -> pd.DataFrame:
@@ -2081,6 +2524,101 @@ def plan_shards(participant_ids, *, persons_per_shard: int) -> pd.DataFrame:
             ),
         }
     )
+
+
+#: How many participants :func:`plan_differences` names, of those a plan adds and of those it removes.
+_NAMED_AT_MOST: int = 3
+
+
+def _assignments(plan: pd.DataFrame) -> list[tuple[str, int]]:
+    """A plan's ``(participant_id, shard_idx)`` pairs, sorted: the form in which a shard index and a plan compare."""
+    return sorted(zip(plan["participant_id"].astype(str), plan["shard_idx"].astype("int64").tolist()))
+
+
+def _largest_batch(plan: pd.DataFrame) -> int:
+    """The number of participants in a plan's largest batch; 0 for an empty plan."""
+    return int(plan.groupby("shard_idx").size().max()) if len(plan) else 0
+
+
+def _batch_size(plan: pd.DataFrame) -> tuple[int, bool] | None:
+    """The batch size a plan was cut at, and whether it is exact; ``None`` where no batch size cut it.
+
+    :func:`plan_shards` fills every batch but the last, so with two batches or
+    more the largest is the batch size, and a plan of one batch was cut at its
+    size or more. A plan that :func:`plan_shards` does not make at that size
+    was not cut by one: a feature set of one set of a split has a batch for
+    each shard of the ``epochs`` table that holds one of its people.
+    """
+    largest = _largest_batch(plan)
+    if not largest or _assignments(plan_shards(plan["participant_id"], persons_per_shard=largest)) != _assignments(plan):
+        return None
+    return largest, plan["shard_idx"].nunique() >= 2
+
+
+def _named(people: list[str]) -> str:
+    """``people``, at most :data:`_NAMED_AT_MOST` of them by name."""
+    more = len(people) - _NAMED_AT_MOST
+    return ", ".join(people[:_NAMED_AT_MOST]) + (f", and {more:,} more" if more > 0 else "")
+
+
+def plan_differences(
+    stored: pd.DataFrame, plan: pd.DataFrame, *, batch_size: int | None = None, names: bool = True
+) -> list[str]:
+    """How a run's plan differs from the plan a store's shards were written to, one line per difference.
+
+    A shard is known by its number alone, so a run whose plan puts other
+    participants in a batch would count a shard as written for people it does
+    not hold. Both stores refuse such a resume with these lines: the
+    raw-sensor runners' batch loop (``io/batch_run.run_batches``) and the
+    feature store (``io/features.pending_feature_shards``).
+
+    Parameters
+    ----------
+    stored : pandas.DataFrame
+        A shard index of the store (:func:`read_shard_index`): the plan the
+        build started with.
+    plan : pandas.DataFrame
+        This run's plan (:func:`plan_shards`).
+    batch_size : int, optional
+        The batch size ``plan`` was cut at, where the caller knows it (a
+        runner's ``--batch-size``). Otherwise it is read from ``plan`` as it is
+        from ``stored`` (:func:`_batch_size`).
+    names : bool
+        Name the first few participants added and removed. ``False`` gives
+        their counts alone, for a message that may name nobody.
+
+    Returns
+    -------
+    list of str
+        Empty when the two plans agree. Otherwise each line that applies: the
+        batch size as started (``stored``'s largest batch) and now, where they
+        are known to differ; the participants added and removed, counted, the
+        first few named; and, when neither says how the batches differ, the
+        batches themselves.
+    """
+    if _assignments(stored) == _assignments(plan):
+        return []
+    lines = []
+    started, planned = _batch_size(stored), (int(batch_size), True) if batch_size is not None else _batch_size(plan)
+    if started is not None and planned is not None:
+        (then, then_exact), (now, now_exact) = started, planned
+        # A one-batch plan says only that its batch size was at least its size, so a difference is stated only where
+        # it is known: both exact and unequal, or the exact one below the other's least.
+        if (then != now and then_exact and now_exact) or (then_exact and not now_exact and now > then) or (
+                now_exact and not then_exact and then > now):
+            lines.append(f"--batch-size: started with {then}{'' if then_exact else ' or more'}, "
+                         f"now {now}{'' if now_exact else ' or more'}")
+    then_people = set(stored["participant_id"].astype(str))
+    now_people = set(plan["participant_id"].astype(str))
+    changes = [f"{len(people):,} {what}" + (f" ({_named(people)})" if names else "")
+               for what, people in (("added", sorted(now_people - then_people)),
+                                    ("removed", sorted(then_people - now_people))) if people]
+    if changes:
+        lines.append("participants: " + "; ".join(changes))
+    if not lines:
+        lines.append(f"batches: started as {stored['shard_idx'].nunique():,} of up to {_largest_batch(stored):,} "
+                     f"participant(s), now {plan['shard_idx'].nunique():,} of up to {_largest_batch(plan):,}")
+    return lines
 
 
 def _shard_members(shard_index: pd.DataFrame, shard_idx: int) -> list[str]:
@@ -2223,6 +2761,18 @@ def build_record_path(root: StorePath) -> StorePath:
     return paths.join(wearables_dir(root), BUILD_RECORD)
 
 
+def _write_build_record(root: StorePath, record: dict, filesystem: "pyarrow.fs.FileSystem | None") -> None:
+    """Write the build record whole: two-space JSON and one final newline (``paths.write_bytes``).
+
+    The one writer of :data:`BUILD_RECORD`. A record written in place would be torn by a kill or a full disk part-way
+    through, and a torn record reads as none (:func:`read_build_record`), so the next run would start a new build over
+    the old shards. On a local disk it is written to a temporary sibling and renamed into place; on a bucket
+    (``filesystem``) it is one object, which the store publishes whole or not at all. Either way a write that fails
+    leaves the record before it.
+    """
+    paths.write_bytes(build_record_path(root), (json.dumps(record, indent=2) + "\n").encode("utf-8"), filesystem)
+
+
 def read_build_record(
     root: StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> dict | None:
@@ -2231,7 +2781,13 @@ def read_build_record(
     ``{"build_id", "started_utc", "finished_utc", "complete", "command"}``, and
     for a build that recorded them, what it was made with:
     ``{"runner", "settings", "unhashed", "software", "commit", "fingerprint"}``
-    (``build_settings.BuildSettings.record``). ``None`` for a store built before
+    (``build_settings.BuildSettings.record``); a finished raw-sensor build adds
+    ``"sampling_rates_hz"`` and ``"device_sampling_rates_hz"`` (:func:`finish_build`), and a raw-sensor build keeps
+    the participants it refused under :data:`PARTICIPANTS_REFUSED` (:func:`record_refusals`) and those it made
+    without a sensor under :data:`PARTICIPANTS_WITHOUT_SENSORS` (:func:`record_without_sensors`). A build that was
+    resumed keeps each resume under :data:`RESUMED` (:func:`start_build`): ``commit`` stays the commit that started
+    it, and the list names the commit of each run of its command that resumed it; the key is absent from a build never
+    resumed, and from one resumed only by a version of RISE UP that did not record resumes. ``None`` for a store built before
     build records existed: its build is **unknown**, which is not the same as
     out of date, and nothing may treat it as either.
     """
@@ -2247,12 +2803,18 @@ def read_build_record(
 def complete_build_id(
     root: StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> str | None:
-    """The id of the store's build when that build is complete, else ``None`` (unknown).
+    """The id of the store's build when that build is complete, else ``None``.
 
-    The one reading of the build record for what is derived from the tables
-    (a feature set, normalisation statistics, a run) to record as the build it
-    read. An unfinished build is unknown, as is a store with no record
-    (:func:`read_build_record`).
+    A finished build only: a build that never recorded itself as finished reads
+    as ``None`` here, as does a store with no record (:func:`read_build_record`),
+    and a caller takes ``None`` as unknown, never out of date. It serves a
+    reader that names a finished build alone. What is derived from the tables
+    and records the build it read, finished or not, reads :func:`last_build`
+    instead and names an unfinished build under
+    ``io.features.UNFINISHED_BUILD_KEY``: the sweep (``riseup.run.windowing``)
+    for a feature set, and ``models.io.runs.read_build`` for normalisation
+    statistics, fitting, clustering and ``apply`` experiments and their runs,
+    embedding runs and applications.
     """
     return _finished_build_id(read_build_record(root, filesystem=filesystem))
 
@@ -2303,13 +2865,23 @@ class LastBuild:
         return self.state in (BUILD_RUNNING, BUILD_STOPPED)
 
     @property
+    def build_id(self) -> str | None:
+        """The last recorded build's id, whether or not it finished; ``None`` without a record.
+
+        What something derived from the tables is compared with before it is **continued**
+        (:func:`is_other_build`): :func:`complete_build_id` is ``None`` while the build is unfinished, which would
+        read every earlier build as the same one.
+        """
+        return (self.record or {}).get("build_id")
+
+    @property
     def started_utc(self) -> str | None:
         """When the last recorded build started (ISO 8601, UTC), where the record says."""
         return (self.record or {}).get("started_utc")
 
 
 def last_build(
-    root: StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None
+    root: StorePath, *, marker_held: bool = False, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> LastBuild:
     """Did the store's last recorded build finish? The one reading of the build record beside the run marker.
 
@@ -2330,6 +2902,10 @@ def last_build(
     - **An unfinished record** and no such run (no marker, or one whose process
       is dead): :data:`BUILD_STOPPED`. The tables may be from an earlier build.
 
+    ``marker_held``: the caller holds the dataset's run marker itself, so no other
+    run is writing and an unfinished build has stopped (the sweep reads it again
+    that way: ``riseup.run.windowing``).
+
     ``riseup.run.check_tables`` reports it, and the dashboard's Dataset and
     Preprocess tabs say it.
     """
@@ -2338,11 +2914,65 @@ def last_build(
         return LastBuild(BUILD_UNRECORDED)
     if _finished_build_id(record) is not None:
         return LastBuild(BUILD_FINISHED, record)
-    marker = run_marker.read_marker(root, filesystem)
+    marker = None if marker_held else run_marker.read_marker(root, filesystem)
     state = None if marker is None else run_marker.marker_state(marker)
     if state is not None and state != run_marker.STALE:
         return LastBuild(BUILD_RUNNING, record, marker, state)
     return LastBuild(BUILD_STOPPED, record)
+
+
+def epochs_await_build(
+    root: StorePath, last: LastBuild, *, epoch_length_s: int | None,
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+) -> bool:
+    """Whether computing features from the epochs table has to wait for the store's last build (``last``).
+
+    The one rule of the sweep (``riseup.run.windowing``) and of the dashboard tabs that offer it. The epochs table at
+    the sweep's resolution is the only table a sweep reads, so the others, a coverage table still to derive among
+    them, never hold it back.
+
+    - A build **running** (:data:`BUILD_RUNNING`): yes.
+    - A build that **stopped** (:data:`BUILD_STOPPED`): only where it left that table unfinished
+      (:func:`canonical_table_state`, which reads both layouts): part-written, being rebuilt beside an earlier
+      build's file, or not there yet. A table not there while the store holds another resolution whole is one this
+      store does not have, which no build would bring: not waited for. ``epoch_length_s`` ``None`` (no resolution to
+      choose from) reads as a table not there.
+    - A **whole** table is read although its build never recorded itself as finished: a build may leave its record
+      open after writing every table. What reads that build finished or not records it as unfinished: a feature set
+      swept from the table names it under ``io.features.UNFINISHED_BUILD_KEY``, as does what a model makes from it
+      through ``models.io.runs.read_build``. What reads the build through :func:`complete_build_id` reads it as
+      ``None`` and records it as unknown.
+    - A finished build, and a store with no record: no.
+    """
+    if last.state != BUILD_STOPPED:
+        return last.state == BUILD_RUNNING
+
+    def state(length: int) -> str:
+        return canonical_table_state(root, "epochs", epoch_length_s=length, filesystem=filesystem)
+
+    found = STATE_ABSENT if epoch_length_s is None else state(epoch_length_s)
+    if found == STATE_ABSENT:
+        return not any(state(e) == STATE_COMPLETE for e in available_epoch_lengths(root, filesystem=filesystem))
+    return found != STATE_COMPLETE
+
+
+def unfinished_epochs(
+    root: StorePath, *, epoch_length_s: int, filesystem: "pyarrow.fs.FileSystem | None" = None
+) -> str | None:
+    """Why a model cannot read the epochs table at this resolution yet, with what to do; ``None`` when nothing holds it back.
+
+    The one rule of everything that reads a store for a model. It is the table's own state
+    (:func:`canonical_table_state`): part-written, or being rebuilt beside an earlier build's file, which the reader
+    refuses too (:func:`read_canonical_tables`, ``require_complete``). Neither the build record nor the run marker
+    counts, so a whole table is read although its build never recorded itself as finished, and with no record at all.
+    Whether another run holds the dataset is not this rule's to say: a model run refuses to start while one does, when
+    it registers as reading the dataset (``run_marker.reading``). A table that is not there is the caller's to say.
+    """
+    state = canonical_table_state(root, "epochs", epoch_length_s=epoch_length_s, filesystem=filesystem)
+    if state in (STATE_ABSENT, STATE_COMPLETE):
+        return None
+    return (f"the epochs table at {epoch_length_s} s is {state}: the build writing it has not finished. Wait for it to "
+            "end or, if it stopped, run it again without --overwrite: it continues where it stopped")
 
 
 def is_other_build(recorded: str | None, current: str | None) -> bool:
@@ -2359,6 +2989,29 @@ def is_other_build(recorded: str | None, current: str | None) -> bool:
     return bool(recorded) and bool(current) and recorded != current
 
 
+#: The build record's key for a build's resumes: a list of ``{"commit", "utc"}``, one per resume in the order they
+#: were made, each the commit of the code that resumed it (``build_settings.code_version``; ``None`` where unknown, as
+#: the record's own ``commit`` is) and when, in UTC (ISO 8601, to the second, as ``started_utc``). Appended by
+#: :func:`start_build` on every resume, by the same commit or another: the list is every run of the build's command
+#: that resumed it, beside the ``commit`` that started it, and an entry is added whether or not that run then writes
+#: a table. A run that writes to an open build without resuming it adds none (``riseup.run.coverage`` deriving a
+#: coverage table; a rerun closing the record, :func:`close_written_build`), nor does a resume by a version of
+#: RISE UP that did not record resumes. Absent from a build never resumed, so its record is what it was before the
+#: key existed. Neither a setting nor a table value: outside the fingerprint, and hashed into nothing. A record whose
+#: key holds anything but a list was not written by RISE UP, and its resume is refused (:class:`ResumesUnreadable`).
+RESUMED: str = "resumed"
+
+
+class ResumesUnreadable(BuildSettingsMismatch):
+    """A resume refused because the build record's :data:`RESUMED` holds something other than a list.
+
+    RISE UP writes the key as a list, one entry per resume, so anything else was written by hand or by other
+    software, and :func:`start_build` cannot add the resume without replacing it; it refuses instead, naming the file,
+    and never repairs it. A subclass of ``build_settings.BuildSettingsMismatch``, so a runner refuses it as it refuses
+    any resume: one ``REFUSED:`` line, exit 1.
+    """
+
+
 def start_build(
     root: StorePath,
     *,
@@ -2371,15 +3024,30 @@ def start_build(
 
     A **resume** (no ``overwrite``, and a record left unfinished by an
     interrupted run) keeps that build's id: the tables it finishes are the
-    same build. Anything else -- ``overwrite``, no record, or a finished one --
+    same build. It appends one entry to the record's :data:`RESUMED` list, the
+    resuming code's commit (``settings.commit``; ``None`` without settings or
+    where the commit is unknown) and the time, on the same commit or another, so
+    the record lists every run of the build's command that resumed it beside the
+    ``commit`` that started it (a run that writes to an open build without
+    resuming it, such as ``riseup.run.coverage``, adds none). The entry is
+    written before anything else the resume does, and a record whose
+    :data:`RESUMED` is not a list is refused, never replaced
+    (:class:`ResumesUnreadable`). Anything else -- ``overwrite``, no record, or a finished one --
     starts a new build with a new id, written *before* anything is deleted, so
-    a half-rebuilt store never carries the previous build's id.
+    a half-rebuilt store never carries the previous build's id, and with no
+    :data:`RESUMED` key. The record is
+    written whole (renamed into place on a local disk, one object on a bucket),
+    so a run killed while writing it leaves the record before it.
 
     ``settings`` (``build_settings.BuildSettings``) is what the build is made
     with: a new build records it, and a resume is refused when its fingerprint
     differs from the one the build was started with, since finishing it would
-    mix two builds in one store. A build that recorded no fingerprint resumes:
-    unknown is never a mismatch.
+    mix two builds in one store (:func:`why_resume_refused`, which a page asks
+    before offering a resume). A build that recorded no fingerprint resumes:
+    unknown is never a mismatch. A resume made by the code of another git
+    commit than the one that started the build is not refused, since the
+    fingerprint holds the package versions and not the commit, but it is
+    warned of (:class:`ResumedOnAnotherCommit`), naming both commits.
 
     Why an id and not a content hash: hashing the tables means reading all of
     them, which on a cohort-scale bucket is exactly the byte volume the
@@ -2394,14 +3062,34 @@ def start_build(
     ------
     BuildSettingsMismatch
         A resume whose settings or software differ from the build's.
+    ResumesUnreadable
+        A resume of a build whose record's :data:`RESUMED` is not a list.
+
+    Warns
+    -----
+    ResumedOnAnotherCommit
+        A resume whose code comes from another git commit than the build's.
     """
     existing = read_build_record(root, filesystem=filesystem)
     if existing and not overwrite and not existing.get("complete") and existing.get("build_id"):
-        if settings is not None and existing.get("fingerprint") not in (None, settings.fingerprint):
-            raise BuildSettingsMismatch(
-                "this store's unfinished build was started with different settings, so resuming it would "
-                "mix two builds in one store:\n  - " + "\n  - ".join(settings.differences(existing))
-                + "\nResume with the settings it was started with, or rebuild with --overwrite.")
+        refused = why_resume_refused(existing, settings)
+        if refused is not None:
+            raise BuildSettingsMismatch(f"{refused.found}\n{refused.todo}")
+        resumes = existing.get(RESUMED, [])
+        if not isinstance(resumes, list):
+            held = json.dumps(resumes)
+            raise ResumesUnreadable(
+                f"the build record {build_record_path(root)} holds {held if len(held) <= 60 else held[:57] + '...'} "
+                f'under "{RESUMED}", not the list of resumes RISE UP writes there, so this resume cannot be added to '
+                "it. Put the list back, or rebuild with --overwrite.")
+        another = resumed_on_another_commit(existing, settings, root)
+        existing[RESUMED] = [*resumes, {
+            "commit": settings.commit if settings is not None else None,
+            "utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        }]
+        _write_build_record(root, existing, filesystem)
+        if another is not None:
+            warnings.warn(another, ResumedOnAnotherCommit, stacklevel=2)
         return str(existing["build_id"])
     record = {
         "build_id": uuid.uuid4().hex,
@@ -2411,21 +3099,759 @@ def start_build(
         "command": command,
         **(settings.record() if settings is not None else {}),
     }
-    paths.write_text(build_record_path(root), json.dumps(record, indent=2) + "\n", filesystem)
+    _write_build_record(root, record, filesystem)
     return record["build_id"]
 
 
+class ResumedOnAnotherCommit(UserWarning):
+    """A build resumed by the code of another git commit than the one that started it.
+
+    The resume goes on: the fingerprint holds the settings and the versions of this package and the packages it
+    wraps, not the commit, because a commit that changed only the documentation would otherwise refuse a resume for
+    nothing. Someone running from a copy of the repository who pulls a change of method between starting and
+    resuming a build is told, so they can rebuild. A runner prints it as one ``Warning:`` line.
+    """
+
+
+def resumed_on_another_commit(record: "Mapping[str, Any]", settings: BuildSettings | None,
+                              root: StorePath) -> str | None:
+    """Why a resume of the build ``record`` holds, made with ``settings``, is warned of: its commit differs.
+
+    Both commits must be known (``build_settings.code_version``: ``None`` where the package was not run from a
+    copy of its repository) and differ as written, so a commit with uncommitted changes (``-dirty``) is told apart
+    from the same commit without them, but two runs on the same ``-dirty`` commit are not told apart.
+
+    Parameters
+    ----------
+    record : mapping
+        The build record (:func:`read_build_record`), its ``commit`` the commit that started the build.
+    settings : build_settings.BuildSettings or None
+        What the resume is made with; ``None`` warns of nothing.
+    root : path or str
+        The dataset folder, named in the text, so that two folders resumed in one process are each warned of
+        (Python shows a warning of the same text from the same place once).
+
+    Returns
+    -------
+    str or None
+        The warning's text, naming the folder and both commits, or ``None``.
+    """
+    started = record.get("commit")
+    now = settings.commit if settings is not None else None
+    if not started or not now or started == now:
+        return None
+    return (f"the build in {root} was started by the code at commit {started} and is resumed by the code at commit "
+            f"{now}. "
+            "A resume is checked against the build's settings and the versions of RISE UP and the packages it "
+            "wraps, not against the commit, so a change of method between the two commits is not refused: if one "
+            "changed what a table holds, rebuild the tables (--overwrite).")
+
+
+def _made_otherwise(record: dict, settings: BuildSettings | None) -> bool:
+    """Whether ``settings`` are known to differ from those the recorded build was started with."""
+    return settings is not None and record.get("fingerprint") not in (None, settings.fingerprint)
+
+
+def epoch_resolutions(epoch_length_s: int, aggregate_to: int | None) -> list[int]:
+    """The epoch resolutions a build writes: the extracted one, then the aggregate if any. **Pure.**
+
+    Parameters
+    ----------
+    epoch_length_s : int
+        The resolution the build extracts, in seconds.
+    aggregate_to : int or None
+        The resolution it aggregates to, in seconds; ``None`` for none.
+
+    Returns
+    -------
+    list of int
+    """
+    return [epoch_length_s] + ([aggregate_to] if aggregate_to is not None else [])
+
+
+def written_tables(optional_tables: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """The tables a batched build writes: :data:`CANONICAL_TABLES`, then those of ``optional_tables``.
+
+    Raises
+    ------
+    ValueError
+        A name of ``optional_tables`` that is not one of :data:`OPTIONAL_TABLES`.
+    """
+    unknown = sorted(set(optional_tables) - set(OPTIONAL_TABLES))
+    if unknown:
+        raise ValueError(f"optional table(s) {unknown} are not among {OPTIONAL_TABLES}")
+    return (*CANONICAL_TABLES, *(table for table in OPTIONAL_TABLES if table in optional_tables))
+
+
+def store_is_written(
+    root: StorePath,
+    epoch_lengths,
+    optional_tables: tuple[str, ...] = (),
+    *,
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+) -> bool:
+    """Whether a batched build's tables are written: no table it writes in shards, and its epochs table one file.
+
+    The test a raw-sensor build's runner makes before any work: a store written so is
+    refused as already complete, and its stopped build recorded as finished where
+    nothing is in the way (:func:`close_written_build`); any other is built, or
+    resumed. Shards are asked first (:func:`shards_present`): a run killed while
+    coalescing has both forms, its epochs coalesced and a later table still in
+    shards, and it is resumed rather than refused. Then :func:`epochs_in_one_file`
+    at the build's own resolution, the first of ``epoch_lengths``. A page asks the
+    same function to say what the runner would do.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    epoch_lengths : sequence of int
+        The resolutions the build writes, in seconds, its own first (:func:`epoch_resolutions`).
+    optional_tables : tuple of str, optional
+        Those of :data:`OPTIONAL_TABLES` the build writes.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    bool
+
+    Raises
+    ------
+    ValueError
+        A name of ``optional_tables`` that is not one of :data:`OPTIONAL_TABLES`.
+    """
+    epoch_lengths = list(epoch_lengths)
+    return (not shards_present(root, epoch_lengths, optional_tables, filesystem=filesystem)
+            and epochs_in_one_file(root, epoch_lengths[0], filesystem=filesystem))
+
+
+def tables_marked_complete(
+    root: StorePath,
+    tables: tuple[str, ...],
+    epoch_length_s: int,
+    *,
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+) -> bool:
+    """Whether every table of ``tables`` carries its completion marker (:func:`is_canonical_table_complete`).
+
+    A table of :data:`PER_RESOLUTION_TABLES` at ``epoch_length_s``, any other once. The
+    test All of Us's runner makes before any work, on :data:`COMPUTED_TABLES`: a store
+    whose computed tables are all marked complete is refused as already complete, and
+    its stopped build recorded as finished where nothing is in the way
+    (:func:`close_written_build`); any other is built, or resumed. On
+    :data:`DERIVED_TABLES`, whether to name the command that derives coverage. A page
+    asks the same function to say what the runner would do.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    tables : tuple of str
+        The tables asked about.
+    epoch_length_s : int
+        The resolution of the per-resolution ones, in seconds.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    bool
+    """
+    return all(
+        is_canonical_table_complete(root, table, filesystem=filesystem,
+                                    epoch_length_s=epoch_length_s if table in PER_RESOLUTION_TABLES else None)
+        for table in tables
+    )
+
+
+def holds_nobody(
+    root: StorePath, epoch_lengths, *, filesystem: "pyarrow.fs.FileSystem | None" = None
+) -> bool:
+    """Whether the store at ``root`` holds no participant: no table file and no quality record, at any resolution.
+
+    From listings only (:func:`measure_rebuild_discard`). A batch writes its members' quality records before its
+    shards, and a member it refused gets none, so a store without a quality record holds, at most, written batches of
+    nobody (``io.batch_run.batch_frame``'s empty tables): an unfinished build there has nothing a new build could be
+    mixed with, and ``io.batch_run.run_batches`` starts a new one, with the settings it is run with, so it refuses
+    no resume (:func:`why_resume_refused`). A single file is a finished table, never part of an unfinished build.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    epoch_lengths : iterable of int
+        The resolutions the build writes, in seconds.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    bool
+    """
+    found = measure_rebuild_discard(root, epoch_lengths, filesystem=filesystem)
+    return found.single_files == 0 and found.qc_records == 0
+
+
+def shards_present(
+    root: StorePath,
+    epoch_lengths,
+    optional_tables: tuple[str, ...] = (),
+    *,
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+) -> bool:
+    """Whether a table a build writes has a shard directory: a run of it stopped, or killed while coalescing.
+
+    Every table of :func:`written_tables`, at every one of ``epoch_lengths``, since a
+    run can be killed between two of them. A build's runner resumes such a store
+    rather than refusing it as complete (:func:`store_is_written`).
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    epoch_lengths : iterable of int
+        The resolutions the build writes, in seconds.
+    optional_tables : tuple of str, optional
+        Those of :data:`OPTIONAL_TABLES` the build writes.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    bool
+
+    Raises
+    ------
+    ValueError
+        A name of ``optional_tables`` that is not one of :data:`OPTIONAL_TABLES`.
+    """
+    return any(
+        paths.is_dir(canonical_shard_dir(root, table, epoch_length_s=length, filesystem=filesystem), filesystem)
+        for table, length in table_resolutions(epoch_lengths, written_tables(optional_tables))
+    )
+
+
+def epochs_in_one_file(
+    root: StorePath, epoch_length_s: int, *, filesystem: "pyarrow.fs.FileSystem | None" = None
+) -> bool:
+    """Whether the epochs table at ``epoch_length_s`` is one file: what a finished local build leaves.
+
+    A raw-sensor build's runner checks it before any work (:func:`store_is_written`),
+    so a re-run that would be refused does not first spend hours recomputing what it
+    cannot write.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    epoch_length_s : int
+        The resolution, in seconds.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    bool
+    """
+    return paths.exists(canonical_path(root, "epochs", epoch_length_s=epoch_length_s, filesystem=filesystem),
+                        filesystem)
+
+
+#: What :func:`why_build_stays_open` finds is left to do before a stopped build's record can be closed: rebuild the
+#: tables with ``overwrite``, since they are not all that build's own and finished, or it was started with other
+#: settings or software.
+OPEN_REBUILD: str = "rebuild"
+#: A derived table (:data:`DERIVED_TABLES`) is left to derive, by :data:`COVERAGE_RUNNER`, before the record can be
+#: closed.
+OPEN_DERIVE: str = "derive"
+#: A run is writing the dataset, or changed the record meanwhile: the same command, run again once it has ended.
+OPEN_RETRY: str = "retry"
+
+#: Why a stopped build's record stays open, or its resume is refused (:attr:`StaysOpen.reason`): a run is writing
+#: the dataset.
+WHY_RUNNING: str = "running"
+#: It was started with other settings or software than the command asking (:attr:`StaysOpen.differences`).
+WHY_OTHER_SETTINGS: str = "other settings"
+#: Its record does not say which build it is and when it started.
+WHY_UNDATED: str = "undated"
+#: A table it writes is not complete (:attr:`StaysOpen.table`, :attr:`StaysOpen.state`).
+WHY_TABLE_UNFINISHED: str = "table unfinished"
+#: A table was written before it started, by an earlier build (:attr:`StaysOpen.table`).
+WHY_TABLE_EARLIER: str = "table earlier"
+#: What its tables were made from was made again since (:attr:`StaysOpen.built_from`,
+#: :attr:`StaysOpen.built_again`): a pathway's own index of its recordings.
+WHY_INPUT_REBUILT: str = "input rebuilt"
+
+
+@dataclass(frozen=True)
+class StaysOpen:
+    """Why a stopped build's record cannot be closed, or its resume is refused, by what is left to do.
+
+    One answer, told two ways: ``found`` and ``todo`` are what a command prints
+    (:attr:`words`); ``reason`` and the facts beside it are for a page to say it in its
+    own words (:func:`why_build_stays_open`, :func:`why_resume_refused`).
+
+    Attributes
+    ----------
+    kind : str
+        What is left to do: :data:`OPEN_REBUILD`, :data:`OPEN_DERIVE` or :data:`OPEN_RETRY`.
+    reason : str
+        What stands in the way: one of the ``WHY_*`` constants (:data:`WHY_OTHER_SETTINGS`, ...).
+    found : str
+        What stands in the way, in a command's words: a sentence or two.
+    todo : str
+        What to do, in a command's words (``--overwrite``, the coverage command); empty where ``found`` says it.
+    table, epoch_length_s, state : optional
+        For :data:`WHY_TABLE_UNFINISHED` and :data:`WHY_TABLE_EARLIER`: the table, its resolution (``None`` for a
+        table with none) and, for the first, its state (:func:`canonical_table_state`).
+    differences : tuple, optional
+        For :data:`WHY_OTHER_SETTINGS`: ``build_settings.BuildSettings.difference_items``.
+    built_from, built_again : str, optional
+        For :data:`WHY_INPUT_REBUILT`: when the input the tables were made from was built, and when it was built
+        again, as their records say.
+    """
+
+    kind: str
+    reason: str
+    found: str
+    todo: str = ""
+    table: str | None = None
+    epoch_length_s: int | None = None
+    state: str | None = None
+    differences: tuple = ()
+    built_from: str | None = None
+    built_again: str | None = None
+
+    @property
+    def words(self) -> str:
+        """``found`` then ``todo``: what a command prints of it."""
+        return f"{self.found} {self.todo}".strip()
+
+
+def why_resume_refused(record: dict, settings: BuildSettings | None) -> StaysOpen | None:
+    """Why :func:`start_build` would refuse to resume the unfinished build ``record`` with ``settings``, or ``None``
+    where it would resume it. **Pure.**
+
+    Refused where ``settings`` are known to differ from those the build was started
+    with: its fingerprint differs, so finishing it would mix two builds in one store.
+    A record without a fingerprint, or no ``settings``, is never refused. The way out
+    is a rebuild only where a constant differs, since no option of the command sets
+    one; else resuming with the settings it was started with, too. A page asks this
+    before offering a resume, with the settings its command would be run with.
+
+    Parameters
+    ----------
+    record : dict
+        The unfinished build's record (:func:`read_build_record`).
+    settings : build_settings.BuildSettings or None
+        What a build by the command asking would be made with.
+
+    Returns
+    -------
+    StaysOpen or None
+        :data:`OPEN_REBUILD` for :data:`WHY_OTHER_SETTINGS`, with the differences.
+    """
+    if not _made_otherwise(record, settings):
+        return None
+    differences = tuple(settings.difference_items(record))
+    # A fingerprint can differ with no setting, command or version differing: the code that computes it changed
+    # between the start and the resume (which packages it holds, on one commit of one version). Nothing the user
+    # sets can bring the two together, so the way out is the rebuild alone.
+    lines = [settings.difference_line(item) for item in differences] or [UNEXPLAINED_FINGERPRINT]
+    way_out = ("Rebuild with --overwrite." if not differences
+               else "Rebuild with --overwrite: not every one of these is set by an option."
+               if settings.constants_differ(record)
+               else "Resume with the settings it was started with, or rebuild with --overwrite.")
+    return StaysOpen(OPEN_REBUILD, WHY_OTHER_SETTINGS,
+                     "this dataset folder's unfinished build was started with different settings, so resuming it "
+                     "would mix two builds in one set of tables:\n  - " + "\n  - ".join(lines),
+                     way_out, differences=differences)
+
+
+#: What a refused resume says where its fingerprint differs though no setting, command or version does
+#: (:func:`why_resume_refused`): the code that computes the fingerprint changed in between.
+UNEXPLAINED_FINGERPRINT: str = ("no setting, command or package version differs, but the build's fingerprint does: "
+                                "the build was started by code that computes it otherwise (another commit of "
+                                "RISE UP), and no option can make the two agree")
+
+
+def why_build_stays_open(
+    root: StorePath,
+    last: LastBuild,
+    epoch_lengths,
+    *,
+    settings: BuildSettings | None = None,
+    optional_tables: tuple[str, ...] = (),
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+) -> StaysOpen | None:
+    """Why the record of a build that stopped could not be closed now, or ``None`` where it could. **Reads only.**
+
+    The checks :func:`close_written_build` makes before it writes anything, for a
+    page to ask what a build's runner would do with a store it finds complete
+    before running it. The record is closed when all of these hold:
+
+    - the build stopped (:data:`BUILD_STOPPED`), else :data:`OPEN_RETRY`;
+    - ``settings`` are the ones it was started with, by the rule a resume follows
+      (:func:`why_resume_refused`), so ``epoch_lengths`` and ``optional_tables`` name the
+      tables it writes, else :data:`OPEN_REBUILD`. ``None`` leaves this out: the
+      caller passes the record's own resolutions;
+    - the record says which build it is and when it started, else :data:`OPEN_REBUILD`;
+    - each of those tables is complete (else :data:`OPEN_DERIVE` for a derived
+      table, :data:`OPEN_REBUILD` for any other), and every table of the store
+      was written after the build started, else :data:`OPEN_REBUILD`. An earlier
+      build's table was not: a rebuild stopped before it removed them leaves a
+      whole store that is not its own.
+
+    **The last check reads file times, which a copy can reset** (a plain ``cp -R``, an
+    upload to a bucket). On such a copy an earlier build's tables look like this
+    build's.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    last : LastBuild
+        The store's last build (:func:`last_build`), recorded and unfinished.
+    epoch_lengths : iterable of int
+        The resolutions the build writes, in seconds.
+    settings : build_settings.BuildSettings, optional
+        What a build by the command asking would be made with.
+    optional_tables : tuple of str, optional
+        Those of :data:`OPTIONAL_TABLES` the build writes.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    StaysOpen or None
+        ``None`` where every check holds; else what is left to do, the reason
+        (:data:`WHY_RUNNING`, :data:`WHY_OTHER_SETTINGS`, :data:`WHY_UNDATED`,
+        :data:`WHY_TABLE_UNFINISHED`, :data:`WHY_TABLE_EARLIER`) and its facts.
+
+    Raises
+    ------
+    ValueError
+        No unfinished build is recorded.
+    """
+    if not last.unfinished:
+        raise ValueError("no unfinished build is recorded, so there is no record to close")
+    if last.state == BUILD_RUNNING:
+        return StaysOpen(OPEN_RETRY, WHY_RUNNING, str(run_marker.RunInProgress(last.marker, last.marker_state,
+                                                                                run_marker.marker_path(root))))
+    refused = why_resume_refused(last.record, settings)
+    if refused is not None and not refused.differences:
+        # The fingerprint's computation changed in between: nothing to run it again with (UNEXPLAINED_FINGERPRINT).
+        return dataclasses.replace(refused, found=f"{UNEXPLAINED_FINGERPRINT[0].upper()}{UNEXPLAINED_FINGERPRINT[1:]}.",
+                                   todo="Rebuild with --overwrite.")
+    if refused is not None:
+        differences = "; ".join(settings.difference_line(item) for item in refused.differences)
+        return dataclasses.replace(refused, found="It was started with other settings or software than this "
+                                   "command's" + (f" ({differences})" if differences else "") + ".",
+                                   todo="Run it again with those, or rebuild with --overwrite.")
+    try:
+        started = dt.datetime.fromisoformat(last.started_utc).timestamp()
+    except (TypeError, ValueError):
+        started = None
+    if started is None or not last.build_id:
+        return StaysOpen(OPEN_REBUILD, WHY_UNDATED,
+                         "Its record does not say which build it is and when it started, so its tables cannot be "
+                         "told from an earlier build's.", "Rebuild with --overwrite.")
+    fmt = resolve_format(root, None, filesystem)
+    written = set(table_resolutions(epoch_lengths, written_tables(optional_tables)))
+    for table, length in table_resolutions(_rebuild_resolutions(root, epoch_lengths, fmt, filesystem)):
+        where = dict(tabular_format=fmt, epoch_length_s=length, filesystem=filesystem)
+        state = canonical_table_state(root, table, **where)
+        if state == STATE_ABSENT and (table, length) not in written:
+            continue
+        named = f"The {table} table" + (f" at {length} s" if length is not None else "")
+        facts = dict(table=table, epoch_length_s=length)
+        if state != STATE_COMPLETE:
+            if table in DERIVED_TABLES:
+                return StaysOpen(OPEN_DERIVE, WHY_TABLE_UNFINISHED, f"{named} is {state}.",
+                                 f"Derive it with `{derive_coverage_command(root)}`, then run this command again.",
+                                 state=state, **facts)
+            return StaysOpen(OPEN_REBUILD, WHY_TABLE_UNFINISHED, f"{named} is {state}.", "Rebuild with --overwrite.",
+                             state=state, **facts)
+        whole = canonical_path(root, table, **where)
+        if not paths.exists(whole, filesystem):
+            whole = complete_marker_path(canonical_shard_dir(root, table, **where))
+        if (paths.modified(whole, filesystem) or 0) < started:
+            return StaysOpen(OPEN_REBUILD, WHY_TABLE_EARLIER,
+                             f"{named} was written before it started, by an earlier build.",
+                             "Rebuild with --overwrite.", **facts)
+    return None
+
+
+def close_written_build(
+    root: StorePath,
+    last: LastBuild,
+    epoch_lengths,
+    *,
+    command: str,
+    settings: BuildSettings,
+    optional_tables: tuple[str, ...] = (),
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+    sampling_rates_hz: dict[str, list[float]] | None = None,
+    device_sampling_rates_hz: dict[str, list[float]] | None = None,
+) -> str | None:
+    """Record as finished a build that wrote every table and stopped before it recorded so.
+
+    For a build's runner finding its store complete: a build killed at its last
+    step, or one that left its coverage table to be derived afterwards
+    (:data:`COVERAGE_RUNNER`). Only the build record is written. It is closed
+    where :func:`why_build_stays_open` finds nothing in the way, and then only
+    under the dataset's run marker, with the record unchanged since ``last`` was
+    read; it is left as it is otherwise.
+
+    🛑 What is derived from the tables records their build's id, and an
+    experiment's id includes it: an unfinished build's under
+    ``io.features.UNFINISHED_BUILD_KEY`` (``models.io.runs.read_build``), a
+    finished one's as ``canonical_build_id`` (:func:`complete_build_id`).
+    Closing the record moves the id from the one key to the other, so the
+    experiments run after this get other ids than those run before it.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root, or a bucket URI (with ``filesystem``).
+    last : LastBuild
+        The store's last build (:func:`last_build`), recorded and unfinished. **A
+        store with no record is never given one**: its build stays unknown.
+    epoch_lengths : iterable of int
+        The resolutions the build writes, in seconds.
+    command : str
+        The command being run, for the dataset's run marker.
+    settings : build_settings.BuildSettings
+        What a build by this command would be made with.
+    optional_tables : tuple of str, optional
+        Those of :data:`OPTIONAL_TABLES` the build writes.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+    sampling_rates_hz, device_sampling_rates_hz : dict, optional
+        A raw-sensor build's sampling rates, recorded as :func:`finish_build` records them at a build's end.
+        ``None`` (the default) writes the record as before.
+
+    Returns
+    -------
+    str or None
+        ``None`` once the record is closed; else why it stays open, in words, with
+        what to do (:attr:`StaysOpen.words`).
+    """
+    stays_open = why_build_stays_open(root, last, epoch_lengths, settings=settings,
+                                      optional_tables=optional_tables, filesystem=filesystem)
+    if stays_open is not None:
+        return stays_open.words
+    try:
+        with run_marker.hold(root, command=command, filesystem=filesystem, writes=run_marker.parts(tables=True)):
+            if read_build_record(root, filesystem=filesystem) != last.record:
+                return "Another run changed the build record meanwhile. Run this command again."
+            finish_build(root, last.build_id, filesystem=filesystem, sampling_rates_hz=sampling_rates_hz,
+                         device_sampling_rates_hz=device_sampling_rates_hz)
+    except run_marker.RunInProgress as running:
+        return str(running)
+    return None
+
+
 def finish_build(
-    root: StorePath, build_id: str, *, filesystem: "pyarrow.fs.FileSystem | None" = None
+    root: StorePath,
+    build_id: str,
+    *,
+    filesystem: "pyarrow.fs.FileSystem | None" = None,
+    sampling_rates_hz: dict[str, list[float]] | None = None,
+    device_sampling_rates_hz: dict[str, list[float]] | None = None,
 ) -> None:
-    """Mark the build complete, once every table of the store is finalized."""
+    """Mark the build complete, once every table of the store is finalized.
+
+    ``sampling_rates_hz`` and ``device_sampling_rates_hz``, given by a raw-sensor build
+    (``io/qc_summary.sampling_rates`` and ``device_sampling_rates``), are recorded under those keys: per sensor,
+    the distinct rates the sessions the store holds were processed at, and their nominal rates (the rates the device
+    was set to record at), known only once every participant is written. Results, not settings: neither enters the
+    fingerprint. ``None`` (any other build) writes the record as before. Every other key of the record is kept, the
+    build's resumes (:data:`RESUMED`) among them. The record is written whole (renamed into place on a local disk, one
+    object on a bucket), so a run killed while writing it leaves the unfinished record, which the next run closes or
+    resumes.
+    """
     record = read_build_record(root, filesystem=filesystem) or {"build_id": build_id}
     record.update(
         build_id=build_id,
         complete=True,
         finished_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     )
-    paths.write_text(build_record_path(root), json.dumps(record, indent=2) + "\n", filesystem)
+    for key, rates in (("sampling_rates_hz", sampling_rates_hz),
+                       ("device_sampling_rates_hz", device_sampling_rates_hz)):
+        if rates is not None:
+            record[key] = {sensor: list(values) for sensor, values in rates.items()}
+    _write_build_record(root, record, filesystem)
+
+
+#: The build record's key for the participants a build refused (``provenance.ParticipantRefused``): a list of
+#: ``{"participant_id", "reason"}``, sorted by participant, kept by the batched writer of the research-grade devices'
+#: builds (``io/batch_run.run_batches``) across every run of the build. A result, never a setting.
+PARTICIPANTS_REFUSED: str = "participants_refused"
+
+
+def merge_refusals(recorded: "list[dict] | None", refused) -> list[dict]:
+    """``recorded`` with ``refused`` added, one entry per participant, sorted by participant. **Pure.**
+
+    Parameters
+    ----------
+    recorded : list of dict or None
+        Entries ``{"participant_id", "reason"}``, as the build record keeps them (:data:`PARTICIPANTS_REFUSED`);
+        ``None`` is an empty list.
+    refused : iterable of (participant_id, reason)
+        The refusals to add. A participant already in ``recorded`` takes the reason given here.
+
+    Returns
+    -------
+    list of dict
+
+    Examples
+    --------
+    >>> merge_refusals([{"participant_id": "sub-002", "reason": "no session left"}], [("sub-001", "two sessions overlap")])
+    [{'participant_id': 'sub-001', 'reason': 'two sessions overlap'}, {'participant_id': 'sub-002', 'reason': 'no session left'}]
+    """
+    reasons = {str(item["participant_id"]): str(item["reason"]) for item in recorded or ()}
+    reasons.update((str(participant), str(reason)) for participant, reason in refused)
+    return [{"participant_id": participant, "reason": reasons[participant]} for participant in sorted(reasons)]
+
+
+def recorded_refusals(root: StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None) -> list[dict]:
+    """The participants the store's build refused, as its record keeps them (:data:`PARTICIPANTS_REFUSED`).
+
+    Empty where the record keeps none: a build with no refusal, a build begun before the key was recorded, a build
+    that never kept it (one that does not run through ``io/batch_run``), or a store with no record.
+    """
+    return merge_refusals((read_build_record(root, filesystem=filesystem) or {}).get(PARTICIPANTS_REFUSED), ())
+
+
+def record_refusals(root: StorePath, refused=(), *, members=(),
+                    filesystem: "pyarrow.fs.FileSystem | None" = None) -> list[dict]:
+    """Set a batch's refusals in the build record's :data:`PARTICIPANTS_REFUSED`, and return the list it now holds.
+
+    Called by ``io/batch_run.run_batches``: once a build is opened, with nothing to set, so its record holds the key
+    (an empty list for a new build, and for a build begun before the key was recorded, which a resume continues);
+    then for every batch it writes, before that batch's shards, with the batch's members and their refusals, so a
+    refusal survives a run that is stopped afterwards, as the batch's quality records do. The members' earlier
+    entries are dropped first: a batch whose shards never landed is processed again by the resume, and a participant
+    refused then and built now leaves the list. The other keys of the record are left as they are. The record is
+    written only when the list changes, and whole: renamed into place (``paths.write_bytes``), so a write that fails
+    leaves the record as it was. Nothing is written where the store has no build record.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root.
+    refused : iterable of (participant_id, reason), optional
+        The participants to add, each with the reason it was refused for.
+    members : iterable of str, optional
+        The participants whose entries are dropped before ``refused`` is added: the batch's, ``refused`` among them.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    list of dict
+        The record's list after the change, as :func:`merge_refusals` gives it.
+    """
+    record = read_build_record(root, filesystem=filesystem)
+    dropped = {str(participant) for participant in members}
+    kept = [item for item in (record or {}).get(PARTICIPANTS_REFUSED) or ()
+            if str(item["participant_id"]) not in dropped]
+    merged = merge_refusals(kept, refused)
+    if record is not None and record.get(PARTICIPANTS_REFUSED) != merged:
+        record[PARTICIPANTS_REFUSED] = merged
+        _write_build_record(root, record, filesystem)
+    return merged
+
+
+#: The build record's key for the participants a build made without a sensor it was asked for, in some or every one
+#: of their sessions (``qc_summary.sensors_lacking``): ``{sensor: {IN_EVERY_SESSION: [...], IN_SOME_SESSIONS:
+#: [...]}}``, each list sorted, a sensor no participant lacked left out. Kept by the batched writer of the
+#: research-grade devices' builds (``io/batch_run.run_batches``) across every run of the build, as
+#: :data:`PARTICIPANTS_REFUSED` is. A result, never a setting.
+PARTICIPANTS_WITHOUT_SENSORS: str = "participants_without_sensors"
+
+#: The participants built without the sensor in every one of their sessions: its columns empty on every row of theirs.
+IN_EVERY_SESSION: str = "every_session"
+
+#: The participants built without the sensor in some of their sessions, and with it in the others.
+IN_SOME_SESSIONS: str = "some_sessions"
+
+#: The two groups, in the order the record lists them.
+WITHOUT_SENSOR_GROUPS: tuple[str, ...] = (IN_EVERY_SESSION, IN_SOME_SESSIONS)
+
+
+def recorded_without_sensors(root: StorePath, *,
+                             filesystem: "pyarrow.fs.FileSystem | None" = None) -> dict[str, dict[str, list[str]]]:
+    """The participants the store's build made without a sensor, as its record keeps them
+    (:data:`PARTICIPANTS_WITHOUT_SENSORS`).
+
+    Empty where the record keeps none: a build in which every participant had every sensor asked for in every
+    session, a build begun before the key was recorded, a build that never kept it (one that does not run through
+    ``io/batch_run``), or a store with no record.
+    """
+    return _without_sensors((read_build_record(root, filesystem=filesystem) or {}).get(PARTICIPANTS_WITHOUT_SENSORS))
+
+
+def _without_sensors(recorded, dropped: "set[str]" = frozenset(), lacking=()) -> dict[str, dict[str, list[str]]]:
+    """``recorded`` without the participants ``dropped``, with ``lacking`` added, in the record's shape. **Pure.**"""
+    groups: dict[str, dict[str, set[str]]] = {}
+    for sensor, by_group in (recorded if isinstance(recorded, dict) else {}).items():
+        for group in WITHOUT_SENSOR_GROUPS:
+            kept = {str(p) for p in (by_group or {}).get(group) or ()} - dropped
+            groups.setdefault(str(sensor), {}).setdefault(group, set()).update(kept)
+    for participant, by_sensor in lacking:
+        for sensor, group in by_sensor.items():
+            if group not in WITHOUT_SENSOR_GROUPS:
+                raise ValueError(f"{participant}: {sensor} is lacking in {group!r}, not one of {WITHOUT_SENSOR_GROUPS}")
+            groups.setdefault(str(sensor), {}).setdefault(group, set()).add(str(participant))
+    return {sensor: {group: sorted(by_group.get(group, ())) for group in WITHOUT_SENSOR_GROUPS}
+            for sensor, by_group in sorted(groups.items()) if any(by_group.values())}
+
+
+def record_without_sensors(root: StorePath, lacking=(), *, members=(),
+                           filesystem: "pyarrow.fs.FileSystem | None" = None) -> dict[str, dict[str, list[str]]]:
+    """Set a batch's participants made without a sensor in the build record's :data:`PARTICIPANTS_WITHOUT_SENSORS`,
+    and return what it now holds.
+
+    The same rule as :func:`record_refusals`, which ``io/batch_run.run_batches`` calls beside it: once a build is
+    opened, with nothing to set, so its record holds the key (empty for a new build, and for a build begun before the
+    key was recorded, which a resume continues); then for every batch it writes, before that batch's shards, with the
+    batch's members and those of them made without a sensor. The members' earlier entries are dropped first, so a
+    participant met again by a resume is listed as this run made them. The other keys of the record are left as they
+    are; it is written only when the key changes, renamed into place whole, and nothing is written where the store
+    has no build record.
+
+    Parameters
+    ----------
+    root : Path or str
+        Dataset root.
+    lacking : iterable of (participant_id, mapping), optional
+        Each participant made without a sensor, with ``{sensor: group}``, the group :data:`IN_EVERY_SESSION` or
+        :data:`IN_SOME_SESSIONS` (``qc_summary.sensors_lacking``).
+    members : iterable of str, optional
+        The participants whose entries are dropped before ``lacking`` is added: the batch's.
+    filesystem : pyarrow.fs.FileSystem, optional
+        ``None`` for a local root.
+
+    Returns
+    -------
+    dict
+        The record's ``{sensor: {group: [participant_id, ...]}}`` after the change.
+
+    Raises
+    ------
+    ValueError
+        If a group is neither :data:`IN_EVERY_SESSION` nor :data:`IN_SOME_SESSIONS`.
+    """
+    record = read_build_record(root, filesystem=filesystem)
+    merged = _without_sensors((record or {}).get(PARTICIPANTS_WITHOUT_SENSORS),
+                              {str(participant) for participant in members}, lacking)
+    if record is not None and record.get(PARTICIPANTS_WITHOUT_SENSORS) != merged:
+        record[PARTICIPANTS_WITHOUT_SENSORS] = merged
+        _write_build_record(root, record, filesystem)
+    return merged
 
 
 def write_complete_marker(
@@ -2438,7 +3864,10 @@ def write_complete_marker(
     """Stamp a shard directory as complete.
 
     Carries no participant identifiers and no participant counts -- only the
-    shape of the layout -- so nothing in it is disclosive.
+    shape of the layout -- so nothing in it is disclosive. Written whole
+    (``paths.write_text``, renamed into place on a local disk): a run killed
+    while stamping leaves the directory unstamped, never stamped with an empty
+    or torn marker.
 
     Public for the same reason as :func:`complete_marker_path`: the derived
     feature store stamps itself with **this** writer rather than a second one:
@@ -2832,7 +4261,7 @@ def cohort_participants(
             root, table, tabular_format=fmt, epoch_length_s=epoch_length_s, filesystem=filesystem
         )
         raise FileNotFoundError(
-            f"{table}: neither {path} nor {directory}/ exists in the store"
+            f"{table}: neither {path} nor {directory}/ exists in the dataset folder"
         )
 
     if fmt == "parquet":
@@ -2844,10 +4273,9 @@ def cohort_participants(
         values = column.to_pylist()
     else:
         # A text store is by definition small enough to be one file; still,
-        # read the one column rather than the table.
-        values = pd.read_csv(
-            path, sep=SEPARATORS[fmt], usecols=[schema.PARTICIPANT_ID_COLUMN]
-        )[schema.PARTICIPANT_ID_COLUMN].tolist()
+        # read the one column rather than the table, as text (`001` stays `001`).
+        values = _read_text_table(path, fmt, table, [schema.PARTICIPANT_ID_COLUMN])[
+            schema.PARTICIPANT_ID_COLUMN].tolist()
     people = sorted({str(p) for p in values if p is not None and not pd.isna(p)})
     return pd.DataFrame(
         {
@@ -3329,7 +4757,7 @@ def _table_files(
     sharded = paths.join(directory, stem)
     if not paths.is_dir(sharded, filesystem):
         raise FileNotFoundError(
-            f"{table}: neither {single} nor {sharded}/ exists in the store"
+            f"{table}: neither {single} nor {sharded}/ exists in the dataset folder"
         )
 
     # `shard_idx_of_name`, not an inline parse: a stray `shard_notes.parquet`
@@ -3525,6 +4953,34 @@ def backfill_declared_columns(
     return len(frame)
 
 
+def refuse_text_for_list(value: Any, name: str, *, of: str) -> None:
+    """Refuse one name given as text where a reader takes a list of them.
+
+    The one check of it, for the arguments that choose what is read
+    (:func:`read_canonical_tables`, ``io/features.read_feature_tables``). Text
+    is itself a sequence, of its letters, so left alone ``"sub-001"`` asks for
+    the participants ``s``, ``u``, ``b``, ...: a read that finds nobody and
+    says nothing, or an error with no word of the cause.
+
+    Parameters
+    ----------
+    value
+        The argument. Anything but text passes, ``None`` included.
+    name : str
+        The argument's name, as the message gives it.
+    of : str
+        What the list holds, in the plural (``"participant ids"``).
+
+    Raises
+    ------
+    TypeError
+        If ``value`` is text. The message shows the list to pass.
+    """
+    if isinstance(value, str):
+        raise TypeError(f"{name} must be a list of {of}, got the text {str(value)!r}: "
+                        f"pass a list, such as [{str(value)!r}]")
+
+
 def read_canonical_tables(
     root: StorePath,
     *,
@@ -3538,89 +4994,225 @@ def read_canonical_tables(
     progress: bool = True,
     columns: list[str] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Read canonical tables back out of the store at ``root``.
+    """Read the canonical tables of a dataset folder into pandas DataFrames.
 
-    Accepts either representation transparently: a table written as a single
-    file and one written as a shard directory read back identically.
+    This is how you load what preprocessing wrote: the ``epochs``,
+    ``coverage``, ``intervals`` and ``daily`` tables under the folder's
+    ``wearables/`` directory, each returned as a DataFrame with the column
+    types the canonical schema declares. It reads a table the same way whether
+    it was written as one file or as a directory of participant batches, so
+    you never need to know which.
+
+    An epoch table, and the coverage table derived from it, exists once per
+    epoch length (an *epoch* is the fixed slice of time, such as a minute,
+    that one row summarises). When a folder holds more than one, say minute
+    and hourly epochs, you choose one with ``epoch_length_s``.
 
     Parameters
     ----------
-    root : Path
-        Dataset root.
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``dataset_description.json`` and
+        ``wearables/``. A cloud location such as ``"gs://bucket/study"`` is
+        accepted when ``filesystem`` is given.
     tables : list of str, optional
-        Which tables to read. Default: every one of :data:`CANONICAL_TABLES`
-        present in the store; an optional table (:data:`OPTIONAL_TABLES`) is
-        read only when named.
+        The tables to read, from ``"epochs"``, ``"coverage"``,
+        ``"intervals"``, ``"daily"`` and ``"sessions"``. By default every
+        one of the first four that the folder holds is read and an absent one
+        is skipped; ``"sessions"``, which only some adapters write, is read
+        only when named. A table you name that the folder does not hold
+        raises ``FileNotFoundError``, except ``"epochs"`` and
+        ``"coverage"`` in a folder that holds no epoch table at all, when
+        ``epoch_length_s`` is not given: they are then left out of the
+        result.
     tabular_format : str, optional
-        Defaults to the root's declared ``TabularFileFormat``.
+        The file format of the tables: ``"parquet"``, ``"csv"`` or ``"tsv"``.
+        By default, the ``TabularFileFormat`` that the folder's
+        ``dataset_description.json`` declares.
     epoch_length_s : int, optional
-        Which epoch resolution to read, for every one of the
-        :data:`PER_RESOLUTION_TABLES`. Required when the store holds more than
-        one; if it holds exactly one, that one is used. A store whose tables
-        were written without a coverage table has none, and a default read
-        skips it; :func:`derive_coverage` writes it.
+        The epoch length, in seconds, of the ``epochs`` and ``coverage``
+        tables to read. Required when the folder holds more than one; when it
+        holds exactly one, that one is read. A length the folder does not
+        hold, while it holds others, is refused, so that a slip such as
+        ``600`` for ``60`` stops the call rather than returning no
+        ``epochs``: with ``ValueError``, naming the lengths it holds, when
+        ``tables`` is not given, and with ``FileNotFoundError`` when
+        ``tables`` names ``"epochs"`` or ``"coverage"``. The ``intervals``
+        and ``daily`` tables have no epoch length, so ``tables=["daily"]``
+        is read whatever it says.
     participant_ids : list of str, optional
-        Restrict to these participants. For a sharded table only the shards
-        actually holding them are opened, which is the point of sharding, and
-        each shard is filtered to them before the shards are joined, so memory
-        holds their rows only. A single parquet file is filtered to them as it
-        is read (:func:`_read_frame`), so a batch of a coalesced store never
-        becomes a frame of the whole cohort. The rows, their order and the
-        dtypes are the same as filtering the whole table after the read, which
-        is still done.
-    validate : bool, optional
-        Run the conformance gates on what was read. Default False -- the store
-        was validated on write, so this is for verifying a store written
-        elsewhere.
-    require_complete : bool, optional
-        Insist that a **sharded** table carries its ``_COMPLETE`` marker, i.e.
-        that every shard its index names is present. Default False, so stores
-        written before markers existed still read. Set it True when a partial
-        read would be silently wrong -- reading a cohort for training, say,
-        where 40 of 100 shards would look exactly like a smaller cohort.
-        It also refuses the one state in which a **single file** is not the
-        current build: a single file beside an *unmarked* shard directory
-        (``stale``, :func:`canonical_table_state`), which is shards written over
-        a finished table without ``overwrite`` and not yet finalized -- a build
-        begun over a finished store, shards written directly
-        (:func:`write_canonical_shard`), or a rebuild begun by an earlier
-        version of RISE UP. The runners' ``overwrite`` removes every single file
-        before its first batch (:func:`discard_for_rebuild`), so it never leaves
-        this state. Without ``require_complete`` that read still returns the single
-        file, with a ``RuntimeWarning`` naming the pending directory. A single
-        file beside a *marked* directory is the other both-forms state --
-        ``coalesce_canonical_table`` wrote the file and died before removing
-        the directory -- and the two hold the same rows, so it is neither
-        warned about nor refused.
-    progress : bool, optional
-        Draw a progress bar per sharded table. Default True. Set it False when
-        this call is *inside* another progress bar: a caller that hands one
-        shard at a time gets a single-item bar per table, whose carriage
-        returns overwrite the outer bar in a terminal and whose widget is
-        recorded into a saved notebook.
+        Read only these participants' rows, given as a list of their
+        identifiers, such as ``["sub-001"]`` for one participant. Only the
+        files holding them are opened, and each is filtered as it is read, so
+        memory holds only their rows. By default, every participant.
+    validate : bool, default False
+        Check every table read against the canonical schema, and raise if it
+        does not conform. Tables written by RISE UP were checked when they
+        were written; use this for tables written by other software. It also
+        checks that the rows of an ``epochs`` or ``coverage`` table hold the
+        epoch length its file is named for.
+    require_complete : bool, default False
+        Refuse to read a table that an unfinished or interrupted build left
+        behind. By default such a table is read as it is: a table written in
+        participant batches but never finished holds only the participants
+        written so far, and a table being rebuilt is read from its previous
+        build, with a ``RuntimeWarning``. Set it to ``True`` whenever a
+        partial table would be silently wrong, as when reading a cohort to
+        train a model.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk. Only parquet tables can be read from a
+        remote filesystem.
+    progress : bool, default True
+        Show a progress bar while reading a table written in participant
+        batches. Set it to ``False`` when calling this inside a loop that has
+        its own progress bar.
     columns : list of str, optional
-        Read only these columns of every requested table (``participant_id``
-        is always added, since the participant filter needs it). Parquet then
-        moves only those column chunks, which is what a cohort-scale consumer
-        needing a few of ``epochs``' eighteen columns is priced on
-        (:func:`column_bytes`). A column the table does not declare raises. The
-        result is a projection, so ``validate=True`` is refused with it: the
-        gates check whole tables. Default ``None``: every column.
+        Read only these columns of every table requested;
+        ``participant_id`` is always added. Reading a few columns of a large
+        ``epochs`` table this way is much faster and uses much less memory.
+        Cannot be combined with ``validate=True``, which checks whole tables.
+        By default, every column.
 
     Returns
     -------
-    dict
-        Table name -> frame, with declared dtypes restored.
+    dict of str to pandas.DataFrame
+        One entry per table read, keyed by the table's name. Each DataFrame
+        has the canonical columns with their declared types: times as naive
+        local ``datetime64[ns]``, identifiers as pandas strings, and missing
+        values as ``NaN`` or ``<NA>``, never zero.
+
+    Raises
+    ------
+    ValueError
+        If the folder holds several epoch lengths and ``epoch_length_s`` is
+        not given; if ``tables`` is not given and the folder holds epochs at
+        other lengths but none at ``epoch_length_s``, with the message
+        naming the lengths it holds; if ``tables`` names an unknown table,
+        or ``columns`` a column a requested table does not have; if
+        ``columns`` is combined with ``validate=True``; if the folder's
+        ``dataset_description.json`` is missing or declares no supported
+        ``TabularFileFormat`` and ``tabular_format`` is not given, or
+        ``tabular_format`` is not a supported format; if the format is CSV
+        or TSV on a remote ``filesystem``; if ``root`` is a cloud location
+        and no ``filesystem`` is given.
+    riseup.preprocessing.SchemaError
+        With ``validate=True``, if a table does not conform to the schema, if
+        its rows hold another epoch length than its file's name, or if a
+        column a parquet file stores in another type cannot be read as its
+        declared type, a missing value in ``is_valid_day`` or
+        ``night_qc_pass`` included. Whatever ``validate`` says, if a column of
+        a CSV or TSV file cannot be read as its declared type (Notes). The message
+        names the table and the column, and how many rows. It is a subclass
+        of ``ValueError``.
+    TypeError
+        If ``participant_ids``, ``tables`` or ``columns`` is one name given
+        as text, such as ``"sub-001"``, rather than a list of them. The
+        message shows the list to pass.
+    FileNotFoundError
+        If a table named in ``tables`` is not in the folder, an ``epochs`` or
+        ``coverage`` table at the length ``epoch_length_s`` gives included,
+        even in a folder that holds no epoch table at all. The one exception:
+        with ``epoch_length_s`` not given, an ``epochs`` or ``coverage``
+        table named in a folder that holds no epoch table at all is left out
+        of the result. Or, with ``require_complete=True``, if a table is
+        unfinished or being rebuilt.
+
+    Warns
+    -----
+    RuntimeWarning
+        When a table is being rebuilt, or its rebuild was interrupted, and
+        ``require_complete`` is ``False``: the previous build is returned.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_participants``: read the participants
+      file, which this function does not read.
+    - ``riseup.preprocessing.write_canonical_tables``: write tables you
+      made yourself into a dataset folder.
+    - ``riseup.preprocessing.assert_canonical_epochs``,
+      ``riseup.preprocessing.assert_canonical_intervals``,
+      ``riseup.preprocessing.assert_canonical_daily`` and
+      ``riseup.preprocessing.assert_canonical_sessions``: the checks that
+      ``validate=True`` runs on those tables.
 
     Notes
     -----
-    **Parquet round-trips exactly.** ``csv``/``tsv`` cannot represent the
-    difference between an empty string and a missing value, so string columns
-    whose empty value is meaningful -- ``intervals.night_qc_flags``, where
-    ``""`` means "no QC flag fired" -- are restored to ``""`` on read. Any
-    *other* string column that legitimately held ``""`` would come back as
-    null under ``csv``/``tsv``. This is why parquet is the format to declare.
+    Parquet is the format to declare. A CSV or TSV file holds only text, so
+    each column is read as its declared type, and a value that does not fit
+    is refused rather than guessed at:
+
+    - an identifier stays text, so ``001`` is read as ``"001"``;
+    - a time is a date and a time of day with no time zone, such as
+      ``2025-03-03 08:00:00`` or ``2025-03-03T08:00:00``. The date alone is
+      read as midnight in ``date`` and ``night_date``, and in a column that
+      writes every value that way; a column that writes some midnights as
+      the date alone and other times in full, as R's ``write.csv`` does, is
+      refused, as is a time with a zone;
+    - ``is_valid_day`` and ``night_qc_pass`` say true or false on every row
+      (``True``, ``FALSE``, ``1`` or ``0``), so a missing value there is
+      refused; ``wear_flag`` may be missing;
+    - a column of numbers holds numbers, and a column of whole numbers whole
+      ones.
+
+    An empty cell, or a marker such as ``NA``, is a missing value. A CSV or
+    TSV file cannot tell an empty text value from a missing one, so empty
+    text read from one comes back as missing. The one exception is
+    ``intervals.night_qc_flags``, where an empty value means that no quality
+    check failed: it is restored to ``""``.
+
+    Examples
+    --------
+    The examples use a demo dataset of four invented people. Make it first,
+    in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-episodic --kind episodic --participants 4
+    ```
+
+    It holds minute and hourly epochs, so the epoch length must be chosen:
+
+    >>> from riseup.preprocessing import read_canonical_tables
+    >>> tables = read_canonical_tables("riseup-demo-episodic", epoch_length_s=3600)
+    >>> sorted(tables)
+    ['coverage', 'daily', 'epochs', 'intervals']
+    >>> tables["epochs"][["participant_id", "timestamp", "enmo", "hr_avg", "wear_flag"]].head(3)
+      participant_id           timestamp      enmo     hr_avg  wear_flag
+    0   sub-demo-001 2025-02-18 20:00:00  0.017030  72.788833       True
+    1   sub-demo-001 2025-02-18 21:00:00  0.022111  71.648833       True
+    2   sub-demo-001 2025-02-18 22:00:00  0.013168  72.433167       True
+
+    Without ``epoch_length_s`` the call is refused rather than guessing:
+
+    >>> read_canonical_tables("riseup-demo-episodic")
+    Traceback (most recent call last):
+        ...
+    ValueError: the dataset folder riseup-demo-episodic holds epoch lengths [60, 3600]; pass epoch_length_s= to choose one (they are deliberately separate tables)
+
+    So is a length it does not hold, which would otherwise return no
+    ``epochs``:
+
+    >>> read_canonical_tables("riseup-demo-episodic", epoch_length_s=600)
+    Traceback (most recent call last):
+        ...
+    ValueError: the dataset folder riseup-demo-episodic holds epoch lengths [60, 3600], not 600; pass epoch_length_s= to choose one of them (they are deliberately separate tables)
+
+    One participant's minute-level movement, two columns only:
+
+    >>> minutes = read_canonical_tables(
+    ...     "riseup-demo-episodic",
+    ...     tables=["epochs"],
+    ...     epoch_length_s=60,
+    ...     participant_ids=["sub-demo-003"],
+    ...     columns=["timestamp", "enmo"],
+    ... )["epochs"]
+    >>> minutes.columns.tolist()
+    ['participant_id', 'timestamp', 'enmo']
+    >>> len(minutes)
+    9840
     """
+    refuse_text_for_list(participant_ids, "participant_ids", of="participant ids")
+    refuse_text_for_list(tables, "tables", of="table names")
+    refuse_text_for_list(columns, "columns", of="column names")
     root = paths.location(root, filesystem)
     fmt = resolve_format(root, tabular_format, filesystem)
     wanted = list(CANONICAL_TABLES) if tables is None else list(tables)
@@ -3638,7 +5230,7 @@ def read_canonical_tables(
         for name in wanted:
             undeclared = [c for c in columns if c not in _DTYPES[name]]
             if undeclared:
-                raise ValueError(f"{name} declares no column(s) {undeclared}")
+                raise ValueError(f"{name} declares no column(s) {schema.listed(undeclared)}")
 
     out: dict[str, pd.DataFrame] = {}
     for name in wanted:
@@ -3691,7 +5283,7 @@ def read_canonical_tables(
             if require_complete and state == STATE_PARTIAL:
                 raise FileNotFoundError(
                     f"{name}: {sharded} has no {COMPLETE_MARKER} marker, so it may be "
-                    "a partly-written store; a read of it could silently return a "
+                    "partly written; a read of it could silently return a "
                     "subset of the cohort. Finish the run "
                     "(finalize_canonical_table), or pass require_complete=False to "
                     "read it as-is."
@@ -3703,18 +5295,48 @@ def read_canonical_tables(
         else:
             if tables is not None:
                 raise FileNotFoundError(
-                    f"{name}: neither {single} nor {sharded}/ exists in the store"
+                    f"{name}: neither {single} nor {sharded}/ exists in the dataset folder"
                 )
+            if name == "epochs" and epoch_length_s is not None:
+                # Listed here, where the epochs are absent, so a read that finds them lists nothing more, and a
+                # missing coverage (read after the epochs) is skipped as before without a listing. A store with no
+                # epochs at all returns without them.
+                available = available_epoch_lengths(root, tabular_format=fmt, filesystem=filesystem)
+                if available and length not in available:
+                    raise ValueError(
+                        f"the dataset folder {root} holds epoch lengths {available}, not {length}; pass "
+                        "epoch_length_s= to choose one of them (they are deliberately separate tables)"
+                    )
             continue
 
-        frame = _normalise(frame, name)
+        frame = _normalise_checked(frame, name) if validate else _normalise(frame, name)
         if participant_ids is not None:
             frame = frame[frame["participant_id"].isin(participant_ids)].reset_index(drop=True)
         if validate:
             _GATES[name](frame)
+            if length is not None:
+                _assert_named_length(frame, name, length)
         out[name] = frame
 
     return out
+
+
+def _assert_named_length(frame: pd.DataFrame, table: str, epoch_length_s: int) -> None:
+    """Refuse a per-resolution table whose rows hold another epoch length than its file's name.
+
+    The name is what every reader goes by (:func:`available_epoch_lengths`), so
+    hourly rows saved as ``epoch_60s`` would be read, and their coverage
+    derived, as minutes. The gate has already proven the rows hold one length.
+    """
+    if frame.empty:
+        return
+    held = sorted({int(length) for length in frame["epoch_length_s"].unique()})
+    if held != [int(epoch_length_s)]:
+        raise schema.SchemaError(
+            f"{table}: the file is named for epochs of {int(epoch_length_s)} s "
+            f"({table_stem(table, epoch_length_s=epoch_length_s)}), but its rows hold epochs of "
+            f"{', '.join(str(length) for length in held)} s: name each table for the epoch length of its rows"
+        )
 
 
 def _resolve_epoch_length(
@@ -3731,7 +5353,7 @@ def _resolve_epoch_length(
         return None
     if len(available) > 1:
         raise ValueError(
-            f"the store at {root} holds epoch resolutions {available}; pass "
+            f"the dataset folder {root} holds epoch lengths {available}; pass "
             "epoch_length_s= to choose one (they are deliberately separate "
             "tables)"
         )

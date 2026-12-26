@@ -343,19 +343,135 @@ def read_cwa(path: Path) -> dict:
         The file does not start with a CWA header.
     """
     path = Path(path)
-    not_cwa = f"{path.name}: not a CWA file (it does not start with a whole 'MD' header block)"
-    if path.stat().st_size < 4:
-        raise ValueError(not_cwa)
-    raw = np.memmap(path, dtype=np.uint8, mode="r")
+    raw = _open(path)
     try:
-        magic, length = (int(v) for v in np.frombuffer(bytes(raw[:4]), dtype="<u2"))
-        header_bytes = length + 4
-        if magic != HEADER_MAGIC or header_bytes % BLOCK_BYTES or header_bytes > len(raw):
-            raise ValueError(not_cwa)
-        data, info = _read(raw, header_bytes)
+        data, info = _read(raw, _header_bytes(raw, path))
     finally:
         del raw
     return {"data": data, "info": {"Filename": str(path), **info}}
+
+
+def read_span(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """When a ``.cwa`` recording starts and ends by the device's clock, reading two blocks.
+
+    The start is the first readable data block's own start and the end the last
+    readable data block's own end (:func:`block_times`, each block taken
+    alone), cut down to a whole millisecond. Only the header and those two
+    blocks are read (a few more where the first or last is unreadable), not
+    the samples, so the cost does not grow with the file. A block is readable
+    by the rules :func:`read_cwa` applies.
+
+    :func:`read_cwa`'s frame starts at the same instant. Its last sample lies
+    within a second of the end, unless the device wrote its samples faster
+    than its clock ran: each block then starts where the one before it ended,
+    which moves the frame's later times on (:func:`block_times`).
+
+    Parameters
+    ----------
+    path : Path
+        The ``.cwa`` file.
+
+    Returns
+    -------
+    tuple of pandas.Timestamp, or None
+        ``(start, end)``, naive, as the frame's times are; ``None`` when the
+        file holds no readable data block.
+
+    Raises
+    ------
+    ValueError
+        The file does not start with a CWA header.
+    """
+    path = Path(path)
+    raw = _open(path)
+    try:
+        header_bytes = _header_bytes(raw, path)
+        n_blocks = (len(raw) - header_bytes) // BLOCK_BYTES
+        body = raw[header_bytes:header_bytes + n_blocks * BLOCK_BYTES]
+        first = _readable_at_edge(body, forward=True)
+        last = None if first is None else _readable_at_edge(body, forward=False)
+    finally:
+        del raw
+    if first is None:
+        return None
+    start, _ = block_times(*first)
+    last_start, last_span = block_times(*last)
+    return _whole_millisecond(start[0]), _whole_millisecond(last_start[0] + last_span[0])
+
+
+#: Blocks :func:`read_span` examines at a time from either end of a file.
+_SPAN_CHUNK_BLOCKS: int = 16
+
+
+def _open(path: Path) -> np.ndarray:
+    """The file's bytes, mapped rather than read; refused when too short to hold a header."""
+    if path.stat().st_size < 4:
+        raise ValueError(_not_cwa(path))
+    return np.memmap(path, dtype=np.uint8, mode="r")
+
+
+def _not_cwa(path: Path) -> str:
+    return f"{path.name}: not a CWA file (it does not start with a whole 'MD' header block)"
+
+
+def _header_bytes(raw: np.ndarray, path: Path) -> int:
+    """The length of the file's ``"MD"`` header, which the data blocks follow."""
+    magic, length = (int(v) for v in np.frombuffer(bytes(raw[:4]), dtype="<u2"))
+    header_bytes = length + 4
+    if magic != HEADER_MAGIC or header_bytes % BLOCK_BYTES or header_bytes > len(raw):
+        raise ValueError(_not_cwa(path))
+    return header_bytes
+
+
+def _data_blocks(body: np.ndarray) -> dict[str, np.ndarray]:
+    """Which of these whole 512-byte blocks are data blocks, what is read of each, and which are readable.
+
+    The one statement of the module docstring's "Which blocks are read" for
+    the blocks a file holds whole. ``at`` places the data blocks among
+    ``body``'s blocks; then, per data block: the rate code, the rate in Hz, the
+    offset, the number of samples, and whether it is readable.
+    """
+    blocks = body.view(_BLOCK)
+    at = np.flatnonzero(np.asarray(blocks["header"]) == DATA_MAGIC)
+    rate_code = np.asarray(blocks["rate"])[at]
+    offset = np.asarray(blocks["offset"])[at].astype(np.int64)
+    # The old format (rate code 0) keeps the rate in Hz where the offset now is.
+    old = rate_code == 0
+    rate = np.where(old, offset.astype(np.float64), rate_hz(rate_code))
+    offset = np.where(old, 0, offset)
+    count = np.asarray(blocks["count"])[at].astype(np.int64)
+    room = capacity(np.asarray(blocks["format"])[at])
+    readable = (checksum_ok(body)[at]
+                & timestamp_is_valid(np.asarray(blocks["timestamp"])[at])
+                & (room > 0) & (count <= room) & (rate > 0))
+    return {"at": at, "rate_code": rate_code, "rate": rate, "offset": offset, "count": count,
+            "readable": readable}
+
+
+def _readable_at_edge(body: np.ndarray, *, forward: bool):
+    """:func:`block_times`' arguments for the first (or, not ``forward``, the last) readable data block.
+
+    ``None`` when there is none. The blocks are examined
+    :data:`_SPAN_CHUNK_BLOCKS` at a time from that end of the file.
+    """
+    n_blocks = len(body) // BLOCK_BYTES
+    edges = range(0, n_blocks, _SPAN_CHUNK_BLOCKS) if forward else range(n_blocks, 0, -_SPAN_CHUNK_BLOCKS)
+    for edge in edges:
+        lo, hi = (edge, min(edge + _SPAN_CHUNK_BLOCKS, n_blocks)) if forward else (max(edge - _SPAN_CHUNK_BLOCKS, 0), edge)
+        chunk = np.asarray(body[lo * BLOCK_BYTES:hi * BLOCK_BYTES])
+        fields = _data_blocks(chunk)
+        found = np.flatnonzero(fields["readable"])
+        if len(found):
+            i = found[0] if forward else found[-1]
+            stamp = chunk.view(_BLOCK)["timestamp"][fields["at"][i]]
+            return (timestamp_s(np.array([stamp])), fields["offset"][i:i + 1],
+                    fields["rate"][i:i + 1], fields["count"][i:i + 1])
+    return None
+
+
+def _whole_millisecond(seconds: float) -> pd.Timestamp:
+    """Unix seconds as a naive timestamp, cut down to a whole millisecond as the frame's times are."""
+    return pd.Timestamp(int(math.floor(seconds * 1e3)), unit="ms")
 
 
 def _read(raw: np.ndarray, header_bytes: int) -> tuple[pd.DataFrame, dict]:
@@ -377,19 +493,9 @@ def _read(raw: np.ndarray, header_bytes: int) -> tuple[pd.DataFrame, dict]:
     blocks = body.view(_BLOCK)
     tail = bytes(raw[header_bytes + n_blocks * BLOCK_BYTES:][:2])
 
-    is_data = np.asarray(blocks["header"]) == DATA_MAGIC
-    data_at = np.flatnonzero(is_data)
-    rate_code = np.asarray(blocks["rate"])[data_at]
-    offset = np.asarray(blocks["offset"])[data_at].astype(np.int64)
-    # The old format (rate code 0) keeps the rate in Hz where the offset now is.
-    old = rate_code == 0
-    rate = np.where(old, offset.astype(np.float64), rate_hz(rate_code))
-    offset = np.where(old, 0, offset)
-    count = np.asarray(blocks["count"])[data_at].astype(np.int64)
-    room = capacity(np.asarray(blocks["format"])[data_at])
-    readable = (checksum_ok(body)[data_at]
-                & timestamp_is_valid(np.asarray(blocks["timestamp"])[data_at])
-                & (room > 0) & (count <= room) & (rate > 0))
+    fields = _data_blocks(body)
+    data_at, rate_code, rate = fields["at"], fields["rate_code"], fields["rate"]
+    offset, count, readable = fields["offset"], fields["count"], fields["readable"]
     # A file cut inside a data block: that block cannot be read either.
     unreadable = int((~readable).sum()) + int(tail == DATA_MAGIC.to_bytes(2, "little"))
     keep, rate, offset, count = data_at[readable], rate[readable], offset[readable], count[readable]

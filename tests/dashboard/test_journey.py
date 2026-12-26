@@ -2,9 +2,10 @@
 
 Through Streamlit's ``AppTest`` (:mod:`tests.dashboard._journey`):
 
-- on the synthetic All of Us root of :mod:`tests.dashboard.model_root` (no sessions, ten weeks of records per
-  person), a label file is made from a column (a made-up score in bands) and a split drawn and saved, both on
-  Study design; then a **classification** (a floor, ``logreg`` and ``hgb`` on a feature set, and ``hgb`` under a
+- on a root whose labels describe periods of dates (:func:`tests.dashboard.model_root.build_span_root`: the demo
+  generator's hourly store, eight weeks per person, under a participants file of one span per person and no
+  recording session), a label file is made from a column (a made-up score in bands) and a split drawn and saved,
+  both on Study design; then a **classification** (a floor, ``logreg`` and ``hgb`` on a feature set, and ``hgb`` under a
   **random** and a **Bayesian search** set in the settings form; its **cut-off** between the two groups the share
   of the group a high score points to among the people each model learned from) and a **clustering** (a floor and
   k-means, everyone's recordings) are composed on Models, checked, saved, planned, launched and finished, and the
@@ -12,12 +13,13 @@ Through Streamlit's ``AppTest`` (:mod:`tests.dashboard._journey`):
 - the classification's kept ``hgb`` is **explained**, its cut-off kept with it (testing a kept model on another
   dataset is the command line's, not the dashboard's);
 - on an E4-shaped root (:func:`tests.dashboard._journey.e4_shaped_root`: two recording sessions per person, a score
-  taken at each), since a value is placed on a recording session and All of Us records none: a **regression** of the
-  score's numbers (a floor and ``ridge``), and a **network** (an MLP on the steps channel trained with SGD, a step
+  taken at each), since a value is placed on a recording session and the span root's labels describe none: a
+  **regression** of the score's numbers (a floor and ``ridge``), and a **network** (an MLP on the steps channel trained with SGD, a step
   decay and the focal loss) on the score cut into two bands, scored per recording session, where people holding two
   labels are kept; **the count of them shown before the run equals the record's after it**;
 - every cohort: results per recording session are offered on the E4-shaped root where labels describe sessions
-  and not on All of Us, which is told why instead of asked, and no table on either tab lists a record day by day.
+  and not on the span root, which is told why instead of asked, and no table on either tab lists a record day by
+  day.
 
 Each launched experiment is then read on **Results**: the classification's leaderboards (the scores at its cut-off
 among them, with where the cut-off came from), ROC and kept model, the clustering's clusters, the regression's
@@ -36,7 +38,7 @@ from riseup.run import _entry
 from riseup.run import experiment as experiment_runner
 from riseup.viz.views import results as results_view
 from tests.dashboard import _journey as j
-from tests.dashboard.model_root import FEATURE_SET, build_model_root
+from tests.dashboard.model_root import FEATURE_SET, build_span_root
 from tests.models import _kept_root as kr
 
 pytest.importorskip("sklearn")
@@ -57,9 +59,13 @@ def _home(home, monkeypatch):
     monkeypatch.setenv(jobs.HOME_ENV, str(home))
 
 
+#: The span root's people (:func:`build_span_root`): no table may list more rows than this.
+N_PEOPLE = 120
+
+
 @pytest.fixture(scope="module")
-def aou(tmp_path_factory, home):
-    return build_model_root(tmp_path_factory.mktemp("journey"))
+def span(tmp_path_factory, home):
+    return build_span_root(tmp_path_factory.mktemp("journey"), n_persons=N_PEOPLE)
 
 
 @pytest.fixture(scope="module")
@@ -78,7 +84,7 @@ def _labels(root, name: str, *, column: str, kind: str, describes: str, bands: s
     j.by_key(app.selectbox, k("column")).select(column).run()
     if j.has_key(j.ok(app).radio, k("kind")):
         j.by_key(app.radio, k("kind")).set_value(kind).run()
-    else:  # one kind only (All of Us places no label on a recording session, so a number is cut into ranges)
+    else:  # one kind only (labels of periods of dates place none on a recording session: a number is cut into ranges)
         from riseup.viz.views import model as model_view
 
         assert model_view.LABEL_KIND_WORDS[kind] in j.texts(app)
@@ -97,8 +103,8 @@ def _labels(root, name: str, *, column: str, kind: str, describes: str, bands: s
 
 
 @pytest.fixture(scope="module")
-def labelled(aou):
-    return (aou, *_labels(aou, "punkte_bands", column="punkte", kind="ranges",
+def labelled(span):
+    return (span, *_labels(span, "punkte_bands", column="punkte", kind="ranges",
                           describes="Each label describes a period of dates", bands="niedrig=:10,hoch=20:"))
 
 
@@ -308,7 +314,7 @@ def test_a_split_is_drawn_balanced_and_saved(split):
 
 
 def test_every_cohort_is_asked_only_what_it_can_answer(classification, regression):
-    """A level offered alone is stated, with why, never asked: results per person on All of Us, whose label file
+    """A level offered alone is stated, with why, never asked: results per person on the span root, whose label file
     covers periods of dates; results per recording session for a number, which describes one (E4-shaped)."""
     from riseup.viz.views import study_design as view
 
@@ -318,7 +324,7 @@ def test_every_cohort_is_asked_only_what_it_can_answer(classification, regressio
 
 
 def test_the_split_is_said_with_its_three_sets_and_the_groups_spread_over_them(classification):
-    """⑤ on All of Us: the split drawn on the page, in a sentence with its exact counts, and how ②'s two groups
+    """⑤ on the span root: the split drawn on the page, in a sentence with its exact counts, and how ②'s two groups
     spread over its training, model-selection and evaluation sets."""
     from riseup.viz.views import split_use
 
@@ -344,18 +350,18 @@ def test_a_regressions_people_are_asked_how_they_were_recruited_across_a_range_n
 
 
 def test_no_table_lists_a_record_day_by_day(classification):
-    """A person with a long record is never listed day by day. All of Us' people have ten weeks each here: no
+    """A person with a long record is never listed day by day. The span root's people have eight weeks each: no
     table on Study design or Models holds more rows than there are people."""
-    n_people = 120
     for frame in classification["design_tables"] + classification["tables"]:
-        assert len(frame) <= n_people
+        assert len(frame) <= N_PEOPLE
 
 
 # --- Models, and the launched experiments ----------------------------------------------------------------
 
 
 def test_the_classification_is_composed_with_its_floor_and_two_models(classification):
-    for line in ("**Frequency of each group** (`dummy_prior`), a trivial baseline: reads no wearable data",
+    for line in ("**Frequency of each group** (`dummy_prior`), a trivial baseline: reads neither the wearable data "
+                 "nor any other table",
                  "**Logistic regression** (`logreg`): reads", "**Gradient boosting** (`hgb`): reads",
                  "**Gradient boosting** (`hgb`), named `hgb_random`: reads",
                  "**Gradient boosting** (`hgb`), named `hgb_bayes`: reads"):
@@ -514,8 +520,8 @@ def test_the_count_of_people_with_two_labels_before_the_run_is_the_records_after
     assert network["shown"].startswith(f"{several['n_in_several_states']:,} of the {several['n_people']:,} people")
 
 
-def test_on_all_of_us_the_kinds_of_model_say_the_studys_own_resolution_and_what_is_planned(classification):
-    """Models ② by kind on the synthetic All of Us root, whose store is hourly: deep learning
+def test_on_an_hourly_store_the_kinds_of_model_say_the_studys_own_resolution_and_what_is_planned(classification):
+    """Models ② by kind on the span root, whose store is hourly: deep learning
     is said at the study's resolution, read from its windows, never the demo's minute; the kinds planned are said."""
     from riseup.viz.views import models_view
 

@@ -1,15 +1,13 @@
 """Where the app's pages send a reader for more: the documentation site.
 
 One definition of a docs link, for every page that offers one (Home's getting
-started, the Preprocess settings). The site is not published yet, so
-:data:`DOCS_BASE_URL` is ``None`` and no link is offered at all: an installed
-package has no ``docs/`` folder to open, and naming a page the reader cannot
-reach helps no one, so every caller drops its "more" sentence while there is no
-site. The environment variable named by :data:`DOCS_URL_VARIABLE`
-(``RISEUP_DOCS_URL``) points every link at a site: a local ``properdocs serve``
-for a demonstration, or the published site before this constant names it. Once
-the site is published, :data:`DOCS_BASE_URL` holds its address and the variable
-is only an override.
+started, Contact's links, the Preprocess settings). The site's address, and the
+variable that points every link at another copy of it, are
+``riseup.docs_site``'s, which the commands' ``--help`` reads too. A link names a
+page of the site and, after ``#``, a heading on it; the tests hold every link to
+a page and a heading that exist. With no site no link is offered at all: an
+installed package has no ``docs/`` folder to open, and naming a page the reader
+cannot reach helps no one, so every caller drops its "more" sentence.
 
 A link is something the reader clicks, not something the app fetches: nothing
 here reaches the network.
@@ -17,47 +15,10 @@ here reaches the network.
 
 from __future__ import annotations
 
-import os
+from riseup.docs_site import docs_url, split_anchor
 
-#: The published documentation site's address; ``None`` until it is published.
-DOCS_BASE_URL: str | None = None
-
-#: The environment variable that points the app's docs links at a site,
-#: overriding :data:`DOCS_BASE_URL`. Read on every call, so it applies from the
-#: next page drawn.
-DOCS_URL_VARIABLE: str = "RISEUP_DOCS_URL"
-
-
-def docs_base_url() -> str | None:
-    """The site docs links point at: the variable when set and not blank, else :data:`DOCS_BASE_URL`."""
-    return os.environ.get(DOCS_URL_VARIABLE, "").strip() or DOCS_BASE_URL
-
-
-def docs_url(page: str) -> str | None:
-    """A docs page's address on the site, or ``None`` while there is no site.
-
-    Parameters
-    ----------
-    page
-        The page's path under ``docs/``, as the site's navigation names it, for
-        example ``"preprocessing/user-guide/workflows/windowing.md"``, optionally
-        followed by a section's anchor, ``"...methods/eda.md#3-epoching"``.
-
-    Returns
-    -------
-    str or None
-        ``<site>/<page without .md>/``, the site's directory URLs, an
-        ``index.md`` giving its folder's address, and the anchor after it.
-    """
-    base = docs_base_url()
-    if not base:
-        return None
-    page, anchor = split_anchor(page)
-    path = page.removesuffix(".md")
-    if path == "index" or path.endswith("/index"):
-        path = path.removesuffix("index")
-    path = path.strip("/")
-    return base.rstrip("/") + "/" + (path + "/" if path else "") + (f"#{anchor}" if anchor else "")
+#: The site's guide to the dashboard, tab by tab: where Home and Contact send a reader.
+GUIDE_PAGE: str = "user-guide/dashboard.md"
 
 
 def markdown_link(page: str, text: str) -> str | None:
@@ -68,12 +29,6 @@ def markdown_link(page: str, text: str) -> str | None:
     """
     url = docs_url(page)
     return f"[{text}]({url})" if url else None
-
-
-def split_anchor(page: str) -> tuple[str, str | None]:
-    """``"methods/eda.md#3-epoching"`` as ``("methods/eda.md", "3-epoching")``; no anchor gives ``None``."""
-    path, _, anchor = page.partition("#")
-    return path, anchor or None
 
 
 def docs_link(page: str | None) -> str | None:
@@ -87,12 +42,4 @@ def docs_link(page: str | None) -> str | None:
     return docs_url(page)
 
 
-__all__ = [
-    "DOCS_BASE_URL",
-    "DOCS_URL_VARIABLE",
-    "docs_base_url",
-    "docs_link",
-    "docs_url",
-    "markdown_link",
-    "split_anchor",
-]
+__all__ = ["GUIDE_PAGE", "docs_link", "docs_url", "markdown_link", "split_anchor"]

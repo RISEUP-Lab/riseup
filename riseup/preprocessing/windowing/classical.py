@@ -173,7 +173,10 @@ each an explicit, named, overridable parameter (never silently hardcoded):
   share for its own ``wear_flag`` (``sensors_extraction.extract_canonical_tables``),
   and averages ``enmo``, ``hr_avg`` and ``eda_scl_mean`` over worn minutes, so
   sweeping its 3600 s table gives the hourly matrix the 60 s table gives
-  (``methods/rhythmometry.md`` says what still differs).
+  (``methods/rhythmometry.md`` says what still differs). It must be a share
+  from 0 to 1 (``tables/epochs.check_min_valid_fraction``): above 1 no hour
+  could be valid. At 0 every hour is valid except one whose every epoch's wear
+  is unknown.
 - ``min_valid_hours_per_day`` (default 16): a calendar day is a "valid day"
   when its **wear time** -- worn epochs times the epoch length -- reaches this
   many hours (``tables/daily.daily_validity``, the definition the canonical
@@ -182,7 +185,11 @@ each an explicit, named, overridable parameter (never silently hardcoded):
   ``nvalidhours = length(which(val == 0)) / (3600 / ws3)`` and compares it with
   ``includedaycrit`` ("Numeric (default = 16). Minimum required number of valid
   hours in calendar day", GGIR's parameter reference), so the default is
-  GGIR's. At 3600 s an hour is one epoch and the two counts coincide.
+  GGIR's. At 3600 s an hour is one epoch and the two counts coincide. It
+  must be a whole number from 1 to 24
+  (``tables/daily.check_min_valid_hours_per_day``): at 0 a day with no wear
+  inside a block would count towards a window's valid days, and above 24 no
+  day could be valid.
 - ``min_valid_days_per_window`` (default 7, hard floor 5): a window needs
   this many valid days (out of however many it spans) to pass QC -- a
   direct implementation of this project's "circadian features need >=7 days
@@ -237,13 +244,13 @@ each an explicit, named, overridable parameter (never silently hardcoded):
   cohort and spurious ones for the rest -- an option recorded here, not
   adopted.)
 
-**On the DST criterion specifically.** This is stricter than the field
-norm, deliberately. GGIR has no DST parameter at all -- ``desiredtz``/
-``configtz`` name the zone and nothing excludes transition days, so a 23-
-or 25-hour day simply flows through ``includedaycrit`` like any other; most
-published actigraphy ignores the issue entirely. For a study keyed on
-circadian phase that is not good enough, so this package computes, flags
-and excludes. The cost is worth stating: at ``length=7, step_size=1`` a
+**On the DST criterion specifically.** This is stricter than GGIR,
+deliberately. GGIR (version 3.3-2) keeps a transition day and realigns its
+series before the cosinor, IS and IV: ``apply_cosinor_IS_IV_Analyses`` drops
+the epochs whose clock time comes twice and puts an hour of missing values
+where the clocks skipped one. It has no parameter that leaves the day out.
+This package computes, flags and excludes, since a study keyed on circadian
+phase compares clock hours from one day to the next. The cost is worth stating: at ``length=7, step_size=1`` a
 single transition day sits inside 7 consecutive windows, so two transitions
 a year cost roughly 14 windows per participant-year (~4%).
 
@@ -313,12 +320,14 @@ from riseup.preprocessing import schema, timebase
 # the window configuration. They are imported by name, never through a
 # private alias, so it stays plain which module owns them. The dependency runs
 # one way only: windowing -> tables.
+from riseup.preprocessing.tables.epochs import check_min_valid_fraction
 from riseup.preprocessing.tables.reduce import single_or_none
 from riseup.preprocessing.tables.daily import (  # noqa: F401  (re-exported)
     DEFAULT_MIN_VALID_HOURS_PER_DAY,
     DEFAULT_MIN_WEAR_FRACTION_PER_HOUR,
     HOURLY_WEAR_RULES,
     build_daily_table,
+    check_min_valid_hours_per_day,
     complete_day_range,
     compute_daily_validity,
     daily_validity,
@@ -486,6 +495,123 @@ def circadian_applies(length: int, min_valid_days_per_window: int) -> bool:
     return length >= min_valid_days_per_window
 
 
+def check_sweep_settings(
+    *,
+    length: int,
+    step_size: int,
+    signal_column: str,
+    max_gap_days: int,
+    descriptive_gate: str,
+    hourly_wear_rule: str,
+    max_signal_value: float | None,
+    min_valid_days_per_window: int,
+    min_populated_profile_bins: int,
+    timezone: str | None,
+    cosinor_transform: str,
+) -> None:
+    """Refuse the sweep settings that would fail every participant, before an epoch is read.
+
+    Every rule here reads the settings alone, so a setting that breaks one fails
+    each participant's :func:`sweep_windows` in turn. ``sweep_windows`` calls this
+    first, and a runner calls it on its arguments, so a cohort-scale sweep is
+    refused in a second, as bad arguments, rather than after every batch has
+    failed. The parameters are :func:`sweep_windows`' own, which documents each;
+    the rules:
+
+    - ``length`` in [:data:`MIN_LENGTH_DAYS`, :data:`MAX_LENGTH_DAYS`] days, and
+      ``0 < step_size <= length``;
+    - ``max_gap_days`` not negative;
+    - ``descriptive_gate`` in :data:`DESCRIPTIVE_GATES`, ``hourly_wear_rule`` in
+      ``tables.daily.HOURLY_WEAR_RULES`` (neither has a default);
+    - ``signal_column`` not a canonical ``epochs`` column that holds no numbers
+      (``schema.EPOCH_DTYPES``: the key, ``timestamp``, ``source``,
+      ``wear_flag``, ``sleep_stage``): a window's mean, sd and cv need numbers.
+      A column outside the canonical ones is a Python caller's own, and is
+      checked against the epochs it is given (:func:`sweep_windows`);
+    - ``signal_column`` not in ``schema.NON_AGGREGABLE_SIGNALS``: a window's mean,
+      sd and cv of a deviation about each epoch's own mean is another quantity;
+    - ``hourly_wear_rule="flag_or_signal"`` on :data:`COUNT_LIKE_SIGNALS` only: it
+      reads ``signal > 0`` as worn, true of a count and not of a continuous channel;
+    - ``max_signal_value`` finite or ``None`` (``None`` says "no bound"; NaN or
+      infinity would say it by accident);
+    - ``min_valid_days_per_window`` at least
+      :data:`MIN_ALLOWED_MIN_VALID_DAYS_PER_WINDOW`: below that, circadian estimates
+      are not reportable at all;
+    - ``min_populated_profile_bins`` in [1, :data:`PROFILE_BINS`];
+    - ``timezone`` ``None`` or an IANA name (``timebase.validate_timezone``);
+    - ``cosinor_transform`` one whose unit ``signal_column`` has
+      (``cosinor.check_transform_applies``): GGIR's log(mg + 1) on a step count is
+      log(1000x + 1), which no reference uses.
+
+    Raises
+    ------
+    ValueError
+        The rule broken, naming the setting.
+    zoneinfo.ZoneInfoNotFoundError
+        An unknown ``timezone`` (a ``KeyError``, as ``timebase.validate_timezone``
+        raises it).
+    """
+    if length < MIN_LENGTH_DAYS or length > MAX_LENGTH_DAYS:
+        raise ValueError(f"length must be an integer in [{MIN_LENGTH_DAYS}, {MAX_LENGTH_DAYS}] days, got {length!r}")
+    if step_size <= 0 or step_size > length:
+        raise ValueError(f"step_size must satisfy 0 < step_size <= length ({length}), got {step_size!r}")
+    if max_gap_days < 0:
+        raise ValueError(f"max_gap_days must be non-negative, got {max_gap_days!r}")
+    if descriptive_gate not in DESCRIPTIVE_GATES:
+        raise ValueError(
+            f"unknown descriptive_gate {descriptive_gate!r}; expected one of "
+            f"{list(DESCRIPTIVE_GATES)}. There is deliberately no default: see "
+            "windowing/classical.DESCRIPTIVE_GATES."
+        )
+    if hourly_wear_rule not in HOURLY_WEAR_RULES:
+        raise ValueError(
+            f"unknown hourly_wear_rule {hourly_wear_rule!r}; expected one of "
+            f"{list(HOURLY_WEAR_RULES)}. There is deliberately no default: see "
+            "tables/daily.HOURLY_WEAR_RULES."
+        )
+    if signal_column in schema.EPOCH_DTYPES:
+        dtype = pd.api.types.pandas_dtype(schema.EPOCH_DTYPES[signal_column])
+        if not pd.api.types.is_numeric_dtype(dtype) or pd.api.types.is_bool_dtype(dtype):
+            raise ValueError(
+                f"signal_column {signal_column!r} holds no numbers (the epochs table's {signal_column!r} is "
+                f"{schema.EPOCH_DTYPES[signal_column]}), and a window's mean, sd and cv need them: sweep a measure "
+                "such as 'enmo' or 'steps'"
+            )
+    if signal_column in schema.NON_AGGREGABLE_SIGNALS:
+        raise ValueError(
+            f"signal_column {signal_column!r} is refused: a window's mean, sd and cv would "
+            "aggregate it, and it is a deviation about each epoch's own mean, so the "
+            "result is a different, smaller quantity under the same name "
+            "(schema.NON_AGGREGABLE_SIGNALS). Sweep 'enmo' instead."
+        )
+    if hourly_wear_rule == "flag_or_signal" and signal_column not in COUNT_LIKE_SIGNALS:
+        raise ValueError(
+            f"hourly_wear_rule='flag_or_signal' is refused on signal_column "
+            f"{signal_column!r}: the rule reads `signal > 0` as 'the wrist moved', "
+            f"which holds for a count and not for a continuous channel, so on "
+            f"{signal_column!r} it would flip every measured non-wear hour to worn. "
+            f"Permitted columns: {list(COUNT_LIKE_SIGNALS)} "
+            "(windowing/classical.COUNT_LIKE_SIGNALS). Use hourly_wear_rule='flag'."
+        )
+    if max_signal_value is not None and not np.isfinite(max_signal_value):
+        raise ValueError(
+            f"max_signal_value must be finite or None, got {max_signal_value!r}"
+        )
+    if min_valid_days_per_window < MIN_ALLOWED_MIN_VALID_DAYS_PER_WINDOW:
+        raise ValueError(
+            "min_valid_days_per_window must be at least "
+            f"{MIN_ALLOWED_MIN_VALID_DAYS_PER_WINDOW} days -- below that, circadian "
+            f"estimates are not considered reportable at all; got {min_valid_days_per_window!r}"
+        )
+    if not 1 <= min_populated_profile_bins <= PROFILE_BINS:
+        raise ValueError(
+            f"min_populated_profile_bins must be in [1, {PROFILE_BINS}], "
+            f"got {min_populated_profile_bins!r}"
+        )
+    timebase.validate_timezone(timezone)
+    check_transform_applies(cosinor_transform, signal_column)
+
+
 def sweep_windows(
     epochs: pd.DataFrame,
     *,
@@ -581,7 +707,7 @@ def sweep_windows(
         summary, so it reaches both routes. An hour reporting hundreds of
         thousands of steps is not an extreme measurement but a
         failed one, so removing the value while keeping the hour is the truthful
-        act -- the same reasoning ``temp_avg``'s 10-45 C bound already applies.
+        act -- the same reasoning ``temp_avg``'s plausible-temperature bound applies.
         One such hour moves a 168-hour ``mean`` many-fold and
         contaminates 7 consecutive windows at ``step_size=1``, none of which
         ``qc_pass`` can flag, because ``qc_pass`` measures coverage and never
@@ -650,58 +776,35 @@ def sweep_windows(
         record per row -- which is why ``max_gap_days`` lives in the feature
         store's ``config.json`` (``io/features.py``) rather than in
         ``WINDOW_QC_COLUMNS``.
+
+    Raises
+    ------
+    ValueError
+        A setting :func:`check_sweep_settings` refuses, a
+        ``min_valid_hours_per_day`` of 0 or below, above 24 or not whole
+        (``tables.daily.check_min_valid_hours_per_day``), or a
+        ``min_wear_fraction_per_hour`` below 0 or above 1
+        (``tables.epochs.check_min_valid_fraction``), all checked first,
+        before ``epochs`` is read; ``epochs`` holding more than one
+        participant, or no ``signal_column``.
+    TypeError
+        A ``min_valid_hours_per_day`` or ``min_wear_fraction_per_hour`` that is
+        not a number.
+    zoneinfo.ZoneInfoNotFoundError
+        An unknown ``timezone``.
+    NotImplementedError
+        ``window_boundaries`` given.
     """
-    if length < MIN_LENGTH_DAYS or length > MAX_LENGTH_DAYS:
-        raise ValueError(f"length must be an integer in [{MIN_LENGTH_DAYS}, {MAX_LENGTH_DAYS}] days, got {length!r}")
-    if step_size <= 0 or step_size > length:
-        raise ValueError(f"step_size must satisfy 0 < step_size <= length ({length}), got {step_size!r}")
-    if max_gap_days < 0:
-        raise ValueError(f"max_gap_days must be non-negative, got {max_gap_days!r}")
-    if descriptive_gate not in DESCRIPTIVE_GATES:
-        raise ValueError(
-            f"unknown descriptive_gate {descriptive_gate!r}; expected one of "
-            f"{list(DESCRIPTIVE_GATES)}. There is deliberately no default: see "
-            "windowing/classical.DESCRIPTIVE_GATES."
-        )
-    if hourly_wear_rule not in HOURLY_WEAR_RULES:
-        raise ValueError(
-            f"unknown hourly_wear_rule {hourly_wear_rule!r}; expected one of "
-            f"{list(HOURLY_WEAR_RULES)}. There is deliberately no default: see "
-            "tables/daily.HOURLY_WEAR_RULES."
-        )
-    if signal_column in schema.NON_AGGREGABLE_SIGNALS:
-        raise ValueError(
-            f"signal_column {signal_column!r} is refused: a window's mean, sd and cv would "
-            "aggregate it, and it is a deviation about each epoch's own mean, so the "
-            "result is a different, smaller quantity under the same name "
-            "(schema.NON_AGGREGABLE_SIGNALS). Sweep 'enmo' instead."
-        )
-    if hourly_wear_rule == "flag_or_signal" and signal_column not in COUNT_LIKE_SIGNALS:
-        raise ValueError(
-            f"hourly_wear_rule='flag_or_signal' is refused on signal_column "
-            f"{signal_column!r}: the rule reads `signal > 0` as 'the wrist moved', "
-            f"which holds for a count and not for a continuous channel, so on "
-            f"{signal_column!r} it would flip every measured non-wear hour to worn. "
-            f"Permitted columns: {list(COUNT_LIKE_SIGNALS)} "
-            "(windowing/classical.COUNT_LIKE_SIGNALS). Use hourly_wear_rule='flag'."
-        )
-    if max_signal_value is not None and not np.isfinite(max_signal_value):
-        # `None` is how a caller says "no bound"; NaN/inf would say it by
-        # accident, and a bound nothing can exceed is not the same statement.
-        raise ValueError(
-            f"max_signal_value must be finite or None, got {max_signal_value!r}"
-        )
-    if min_valid_days_per_window < MIN_ALLOWED_MIN_VALID_DAYS_PER_WINDOW:
-        raise ValueError(
-            "min_valid_days_per_window must be at least "
-            f"{MIN_ALLOWED_MIN_VALID_DAYS_PER_WINDOW} days -- below that, circadian "
-            f"estimates are not considered reportable at all; got {min_valid_days_per_window!r}"
-        )
-    if not 1 <= min_populated_profile_bins <= PROFILE_BINS:
-        raise ValueError(
-            f"min_populated_profile_bins must be in [1, {PROFILE_BINS}], "
-            f"got {min_populated_profile_bins!r}"
-        )
+    check_sweep_settings(
+        length=length, step_size=step_size, signal_column=signal_column, max_gap_days=max_gap_days,
+        descriptive_gate=descriptive_gate, hourly_wear_rule=hourly_wear_rule, max_signal_value=max_signal_value,
+        min_valid_days_per_window=min_valid_days_per_window, min_populated_profile_bins=min_populated_profile_bins,
+        timezone=timezone, cosinor_transform=cosinor_transform,
+    )
+    # A whole number of hours from 1 to 24 (tables.daily's rule, defined there): at 0 a day with no wear is valid.
+    check_min_valid_hours_per_day(min_valid_hours_per_day)
+    # A share from 0 to 1, by the same rule the raw-sensor builds and the daily table apply to theirs.
+    check_min_valid_fraction(min_wear_fraction_per_hour, name="min_wear_fraction_per_hour")
     circadian_applicable = circadian_applies(length, min_valid_days_per_window)
     if not circadian_applicable:
         warnings.warn(
@@ -716,11 +819,6 @@ def sweep_windows(
             UserWarning,
             stacklevel=2,
         )
-    timezone = timebase.validate_timezone(timezone)
-    # The transform is a unit assumption and the unit is the column's: GGIR's
-    # log(mg + 1) on a step count is log(1000x + 1), which no reference uses.
-    # Refused here, where the column is named.
-    check_transform_applies(cosinor_transform, signal_column)
     if window_boundaries is not None:
         raise NotImplementedError(
             "externally supplied window_boundaries is not yet implemented -- "
@@ -1479,8 +1577,9 @@ def _extract_circadian_features(
     """Cosinor (both variants) + NPAR features for one computable window.
 
     Takes **two** views of the same window: the untransformed
-    ``hourly_profile``/``raw_hourly`` pair, which feeds NPAR (IS/IV/RA/L5/M10
-    are scale-invariant, and GGIR hands ``g.IVIS`` its un-logged series), and
+    ``hourly_profile``/``raw_hourly`` pair, which feeds NPAR (L5 and M10 are in
+    the signal's own unit, IS, IV and RA have none and do not change with its
+    scale; GGIR too hands ``g.IVIS`` its un-logged series), and
     the ``cosinor_profile``/``cosinor_hourly`` pair, transformed once by the
     caller. Passing both rather than transforming here keeps the transform a
     single, auditable step -- and keeps the profile derived *from* transformed

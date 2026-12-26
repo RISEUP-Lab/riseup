@@ -103,9 +103,11 @@ def test_the_question_is_in_plain_words():
         "number of clusters is the one you give on the Models tab: nothing chooses it on these people. Comparing the "
         "clusters with labels here shows how well they match on these same people; it does not test them. To test "
         "them, hold people out (Hold-out or Nested cross-validation).")
-    # on a small dataset, choosing by inner cross-validation is advised
-    assert ("(or by cross-validation over the rest, chosen on the Models tab: on a small dataset, the more reliable "
-            "of the two)") in view.DESIGN_CAPTIONS["nested_cross_validation"]
+    # choosing by inner cross-validation is steadier, and the caption claims no more, as the Models tab's advice says
+    assert ("(or by cross-validation over the rest, chosen on the Models tab: the steadier of the two)"
+            ) in view.DESIGN_CAPTIONS["nested_cross_validation"]
+    assert not [word for word in ("reliable", "better", "advised")
+                if word in view.DESIGN_CAPTIONS["nested_cross_validation"]]
     # a cut-off chosen on the model-selection set turns Hold-out's refit off (``models.experiment._refit``)
     assert ("learns again from both (not when the Models tab chooses its cut-off between groups on the "
             "model-selection set too)") in view.DESIGN_CAPTIONS["hold_out"]
@@ -471,16 +473,33 @@ def _table(columns: dict[str, list[int]]) -> pd.DataFrame:
 
 
 def test_a_group_with_fewer_than_ten_people_in_folds_is_warned_once_naming_its_folds():
-    """Nested cross-validation: one warning per group, after any refusal's, naming each fold with its count."""
+    """Nested cross-validation: one warning per group, after any refusal's, naming each fold with its count. 10 is
+    RISE UP's rule of thumb, not a published threshold, so the warning says only the count and advises nothing: it
+    points to step ① of the Models tab, which asks how each round chooses its model and shows how many people of each
+    group one fold holds."""
     assert view.FEW_PEOPLE == 10
     table = _table({"Fold 0": [24, 8], "Fold 1": [23, 0], "Fold 2": [24, 10], "Fold 3": [24, 9]})
-    assert view.spread_warnings(table, "nested_cv") == [
+    warnings = view.spread_warnings(table, "nested_cv")
+    assert warnings == [
         "Group *healthy_control* has nobody in fold 1. Nested cross-validation needs every group in every fold, so "
         "this study would be refused when planned.",
-        "Group *healthy_control* has fewer than 10 people in fold 0 (8) and fold 3 (9). A model chosen on one such "
-        "fold is chosen on few people of this group, and the choice is unreliable: choose by cross-validation over "
-        "the remaining folds on the Models tab, make a split with fewer folds, or put categories together in ②."]
+        "Group *healthy_control* has fewer than 10 people in fold 0 (8) and fold 3 (9). Step ① of the Models tab, "
+        "which asks how each round chooses its model, shows how many people of each group one fold holds."]
+    few = warnings[1]
+    assert "Step ① of the Models tab" in few and "cross-validation" not in few and "unreliable" not in few
+    assert "②" not in few and "fewer folds" not in few
     assert view.spread_warnings(_table({"Fold 0": [24, 10], "Fold 1": [23, 12]}), "nested_cv") == []
+
+
+def test_the_public_study_design_page_states_the_few_people_number_as_a_rule_of_thumb():
+    """The user guide's Study design page gives the warning's number, ``split_use.FEW_PEOPLE``, as RISE UP's rule of
+    thumb; it moves with the constant."""
+    from tests._docs_site import DOCS
+
+    said = " ".join((DOCS / "user-guide" / "study-design.md").read_text(encoding="utf-8").split())
+    stated = re.search(r"fewer than (\d+) people in a set or fold", said)
+    assert stated is not None and int(stated.group(1)) == view.FEW_PEOPLE
+    assert "rule of thumb" in said
 
 
 def test_a_group_with_fewer_than_ten_people_in_a_set_is_warned_by_what_that_set_costs():
@@ -492,8 +511,8 @@ def test_a_group_with_fewer_than_ten_people_in_a_set_is_warned_by_what_that_set_
         "Group *healthy_control* has 9 people in the training set, fewer than 10: models learn this group from few "
         "examples. Put categories together in ②, or make a split that puts more people in that set.",
         "Group *healthy_control* has 1 person in the model-selection set, fewer than 10: the best model is chosen on "
-        "few people of this group, and the choice is unreliable. Put categories together in ②, or make a split that "
-        "puts more people in that set."]
+        "few people of this group, so the choice depends heavily on who they are. Put categories together in ②, or "
+        "make a split that puts more people in that set."]
     assert view.spread_warnings(table, "descriptive") == []
 
 
@@ -630,7 +649,8 @@ def test_where_age_and_sex_are_handled_is_said_under_the_participants_columns():
     assert view.SPREAD_COLUMNS_CAPTION == (
         "Age, sex and other participants columns are not adjusted for here. Check their spread over the split above, "
         "balance the split on them when you make one, and on the Models tab add a model that reads age and sex alone: "
-        "if the models reading the wearable data do no better, they add nothing beyond age and sex.")
+        "if the models reading the wearable data do no better, they have not shown that the wearable data add anything "
+        "beyond age and sex.")
     assert view.BALANCE_LABEL.startswith("Balance the split")
 
 

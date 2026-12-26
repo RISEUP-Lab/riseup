@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -102,6 +104,63 @@ def test_a_cache_hit_made_under_other_versions_warns(tmp_path):
     path.write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
     with pytest.warns(runs.VersionDrift, match="a cached embedding run.*numpy 0.0.1 -> "):
         assert cache.compute(_plan(tmp_path), batch_size=3, assemble=Assembler(), progress=False)["cached"]
+
+
+def test_a_checkpoint_given_by_hand_is_recorded_unverified_outside_the_id(tmp_path):
+    """A folder given by hand is taken as given, so the manifest says so (``weights.provenance``); the Hugging Face
+    cache's copy, found under the pinned commit, is verified. Neither moves the run id."""
+    from riseup.models.foundation import weights
+
+    folder = tmp_path / "checkpoint"
+    folder.mkdir()
+    plan = _plan(tmp_path / "root")
+    by_hand = cache.compute(plan, batch_size=3, assemble=Assembler(), weights_dir=folder, progress=False)
+    assert by_hand["weights"] == {"repo_id": "test/fake", "revision": "0" * 40, "verified": False,
+                                  "from": "a folder given by hand"} == weights.provenance(_fake.KEY, weights_dir=folder)
+    cached = cache.compute(plan, batch_size=3, assemble=Assembler(), overwrite=True, progress=False)
+    assert cached["weights"] == {"repo_id": "test/fake", "revision": "0" * 40, "verified": True,
+                                 "from": "the Hugging Face cache, at the pinned commit"}
+    assert by_hand["run_id"] == cached["run_id"] == plan.run_id == runs.compute_run_id(plan.spec)
+    assert "verified" not in json.dumps(plan.spec.payload())
+
+
+def test_a_resume_of_a_run_begun_on_a_checkpoint_given_by_hand_stays_unverified(tmp_path):
+    """Its first parts came from the folder, whatever the resume loads."""
+    folder = tmp_path / "checkpoint"
+    folder.mkdir()
+    plan = _plan(tmp_path / "root")
+    with pytest.raises(RuntimeError, match="simulated"):
+        cache.compute(plan, batch_size=3, assemble=Assembler(fail_on=2), weights_dir=folder, progress=False)
+    manifest = cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)
+    assert manifest["status"] == "complete"
+    assert manifest["weights"]["verified"] is False and manifest["weights"]["from"] == "a folder given by hand"
+
+
+def test_the_embedders_libraries_are_recorded_by_distribution_and_drift_is_said(tmp_path, monkeypatch):
+    """The libraries computing the numbers join every run's packages (``catalogue.LIBRARIES``), one not installed
+    left out as every recorded package is; the run id does not move; and a cache hit made under another release of
+    one of them warns (``runs.version_drift``)."""
+    import importlib.metadata
+
+    from riseup.models.foundation import catalogue
+
+    pytest.importorskip("safetensors")  # the models extra's
+    plan = _plan(tmp_path)
+    plain = cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)
+    assert plain["packages"] == runs.package_versions()
+    monkeypatch.setitem(catalogue.LIBRARIES, _fake.KEY, ("safetensors", "a-distribution-installed-nowhere"))
+    manifest = cache.compute(plan, batch_size=3, assemble=Assembler(), overwrite=True, progress=False)
+    assert manifest["packages"] == {**runs.package_versions(),
+                                    "safetensors": importlib.metadata.version("safetensors")}
+    assert "a-distribution-installed-nowhere" not in manifest["packages"]
+    assert manifest["run_id"] == plain["run_id"] == plan.run_id
+    assert cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)["cached"]  # nothing to say
+    path = runs.run_dir(tmp_path, plan.run_id) / runs.MANIFEST_NAME
+    written = json.loads(path.read_text(encoding="utf-8"))
+    written["packages"]["safetensors"] = "0.0.1"
+    path.write_text(json.dumps(written), encoding="utf-8", newline="\n")
+    with pytest.warns(runs.VersionDrift, match="a cached embedding run.*safetensors 0.0.1 -> "):
+        assert cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)["cached"]
 
 
 def test_overwrite_recomputes(tmp_path):
@@ -225,6 +284,62 @@ def test_overwrite_clears_a_half_finished_run_and_starts_it_again(tmp_path):
     assert manifest["status"] == "complete" and again.calls == plan.n_parts  # every part, the first one too
 
 
+def test_overwrite_leaves_a_complete_run_whole_until_it_holds_the_marker(tmp_path, monkeypatch):
+    """An overwrite discards a complete run only once it holds the run marker: a refusal before then (over the byte
+    budget; another run taking the marker first) leaves the complete run whole, and the run holding the marker
+    discards all of it."""
+    from riseup.preprocessing.io import run_marker
+
+    plan = _plan(tmp_path)
+    cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)
+    directory = runs.run_dir(tmp_path, plan.run_id)
+    files = sorted(p.relative_to(directory) for p in directory.rglob("*"))
+
+    def whole() -> bool:
+        return runs.read_manifest(directory)["status"] == "complete" and sorted(
+            p.relative_to(directory) for p in directory.rglob("*") if p.name != run_marker.MARKER) == files
+
+    with pytest.raises(cache.EmbeddingsOverBudget):
+        cache.compute(plan, batch_size=3, assemble=Assembler(), overwrite=True, byte_budget=1, progress=False)
+    assert whole()
+
+    real = cache.budget.refusal
+    taken = []
+
+    def another_run_starts(*args, **kwargs):
+        # Another run takes the marker while this one prices its read.
+        held = run_marker.hold(directory, command="another run")
+        held.__enter__()
+        taken.append(held)
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache.budget, "refusal", another_run_starts)
+        with pytest.raises(run_marker.RunInProgress):
+            cache.compute(plan, batch_size=3, assemble=Assembler(), overwrite=True, progress=False)
+    assert whole()
+    taken[0].__exit__(None, None, None)
+
+    # Holding the marker, it discards the run whole: nothing of the old directory survives.
+    stray = directory / "left-over-from-before.txt"
+    stray.write_text("x", encoding="utf-8", newline="\n")
+    again = Assembler()
+    manifest = cache.compute(plan, batch_size=3, assemble=again, overwrite=True, progress=False)
+    assert manifest["status"] == "complete" and again.calls == plan.n_parts
+    assert not stray.exists() and not (directory / run_marker.MARKER).exists()
+
+
+def test_a_run_completed_before_this_one_held_the_marker_is_read_back_not_redone(tmp_path, monkeypatch):
+    """What the directory holds under the marker decides: a run another process completed after this one first
+    looked is the cached run, never computed again without ``overwrite``."""
+    plan = _plan(tmp_path)
+    cache.compute(plan, batch_size=3, assemble=Assembler(), progress=False)
+    monkeypatch.setattr(cache.runs, "run_state", lambda *args, **kwargs: "absent")  # the first look, before it
+    again = Assembler()
+    manifest = cache.compute(plan, batch_size=3, assemble=again, progress=False)
+    assert manifest["cached"] and manifest["status"] == "complete" and again.calls == 0
+
+
 def test_a_plan_needs_no_model_package_and_compute_refuses_before_the_marker(tmp_path, monkeypatch):
     """Planning builds the class, never the weights (no torch, no package: a complete run is read without the
     extra); computing refuses an embedder whose package is absent before it takes the run marker."""
@@ -280,6 +395,41 @@ def test_an_embedder_with_no_fitted_step_keeps_its_run_id(tmp_path, key):
     assert plan_.run_id == PINNED_RUN_IDS[key]
 
 
+def _record_build(root, build_id: str, *, complete: bool) -> None:
+    from riseup.preprocessing.io import canonical
+
+    path = canonical.build_record_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"build_id": build_id, "complete": complete}), encoding="utf-8", newline="\n")
+
+
+#: An embedding run planned on a finished build of a fixed id, pinned: as it was before a build that never recorded
+#: itself as finished had a field of its own.
+FINISHED_BUILD_RUN_ID = "predict-57fa64c99f39d5a0"
+
+
+def test_an_embedding_run_on_a_finished_build_keeps_its_id(tmp_path):
+    root = tmp_path / "root"
+    _declare(root)
+    _record_build(root, "0123456789abcdef0123456789abcdef", complete=True)
+    finished = _plan(root)
+    assert finished.run_id == FINISHED_BUILD_RUN_ID and "unfinished_build_id" not in finished.spec.payload()
+
+
+def test_an_embedding_run_on_an_unfinished_build_names_it(tmp_path):
+    """One on a build that never recorded itself as finished names that build under its own field, so two such
+    builds are two runs, never one cache hit."""
+    root = tmp_path / "root"
+    _declare(root)
+    ids = set()
+    for build_id in ("a" * 32, "b" * 32):
+        _record_build(root, build_id, complete=False)
+        planned = _plan(root)
+        assert planned.spec.canonical_build_id is None and planned.spec.unfinished_build_id == build_id
+        ids.add(planned.run_id)
+    assert len(ids) == 2 and FINISHED_BUILD_RUN_ID not in ids
+
+
 # --- a fitted input step (foundation/standardise.py) -----------------------------------------------------------
 
 
@@ -325,6 +475,19 @@ def test_a_fitted_run_fits_on_its_people_after_the_transform_stores_and_hands_ov
     assert [s.digest() for s in _fake.SEEN] == [statistics.digest()] == [manifest["standardisation"]["digest"]]
     assert manifest["standardisation"] == {"method": "per_position_zscore", "weighting": "person", "n_people": 1,
                                            "digest": statistics.digest()}
+
+
+def test_a_run_whose_clear_was_killed_fits_its_statistics_again(tmp_path, monkeypatch):
+    """A clear killed midway leaves files and no manifest: a later run never reads that run's statistics back."""
+    _fake.register_fitted(monkeypatch)
+    planned = _fitted_plan(tmp_path, fit_ids=["sub-1"])
+    digest = cache.compute(planned, batch_size=3, assemble=Assembler(), progress=False)["standardisation"]["digest"]
+    directory = runs.run_dir(tmp_path, planned.run_id)
+    stale = runs.read_standardisation(tmp_path, planned.run_id)
+    runs.write_standardisation(tmp_path, planned.run_id, stale.assign(mean=stale["mean"] + 1))
+    (directory / runs.MANIFEST_NAME).unlink()  # what clear_run_dir removes first
+    manifest = cache.compute(planned, batch_size=3, assemble=Assembler(), progress=False)
+    assert manifest["status"] == "complete" and manifest["standardisation"]["digest"] == digest
 
 
 def test_a_resumed_fitted_run_reads_its_statistics_back(tmp_path, monkeypatch):

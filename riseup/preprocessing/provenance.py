@@ -62,22 +62,20 @@ MODEL_CONTESTED: str = "contested"
 
 
 class ParticipantRefused(ValueError):
-    """An adapter declined a participant **by design**, not because something broke.
+    """The error raised when an adapter declines a participant by rule, not because something broke.
 
-    Raised where the adapter recognises its input and deliberately will not
-    turn it into rows -- a local clock that repeats an hour it has no rule for,
-    every deployment of a participant refused for a recorded reason. The
-    message names the reason, and a runner records it.
+    An adapter raises it where it recognises the recordings and deliberately
+    will not turn them into rows: a local clock that repeats an hour, say, or
+    every session of a participant set aside. The message names the reason.
 
-    The distinction is what a batched run acts on. A refusal is an answer: it
-    will be the same answer next time, so it must not hold a store unfinished
-    for ever. Any other exception is a crash: the store stays pending and a
-    re-run retries that batch. A ``ValueError`` subclass, so a caller already
-    catching ``ValueError`` still does.
-
-    Lives here because this is the one module every pure ``adapt()`` may import,
-    and it imports nothing itself.
+    A refusal is an answer, and the same one next time, so a command that
+    builds a whole folder records the participant as refused and finishes.
+    Any other error is a failure: the tables stay unfinished, and running the
+    command again retries the participant. It is a ``ValueError``, so a caller
+    that catches ``ValueError`` catches it too.
     """
+
+    # Defined here because this is the one module every pure ``adapt()`` may import, and it imports nothing itself.
 
 
 def agreed_value(records: list[dict], key: str):

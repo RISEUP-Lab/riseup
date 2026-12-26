@@ -120,6 +120,22 @@ def test_provenance_reports_what_the_step_did():
     assert provenance["n_samples_out"] == provenance["n_grid_ticks"]
 
 
+def test_a_bound_that_is_not_whole_seconds_is_refused_not_cut():
+    assert resampling._whole_seconds(2_000_000_000) == "2s"
+    with pytest.raises(ValueError, match="whole number of seconds"):
+        resampling._whole_seconds(1_500_000_000)
+
+
+def test_the_recorded_match_tolerance_is_the_regrids_own_bound_as_stored():
+    """Every QC record holds ``"1s"``, the string stores already carry, and it is the re-grid's bound read back:
+    derived from ``regrid.MATCH_TOLERANCE_NS``, never restated beside it."""
+    time = _drifting(2_000)
+    accel, _ = _signal(len(time))
+    provenance = resampling.resample_to_uniform(time, accel, target_hz=12.5)["provenance"]
+    assert provenance["match_tolerance"] == resampling.BACKEND_MATCH_TOLERANCE == "1s"
+    assert pd.Timedelta(resampling.BACKEND_MATCH_TOLERANCE).value == regrid.MATCH_TOLERANCE_NS
+
+
 def test_temperature_is_optional_and_stays_aligned():
     time = _drifting(5_000)
     accel, temperature = _signal(len(time))
@@ -148,12 +164,12 @@ def test_a_bare_array_of_times_is_accepted():
     assert len(result["time"]) > 0
 
 
-@pytest.mark.parametrize("target_hz", [0, -1.0])
+@pytest.mark.parametrize("target_hz", [0, -1.0, float("nan"), float("inf")])
 def test_non_positive_target_hz_raises(target_hz):
     time = _drifting(100)
     accel, temperature = _signal(len(time))
 
-    with pytest.raises(ValueError, match="target_hz must be positive"):
+    with pytest.raises(ValueError, match="target_hz must be"):
         resampling.resample_to_uniform(
             time, accel, temperature, target_hz=target_hz
         )
@@ -173,7 +189,7 @@ def test_duplicate_timestamps_are_refused_with_a_named_error():
     time = _drifting(64).to_numpy().copy()
     time[10] = time[9]
     with pytest.raises(ValueError, match="share a timestamp"):
-        resampling.resample_to_uniform(time, _signal(64), target_hz=64.0)
+        resampling.resample_to_uniform(time, _signal(64)[0], target_hz=64.0)
 
 
 def test_the_resampler_needs_no_actipy(monkeypatch):
@@ -209,9 +225,82 @@ def test_a_float32_recording_gives_the_float64_result_bit_for_bit(drop_unmatched
     assert got["provenance"] == expected["provenance"]
 
 
+def test_an_evenly_spaced_recording_loses_a_row_with_an_empty_cell_and_counts_it():
+    """An E4 session is already on the clock: its rows come back as recorded, but one holding a missing value is
+    dropped, as from any other recording, and the record counts it among the ticks dropped."""
+    time = pd.date_range("2026-01-01", periods=320, freq=pd.Timedelta(1 / 32, unit="s"))
+    accel, temperature = _signal(len(time))
+    temperature[10] = np.nan
+    accel[20, 1] = np.nan
+    result = resampling.resample_to_uniform(time, accel, temperature, target_hz=32.0)
+    kept = np.setdiff1d(np.arange(len(time)), [10, 20])
+    assert np.array_equal(result["time"], time.to_numpy()[kept])
+    assert np.array_equal(result["accel"], accel[kept]) and np.array_equal(result["temperature"], temperature[kept])
+    assert result["provenance"]["n_samples_out"] == len(time) - 2
+    assert result["provenance"]["n_unmatched"] == 2
+    whole = resampling.resample_to_uniform(time, accel, temperature, target_hz=32.0, drop_unmatched=False)
+    assert len(whole["time"]) == len(time) and np.isnan(whole["temperature"][10])
+
+
 def test_an_axis_that_steps_back_without_repeating_reaches_the_regrid_s_refusal():
     """Unique but out of order: not a duplicate, so the re-grid refuses it, as before."""
     time = _drifting(64).to_numpy().copy()
     time[10], time[11] = time[11], time[10]
     with pytest.raises(ValueError, match="go backwards"):
         resampling.resample_to_uniform(time, _signal(64)[0], target_hz=12.5)
+
+
+# --- the settings and the inputs, refused before any work ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "settings, error, match",
+    [
+        ({"target_hz": "32"}, TypeError, "target_hz must be a number"),
+        ({"target_hz": True}, TypeError, "target_hz must be a number"),
+        ({"target_hz": float("nan")}, ValueError, "target_hz must be a finite number"),
+        ({"target_hz": 0}, ValueError, "target_hz must be above 0"),
+        ({"target_hz": 12.5, "drop_unmatched": "yes"}, TypeError, "drop_unmatched must be True or False"),
+        ({"target_hz": 12.5, "drop_unmatched": 1}, TypeError, "drop_unmatched must be True or False"),
+    ],
+)
+def test_check_settings_refuses_by_name(settings, error, match):
+    with pytest.raises(error, match=match):
+        resampling.check_settings(**settings)
+
+
+def test_check_settings_takes_the_step_s_own_names_and_defaults():
+    import inspect
+
+    step = inspect.signature(resampling.resample_to_uniform).parameters
+    check = inspect.signature(resampling.check_settings).parameters
+    for name, parameter in check.items():
+        assert parameter.kind is parameter.KEYWORD_ONLY
+        assert step[name].default == parameter.default
+
+
+def test_the_step_checks_its_settings_before_reading_the_times():
+    """A bad setting is refused even where the times could not be read at all."""
+    with pytest.raises(TypeError, match="drop_unmatched"):
+        resampling.resample_to_uniform(object(), np.zeros((2, 3)), target_hz=12.5, drop_unmatched=None)
+
+
+def test_zone_aware_times_are_refused_not_converted():
+    time = _drifting(64).tz_localize("Europe/London")
+    with pytest.raises(ValueError, match="time zone"):
+        resampling.resample_to_uniform(time, _signal(64)[0], target_hz=12.5)
+
+
+@pytest.mark.parametrize("which", ["accel_rows", "accel_axes", "temperature"])
+def test_arrays_that_do_not_line_up_with_the_times_are_refused_by_name(which):
+    time = _drifting(64)
+    accel, temperature = _signal(64)
+    if which == "accel_rows":
+        accel = accel[:-1]
+    elif which == "accel_axes":
+        accel = accel[:, :2]
+    else:
+        temperature = temperature[:-1]
+    name = "accel" if which.startswith("accel") else "temperature"
+    with pytest.raises(ValueError, match=f"{name} must"):
+        resampling.resample_to_uniform(time, accel, temperature, target_hz=12.5)

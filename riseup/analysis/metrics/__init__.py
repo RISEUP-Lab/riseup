@@ -16,9 +16,13 @@ and ARI against the classes, the cluster-score AUROC, and the label-free
 criteria the fitted models report.
 ``episodes`` -- online novelty detection's episode metrics, in the same
 registry (task kind ``novelty``): what a true positive is when the target is
-the start of an episode (the hit stretch, the late detection, the false alarm
-per cold person-year), where
-episode detection's scoring questions land.
+the start of an episode (the hit, the matched control's chance hit, the false
+alarm per person-year).
+``draws`` -- a registered metric under many people-resampling draws at
+once: one draw's value by the metric's own function (``value``), and every
+draw's together (``values``), vectorised across the draws for the metrics of
+the scores alone that permutation importance is scored by, one draw at a time
+for any other.
 
 Which families an output admits is declared by ``models.schema.metrics_apply_to``,
 so a calibration curve cannot be drawn for an uncalibrated score.

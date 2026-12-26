@@ -49,6 +49,7 @@ from riseup.models.novelty import contrast as contrast_mod
 from riseup.models.novelty import models as stream_models
 from riseup.models.novelty import peers as peers_mod
 from riseup.models.novelty import population_reference as reference_mod
+from riseup.models.novelty import recent_change as recent_mod
 from riseup.models.novelty import rounds as stream_rounds
 from riseup.models.novelty import scorer as scorer_mod
 from riseup.models.tasks import support
@@ -68,6 +69,7 @@ __all__ = [
     "PEOPLE_STATEMENT",
     "ROLE",
     "STREAM_LEVEL",
+    "check_roles",
     "check_single_split",
     "counts",
     "detectors",
@@ -109,7 +111,7 @@ class NoveltyPlan:
         The split's ``pretrain_held_out`` people: whom every stream round scores.
     selection_subsets : tuple of str
         The selection data's task sets.
-    refractory : int
+    quiet_period : int
         *R*, the quiet period: the experiment's ``quiet_period_days`` (``models.experiment.QUIET_PERIOD_FIELD``), part
         of the detector and never the task labelling's hot window, so it stays at its length under every labelling
         the detector is read on.
@@ -130,6 +132,13 @@ class NoveltyPlan:
     unseal_evaluate : bool
         ``--unseal-evaluate`` (``ExperimentOptions.unseal_evaluate``): the record reads ``task_evaluate``, sealed
         otherwise (``experiments.novelty.evaluate_seal``). In no identity.
+    choose_after_unseal : bool
+        ``--choose-after-unseal`` (``ExperimentOptions.choose_after_unseal``): a new choice may be made on a split on
+        which an experiment's ``task_evaluate`` is unsealed, refused otherwise (``experiments.novelty.check_choice``).
+        In no identity.
+    roles : dict or None
+        :func:`check_roles`' finding: the split column naming the task's controls, checked against the matched sets'
+        controls; ``None`` where there was nothing to compare. Recorded as the record's ``novelty.controls``.
     common_mode : dict or None
         The common-mode term's identity (``models.novelty.common_mode.identity``: ``{"id": "cm-<h16>", <the
         settings>}``), fitted once, in the learner inputs of every rung that reads it (:func:`reads_term`);
@@ -157,13 +166,15 @@ class NoveltyPlan:
 
     people: tuple[str, ...]
     selection_subsets: tuple[str, ...]
-    refractory: int
+    quiet_period: int
     per_round: dict[str, int | None]
     n_rounds: int
     counts: pd.DataFrame
     workers: int | None = None
     unseal_evaluate: bool = False
     record_workers: int | None = None
+    choose_after_unseal: bool = False
+    roles: dict[str, t.Any] | None = None
     common_mode: dict[str, t.Any] | None = None
     common_mode_read: dict[str, t.Any] | None = None
     population_reference: dict[str, dict[str, t.Any]] | None = None
@@ -192,8 +203,11 @@ def rung_features(rung) -> tuple[str, ...]:
     """The features a stream rung scores: the first feature list
     (``day_features.FEATURES``), which every detector scores, and the extra features (``day_features.EXTRA_FEATURES``)
     its domains name, in ``day_features.ALL_FEATURES``' order. A rung naming no extra feature scores the first list
-    alone, so its learner's inputs, and every id under them, are what they were before the extra features existed."""
+    alone, so its learner's inputs, and every id under them, are what they were before the extra features existed. A
+    comparator given ``recent_days`` scores the one feature it reads, so its table is fitted on no other."""
     named = {f for _, features in rung.domains for f in features}
+    if is_comparator(rung) and reads_many_days(rung):
+        return tuple(f for f in day_features.ALL_FEATURES if f in named)
     return tuple(f for f in day_features.ALL_FEATURES if f in day_features.FEATURES or f in named)
 
 
@@ -244,6 +258,18 @@ def is_contrast(rung) -> bool:
     return rung.model == contrast_mod.MODEL_KEY
 
 
+def is_recent_change(rung) -> bool:
+    """Whether ``rung``'s model is the recent change (``models.novelty.recent_change``)."""
+    return rung.model == recent_mod.MODEL_KEY
+
+
+def reads_many_days(rung) -> bool:
+    """Whether ``rung`` scores many of a person's days taken together: a recent change (:func:`is_recent_change`), or a
+    population comparator given ``recent_days`` (``population_reference.Recent``). Its rounds hold one score a day, never
+    ranked again, and it is no setting of the detector that judges one day at a time."""
+    return is_recent_change(rung) or (is_comparator(rung) and rung.params.get("recent_days") is not None)
+
+
 def reads_term(rung) -> bool:
     """Whether ``rung`` reads the experiment's common-mode term: its switch (``models.experiment.Rung.common_mode``)
     is true. The term is one per experiment, fitted once; a rung whose switch is false reads exactly what it reads in
@@ -275,8 +301,9 @@ DETECTOR_KINDS: tuple[str, ...] = ("idiographic", "season", "comparator")
 #: What the record says of how a rung's detector is known (``record.novelty.detector_rule``).
 DETECTOR_RULE: str = ("a rung's detector is derived, never declared: its kind (comparator for a population_reference "
                       "rung; season for another rung whose common_mode is true; idiographic for any other) and its "
-                      "feature set (its domains, and whether it is a directional contrast, which reads one feature, "
-                      "its projection); rungs agreeing on both differ only in their forecaster and its settings and "
+                      "feature set (its domains, whether it is a directional contrast, which reads one feature, "
+                      "its projection, and whether it reads many days together, as a recent change does); rungs "
+                      "agreeing on both differ only in their forecaster and its settings and "
                       "are one detector, named by its kind where the experiment holds one detector of that kind, "
                       "else <kind>:<its first rung>. The overall choice, the replication and the null maximum are "
                       "made within each detector (novelty.detector_choices), beside the choice over every competing "
@@ -336,15 +363,16 @@ def detectors_of(rungs) -> dict[str, Detector]:
     """The detectors of ``rungs`` (:data:`DETECTOR_RULE`), by name, in the order of their first rung.
 
     A rung's kind is ``comparator`` (:func:`is_comparator`), ``season`` (:func:`reads_term`) or ``idiographic``; its
-    feature set its domains, the order of the domains and of their features aside, and whether it is a contrast
-    (:func:`is_contrast`). Rungs agreeing on both are one detector; a feature set or a switch that differs is
+    feature set its domains, the order of the domains and of their features aside, whether it is a contrast
+    (:func:`is_contrast`) and whether it reads many days together (:func:`reads_many_days`), which is no forecaster of the
+    same detector. Rungs agreeing on both are one detector; a feature set or a switch that differs is
     another, so two directional contrasts reading different features are two."""
     idiographic, season, comparator = DETECTOR_KINDS
     keys: dict[tuple, list] = {}
     for rung in rungs:
         kind = comparator if is_comparator(rung) else season if reads_term(rung) else idiographic
         features = tuple(sorted((d, tuple(sorted(fs))) for d, fs in rung.domains))
-        key = (kind, is_contrast(rung), features)
+        key = (kind, is_contrast(rung), reads_many_days(rung), features)
         found = keys.setdefault(key, [kind, rung.common_mode, is_contrast(rung), rung.domains, [],
                                       getattr(rung, "alarm_grid", None)])
         if rung.base not in found[4]:
@@ -377,19 +405,25 @@ def common_mode_identity(spec, *, split_id: str, canonical_build_id: str | None,
                          filesystem=None) -> dict[str, t.Any] | None:
     """The experiment's common-mode term's identity (``common_mode.identity``), ``None`` without the field. A term
     with strata also hashes the participants file's fingerprint over the strata column
-    (``peers.covariates_fingerprint``), read from ``root``.
+    (``peers.covariates_fingerprint``) and, where the strata ask for them, the cut points the task's split records
+    (``peers.split_cut_points``), both read from ``root``.
 
     Raises
     ------
     ValueError
-        A term with strata and no ``root`` to read the participants file from.
+        A term with strata and no ``root`` to read the participants file from; a split that does not record the cut
+        points the strata ask for.
     """
     settings = (spec.novelty or {}).get("common_mode")
     if settings is None:
         return None
-    return common_mode_mod.identity(settings, split_id=split_id, canonical_build_id=canonical_build_id,
-                                    unit=_term_unit(spec), day=spec.novelty["day"],
-                                    participants_fingerprint=_strata_fingerprint(settings, root, filesystem))
+    fingerprint = _strata_fingerprint(settings, root, filesystem)                 # refuses strata without a root
+    return common_mode_mod.identity(
+        settings, split_id=split_id, canonical_build_id=canonical_build_id, unit=_term_unit(spec),
+        day=spec.novelty["day"], participants_fingerprint=fingerprint,
+        split_cut_points=peers_mod.split_cut_points(root, split=spec.task.split,
+                                                    banded=common_mode_mod.banded_columns(settings),
+                                                    filesystem=filesystem))
 
 
 def _strata_fingerprint(settings: t.Mapping[str, t.Any], root, filesystem) -> str | None:
@@ -400,6 +434,15 @@ def _strata_fingerprint(settings: t.Mapping[str, t.Any], root, filesystem) -> st
     if root is None:
         raise ValueError("a common-mode term with strata reads the participants file: its identity needs the root")
     return peers_mod.covariates_fingerprint(root, [strata["column"]], filesystem=filesystem)
+
+
+def _refusal(what: str, error: ValueError) -> ValueError:
+    """A fit's refusal (the common-mode term's, a comparator table's, a contrast target's) as the experiment's own
+    (``models.experiment.ExperimentError``, which the runner reports as a refusal), naming ``what`` was being
+    fitted; one that is the experiment's already is returned as it is."""
+    from riseup.models.experiment import ExperimentError
+
+    return error if isinstance(error, ExperimentError) else ExperimentError(f"{what}: {error}")
 
 
 class _Term:
@@ -415,12 +458,15 @@ class _Term:
     def table(self) -> pd.DataFrame:
         if self._table is None:
             plan_ = self.plan
-            self._table, self._record = common_mode_mod.fit_or_reuse(
-                plan_.root, term_identity=plan_.novelty.common_mode, split=plan_.spec.task.split,
-                split_id=plan_.split_id, canonical_build_id=plan_.build_id, unit=_term_unit(plan_.spec),
-                day=plan_.spec.novelty["day"], workers=self.workers, filesystem=plan_.filesystem,
-                progress=self.progress,
-                participants_fingerprint=_strata_fingerprint(self.settings, plan_.root, plan_.filesystem))
+            try:
+                self._table, self._record = common_mode_mod.fit_or_reuse(
+                    plan_.root, term_identity=plan_.novelty.common_mode, split=plan_.spec.task.split,
+                    split_id=plan_.split_id, canonical_build_id=plan_.build_id, unit=_term_unit(plan_.spec),
+                    day=plan_.spec.novelty["day"], workers=self.workers, filesystem=plan_.filesystem,
+                    progress=self.progress,
+                    participants_fingerprint=_strata_fingerprint(self.settings, plan_.root, plan_.filesystem))
+            except ValueError as error:
+                raise _refusal(f"the common-mode term {plan_.novelty.common_mode['id']}", error) from error
         return self._table
 
     def scored_strata(self) -> tuple[dict[str, str], int] | None:
@@ -511,11 +557,14 @@ class _Comparator:
     def reference(self) -> reference_mod.Reference:
         if self._reference is None:
             plan_ = self.plan
-            table, self._record = reference_mod.fit_or_reuse(
-                plan_.root, reference_identity=self.identity, config=self.config(), split=plan_.spec.task.split,
-                split_id=plan_.split_id, canonical_build_id=plan_.build_id, unit=_term_unit(plan_.spec),
-                day=plan_.spec.novelty["day"], workers=self.workers, filesystem=plan_.filesystem,
-                progress=self.progress)
+            try:
+                table, self._record = reference_mod.fit_or_reuse(
+                    plan_.root, reference_identity=self.identity, config=self.config(), split=plan_.spec.task.split,
+                    split_id=plan_.split_id, canonical_build_id=plan_.build_id, unit=_term_unit(plan_.spec),
+                    day=plan_.spec.novelty["day"], workers=self.workers, filesystem=plan_.filesystem,
+                    progress=self.progress)
+            except ValueError as error:
+                raise _refusal(f"rung {self.rung.name!r}", error) from error
             scored = reference_mod.covariates_of(plan_.root, plan_.novelty.people, self.settings,
                                                  filesystem=plan_.filesystem)
             self._reference = reference_mod.Reference.build(table, self._record, scored,
@@ -535,9 +584,9 @@ class _Comparator:
         held = self.record() or {}
         manifest = runs.read_manifest(runs.run_dir(self.plan.root, round_id), filesystem=self.plan.filesystem) or {}
         return {"reference": dict(self.identity), "statement": reference_mod.STATEMENT,
-                **{k: held.get(k) for k in ("cells", "people_per_level", "people_without_value", "n_people",
-                                            "participants_columns", "people_fingerprint", "in_sample", "shards",
-                                            "n_shards_available", "n_rows", "n_rows_with_value",
+                **{k: held.get(k) for k in ("cells", "cut_points_from", "people_per_level", "people_without_value",
+                                            "n_people", "participants_columns", "people_fingerprint", "in_sample",
+                                            "shards", "n_shards_available", "n_rows", "n_rows_with_value",
                                             "n_rows_below_min_people", "dates", "read_seconds", "fit_seconds",
                                             "peak_rss_bytes")},
                 "levels": manifest.get("population_reference_levels")}
@@ -634,9 +683,7 @@ class _Contrast:
                     day=plan_.spec.novelty["day"], workers=self.workers, filesystem=plan_.filesystem,
                     progress=self.progress, overwrite=self.overwrite)
             except ValueError as error:
-                from riseup.models.experiment import ExperimentError
-
-                raise ExperimentError(f"rung {self.rung.name!r}: {error}") from error
+                raise _refusal(f"rung {self.rung.name!r}", error) from error
             self._targets[target_id], self._records[target_id] = target, record
         return self._targets[target_id]
 
@@ -673,6 +720,8 @@ def common_mode_statement(settings: t.Mapping[str, t.Any]) -> str:
     sets = " and ".join(settings["people"])
     strata = settings["strata"]
     by = "pooled" if strata is None else f"by {strata['groups']} bands of the participants column {strata['column']!r}"
+    if strata is not None and peers_mod.cuts_from(strata) == peers_mod.CUTS_FROM_SPLIT:
+        by += ", at the cut points the split's freeze record holds"
     return (f"the common-mode term was fitted on the split's {sets} people ({by}, with a pooled term beside), who are "
             "never scored in a state task and of whom no label is read, each one's baseline their own past year "
             "already adjusted by the term, and is subtracted from every scored person's day features before the "
@@ -733,6 +782,73 @@ def check_single_split(task: support.TaskUnits, subsets: t.Sequence[str]) -> Non
         raise ExperimentError("a novelty experiment needs " + "; ".join(problems))
 
 
+def check_roles(root, task_spec, *, filesystem=None, byte_budget: int | None = None,
+                force_full_read: bool = False) -> dict[str, t.Any] | None:
+    """The controls a task names are the matched sets' controls, refused otherwise.
+
+    The false alarms are counted on the cold days of the task's **representative** people, a column of the split file
+    (``TaskSpec.representative``) that no fingerprint of the split covers; the chance reference reads the controls of
+    the matched sets (``splits/<split>_matching.parquet``, frozen with the split). Where the split holds matched sets
+    of the task's labelling, the two must name the same people: the people the column marks are exactly the people
+    holding role ``control`` in that labelling's sets, over the whole split. A column edited after the freeze, or a
+    task naming another condition's column, is refused here, before anything is fitted.
+
+    Nothing is compared, and ``None`` returned, where the rule has no two sides: a task whose ``representative`` is not
+    a split column (``"all"``, or none), a split with no matched sets or sets that are not frozen (the chance reference
+    then reads none), or sets holding none of the task's labelling. Frozen matched sets that cannot be read, or that
+    no longer match their fingerprint, are refused whatever the task's ``representative``: the run would otherwise go
+    on without its chance reference.
+
+    Returns
+    -------
+    dict or None
+        ``{"column", "values", "labelling", "n_controls", "matching_hash"}`` where the two sides were compared and
+        agree: what the record says of it.
+
+    Raises
+    ------
+    models.experiment.ExperimentError
+        The column's people and the matched sets' controls differ, with how many are on each side alone; or the
+        matched sets changed after they were frozen, or cannot be read.
+    """
+    from riseup.models.experiment import ExperimentError
+    from riseup.models.tasks import spec as task_spec_mod
+    from riseup.preprocessing.outcomes import split_files
+
+    if task_spec.split is None:
+        return None
+    try:
+        frozen = split_files.read_frozen_split(root, task_spec.split, filesystem=filesystem)
+        sets = split_files.read_matched_sets(frozen, root, filesystem=filesystem, byte_budget=byte_budget,
+                                             force_full_read=force_full_read)
+    except budget.OverBudget:
+        raise
+    except (FileNotFoundError, split_files.MatchedSetsNotFrozen):
+        return None
+    except ValueError as error:
+        raise ExperimentError(str(error)) from error
+    chosen = task_spec.representative
+    if chosen is None or chosen == task_spec_mod.REPRESENTATIVE_ALL:
+        return None
+    own = sets.loc[(sets["labelling"].astype(str) == task_spec.labelling).to_numpy(dtype=bool)]
+    if not len(own):
+        return None
+    controls = set(own.loc[(own["role"].astype(str) == "control").to_numpy(dtype=bool), _PID].astype(str))
+    frame = frozen.frame
+    marked = frame[chosen.column].isin(list(chosen.values)).fillna(False).to_numpy(dtype=bool)
+    named = set(frame.loc[marked, _PID].astype(str))
+    if named != controls:
+        raise ExperimentError(
+            f"split {task_spec.split!r}: the task's controls (column {chosen.column!r} in {list(chosen.values)}: "
+            f"{len(named):,} people) are not the controls of the matched sets of {task_spec.labelling!r} "
+            f"({len(controls):,} people): {len(named - controls):,} named by the column hold no control's place in a "
+            f"set, and {len(controls - named):,} controls of a set are not named by the column. The false alarms are "
+            "counted on the column's people and chance is read on the sets' controls, so the two must be the same "
+            "people: name the column that holds this labelling's controls, or freeze the split again")
+    return {"column": chosen.column, "values": list(chosen.values), "labelling": task_spec.labelling,
+            "n_controls": len(controls), "matching_hash": (frozen.record or {}).get(split_files.MATCHING_RECORD_KEY)}
+
+
 def plan(root, spec, *, filesystem=None, byte_budget: int | None = None, force_full_read: bool = False,
          options=None):
     """A novelty experiment's plan (module docstring): the units, every stream round's identity, every read priced.
@@ -754,6 +870,8 @@ def plan(root, spec, *, filesystem=None, byte_budget: int | None = None, force_f
                               force_full_read=force_full_read)
     subsets = selection_subsets(spec)
     check_single_split(task, subsets)
+    roles = check_roles(root, spec.task, filesystem=filesystem, byte_budget=byte_budget,
+                        force_full_read=force_full_read)
     people = tuple(task.state.people)
     per_round = stream_rounds.price(root, people, epoch_length_s=spec.task.unit.epoch_length_s,
                                     filesystem=filesystem)
@@ -770,8 +888,7 @@ def plan(root, spec, *, filesystem=None, byte_budget: int | None = None, force_f
              "raise --byte-budget-gib to what one round reads")
     if message is not None:
         raise ex.BudgetRefused(message)
-    build = canonical.read_build_record(root, filesystem=filesystem)
-    build_id = build.get("build_id") if build and build.get("complete") else None
+    build_id = canonical.complete_build_id(root, filesystem=filesystem)
     split_id = split_rules.frozen_split_id(name=spec.task.split, assignment_hash=task.assignment_hash)
     try:
         term_identity = common_mode_identity(spec, split_id=split_id, canonical_build_id=build_id, root=root,
@@ -819,11 +936,13 @@ def plan(root, spec, *, filesystem=None, byte_budget: int | None = None, force_f
                      "rounds": None, "state": ex.UNRESOLVED, "inner": None, "n_trials": n_trials, "n_fits": n_trials})
     jobs = pd.DataFrame(rows, columns=ex.JOB_COLUMNS)
     novelty = NoveltyPlan(people=people, selection_subsets=subsets,
-                          refractory=int(spec.novelty[ex.QUIET_PERIOD_FIELD]),
+                          quiet_period=int(spec.novelty[ex.QUIET_PERIOD_FIELD]),
                           per_round=per_round, n_rounds=n_rounds, counts=counts(task.units),
                           workers=None if options is None else options.workers,
                           unseal_evaluate=False if options is None else options.unseal_evaluate,
                           record_workers=None if options is None else options.record_workers,
+                          choose_after_unseal=False if options is None else options.choose_after_unseal,
+                          roles=roles,
                           common_mode=term_identity, common_mode_read=term_read,
                           population_reference=references, population_reference_read=reference_reads,
                           contrast=targets, contrast_read=target_reads)
@@ -866,17 +985,19 @@ def _plan_common_mode(root, spec, term_identity, *, filesystem, byte_budget, for
 
 def population_reference_identity(root, spec, rung, *, split_id: str, canonical_build_id: str | None,
                                   peer_plan, filesystem=None) -> dict[str, t.Any]:
-    """A comparator rung's table identity (``population_reference.identity``) over the peers ``peer_plan`` reads."""
-    from riseup.models.novelty import peers
-
+    """A comparator rung's table identity (``population_reference.identity``) over the peers ``peer_plan`` reads, with
+    the cut points the task's split records where a cell asks for them (``peers.split_cut_points``)."""
     settings = spec.novelty["population_reference"]
     columns, _ = reference_mod.cell_columns(settings)
     return reference_mod.identity(
         settings, domains={d: list(fs) for d, fs in rung.domains}, features=rung_features(rung),
         direction=rung_direction(rung, spec), split_id=split_id, canonical_build_id=canonical_build_id,
         unit=_term_unit(spec), day=spec.novelty["day"],
-        participants_fingerprint=peers.covariates_fingerprint(root, columns, filesystem=filesystem),
-        people_fingerprint=runs.people_fingerprint(peer_plan.people))
+        participants_fingerprint=peers_mod.covariates_fingerprint(root, columns, filesystem=filesystem),
+        people_fingerprint=runs.people_fingerprint(peer_plan.people),
+        split_cut_points=peers_mod.split_cut_points(root, split=spec.task.split,
+                                                    banded=reference_mod.banded_columns(settings),
+                                                    filesystem=filesystem))
 
 
 def _plan_population_reference(root, spec, *, split_id: str, canonical_build_id: str | None, filesystem, byte_budget,
@@ -1160,7 +1281,7 @@ def _estimate_rung(out, plan_, rung, tables, picks, sample_days: int, person_day
         setting = search_mod.merge_setting({**rung.params, "direction": rung_direction(rung, plan_.spec)},
                                            candidate)
         resolved = stream_models.resolved_setting(fit_verb.resolve_params(rung.model, setting))
-        window = str(resolved.get("window"))
+        window = str(resolved.get("window", rung.model))    # a model without a window is timed once, under its name
         if window not in measured:
             model = registry.MODELS.build(rung.model, **resolved)
             # A contrast is timed with an identity target (CONTRAST_ESTIMATE_NOTE): the dry run fits none.
@@ -1461,6 +1582,14 @@ def _keep(plan_, rung, job: dict, *, scoring, rescore: bool,
     return entry
 
 
+def identity_fields(plan_) -> dict[str, t.Any]:
+    """What a novelty experiment's id is a hash of (``analysis.io.results.compute_experiment_id``'s fields), from
+    its plan: the spec as run, the task's units' record, the cohort and the canonical build read. Known before
+    anything is fitted, so the experiment's id is; :func:`run` writes these same values into its record."""
+    return {"spec": plan_.spec.raw, "units": plan_.task_units.record(), "matched_units": None,
+            "cohort": plan_.cohort, "canonical_build_id": plan_.build_id}
+
+
 def run(plan_, *, scorings, overwrite: bool = False, rescore: bool = False, command: str | None = None,
         progress: bool = True, options=None, workers: int | None = None):
     """Run a novelty experiment's stream rounds and keep each rung's detector (module docstring).
@@ -1523,18 +1652,19 @@ def run(plan_, *, scorings, overwrite: bool = False, rescore: bool = False, comm
             "run_id": done["chosen"]["round"], "rounds": done["rounds"], "state": "complete",
             "trials": done["trials"], "chosen": ex._plain(done["chosen_record"]), "search": done["search"]}]
     jobs = jobs.assign(state=states, run_id=run_ids, rounds=rounds_read)
+    identity = identity_fields(plan_)
     record = {
-        "spec": spec.raw,
+        "spec": identity["spec"],
         "spec_source": dict(spec.source),
-        "units": plan_.task_units.record(),
-        "matched_units": None,
-        "cohort": plan_.cohort,
+        "units": identity["units"],
+        "matched_units": identity["matched_units"],
+        "cohort": identity["cohort"],
         "runs": entries,
         "analyses": ["primary"],
         "primary_matched": None,
         "trim": None,
         "rounds": [r.record() for r in plan_.rounds],
-        "canonical_build_id": plan_.build_id,
+        "canonical_build_id": identity["canonical_build_id"],
         "split_id": plan_.split_id,
         "missing_inputs": [],
         "unpredicted": [],
@@ -1545,7 +1675,9 @@ def run(plan_, *, scorings, overwrite: bool = False, rescore: bool = False, comm
         "weights_estimate": {},
         # Outside the identity: what the stream rounds are and whom they score, and what chose.
         "novelty": {"people": PEOPLE_STATEMENT, "selection_data": list(plan_.novelty.selection_subsets),
-                    "refractory_days": int(plan_.novelty.refractory), "n_people": len(plan_.novelty.people)},
+                    "quiet_period_days": int(plan_.novelty.quiet_period), "n_people": len(plan_.novelty.people),
+                    # Who the false alarms are counted on, checked against the matched sets (check_roles).
+                    "controls": plan_.novelty.roles},
     }
     if term is not None:
         held = term.record() or {}
@@ -1556,8 +1688,8 @@ def run(plan_, *, scorings, overwrite: bool = False, rescore: bool = False, comm
         if common_mode_mod.form(term.settings) == "annual":
             strata = term.scored_strata()
             entry.update({"form": "annual", **{k: held.get(k) for k in (
-                "participants_columns", "cut_points", "n_peers_by_band", "n_peers_without_value",
-                "n_people_with_days", "by_stratum", "band_fallbacks")},
+                "participants_columns", "cut_points", "cut_points_from", "n_peers_by_band",
+                "n_peers_without_value", "n_people_with_days", "by_stratum", "band_fallbacks")},
                 "n_scored_without_value": None if strata is None else strata[1]})
         record["novelty"]["common_mode"] = entry
     if comparators:

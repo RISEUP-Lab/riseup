@@ -107,7 +107,8 @@ def test_a_tuned_threshold_can_maximise_a_named_metric():
 def test_youdens_j_and_balanced_accuracy_choose_the_same_cut_off_ties_included():
     """Balanced accuracy is (J + 1) / 2, so the cut-off making one largest makes the other largest, and the highest
     wins a tie in both. Equal values computed by different routes (J from ``roc_curve``, balanced accuracy from its
-    own counts) differ in the last bits, so a tie is within ``TIE_TOLERANCE``: on these people, J is 1/6 at 0.6 and at
+    own counts) differ in the last bits, so a tie is two values ``models.schema.scores_tie`` counts as one score: on
+    these people, J is 1/6 at 0.6 and at
     0.1, and without the tolerance balanced accuracy took 0.1."""
     import numpy as np
 
@@ -194,3 +195,13 @@ def test_the_threshold_policies_are_the_contracts_one_definition():
     spelled = sorted(path.relative_to(package.parent).as_posix() for path in package.rglob("*.py")
                      if any(spells(node) for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))))
     assert spelled == ["riseup/models/schema.py"]
+
+
+def test_two_objective_values_a_rounding_error_apart_are_a_tie_the_highest_cut_off_wins():
+    """Two values of an objective that are one score (``models.schema.scores_tie``) tie, and the highest cut-off,
+    listed first, wins; a real difference does not tie."""
+    import numpy as np
+
+    assert thresholds._highest_best(np.array([0.5, 0.5 + 5e-13, 0.2])) == 0
+    assert thresholds._highest_best(np.array([np.nan, 0.5, 0.5 + 5e-13])) == 1
+    assert thresholds._highest_best(np.array([0.5, 0.5 + 1e-9])) == 1

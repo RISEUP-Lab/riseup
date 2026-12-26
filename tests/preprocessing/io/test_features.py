@@ -130,6 +130,42 @@ def test_config_differences_compares_every_key_reading_an_absent_one_as_none():
     assert features.config_differences(held, {**held, "canonical_build_id": "a" * 32, "timezone": "UTC"}) == {}
 
 
+def test_a_resume_compares_the_time_zone_and_the_regime_where_both_record_them():
+    """One set mixed windows checked for a change of the clocks with unchecked ones. Compared by the resume alone:
+    ``config_differences``, whose keys an application's id hashes, is as it was."""
+    held = _config(timezone=None, deployment_regime="continuous", canonical_build_id="a" * 32)
+    assert features.resume_differences(held, dict(held)) == {}
+    assert features.resume_differences(held, {**held, "timezone": "Europe/London", "canonical_build_id": "b" * 32}) == {
+        "timezone": (None, "Europe/London")}
+    assert features.resume_differences(held, {**held, "deployment_regime": "episodic"}) == {
+        "deployment_regime": ("continuous", "episodic")}
+    # A set written before they were recorded still resumes, and so does a caller that records neither...
+    older = {k: v for k, v in held.items() if k not in features.RESUME_KEYS}
+    assert features.resume_differences(older, held) == features.resume_differences(held, older) == {}
+    # ... but a CONFIG_KEYS key the stored configuration lacks is a difference, as before.
+    del older["respect_sessions"]
+    assert features.resume_differences(older, held) == {"respect_sessions": (None, True)}
+    assert not set(features.RESUME_KEYS) & set(features.CONFIG_KEYS)
+
+
+@pytest.mark.parametrize("key, stored, now, says", [
+    ("timezone", None, "Europe/London", "the recordings' time zone: started with none, now Europe/London"),
+    ("deployment_regime", "continuous", "episodic",
+     "DeploymentRegime in dataset_description.json: started with continuous, now episodic"),
+])
+def test_a_batch_written_under_another_time_zone_or_regime_is_refused(tmp_path, key, stored, now, says):
+    root = _root(tmp_path)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(["sub-001", "sub-002"], persons_per_shard=1)
+    features.write_feature_shard(_tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan,
+                                 config=_config(**{key: stored}))
+    with pytest.raises(ValueError) as refused:
+        features.write_feature_shard(_tables(["sub-002"]), root, slug=slug, shard_idx=1, shard_index=plan,
+                                     config=_config(**{key: now}))
+    assert says in str(refused.value)
+    assert features.read_config(root, slug)[key] == stored
+
+
 # --- the slug ----------------------------------------------------------------
 
 
@@ -178,8 +214,10 @@ def test_config_dir_refuses_an_illegal_slug(tmp_path):
 
 def test_check_refuses_a_missing_column():
     frame = _feature_rows(["sub-001"]).drop(columns=["IS"])
-    with pytest.raises(schema.SchemaError, match="missing required column"):
+    with pytest.raises(schema.SchemaError, match=r"^windowed_features: missing required column\(s\) IS\. "
+                                                 r"Required: participant_id, session_id, ") as caught:
         features.check_feature_table(frame, "windowed_features")
+    assert "[" not in str(caught.value)
 
 
 def test_check_refuses_a_wrong_dtype():
@@ -200,7 +238,8 @@ def test_mismatched_keys_are_refused_even_at_equal_length():
     # Equal row counts is the easy half; the link is about the keys.
     tables = _tables(["sub-001"])
     tables["window_qc"]["window_start"] = pd.Timestamp("2030-01-01")
-    with pytest.raises(schema.SchemaError, match="1:1 link"):
+    with pytest.raises(schema.SchemaError, match=r"share the same \(participant_id, window_start, window_end\) rows "
+                                                 "-- the 1:1 link"):
         features.check_tables_agree(tables)
 
 
@@ -280,6 +319,23 @@ def test_a_participant_absent_from_the_store_reads_as_empty(tmp_path):
         assert list(back[table].columns) == list(features._COLUMNS[table])
 
 
+@pytest.mark.parametrize("argument, given, of", [("participant_ids", "sub-001", "participant ids"),
+                                                 ("tables", "window_qc", "table names")])
+def test_one_name_given_as_text_is_refused_asking_for_a_list(tmp_path, argument, given, of):
+    """Read as its letters, ``participant_ids="sub-001"`` matched nobody and gave an empty table without a word.
+    The words are the canonical reader's: one check serves both."""
+    root = _root(tmp_path)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(["sub-001"], persons_per_shard=1)
+    features.write_feature_shard(
+        _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan, config=_config()
+    )
+    with pytest.raises(TypeError) as refused:
+        features.read_feature_tables(root, slug, **{argument: given})
+    assert str(refused.value) == (f"{argument} must be a list of {of}, got the text {given!r}: "
+                                  f"pass a list, such as [{given!r}]")
+
+
 def test_a_participant_read_without_an_index_filters_the_listing(tmp_path):
     root = _root(tmp_path)
     slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
@@ -324,6 +380,55 @@ def test_csv_round_trips_the_empty_qc_reason(tmp_path):
     back = features.read_feature_tables(root, slug)["window_qc"]
     assert (back["qc_fail_reasons"] == "").all()
     assert back["qc_fail_reasons"].notna().all()
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_identifiers_of_digits_alone_come_back_as_they_were_written(tmp_path, fmt):
+    """A text file holds no types: read as numbers, ``007`` came back as ``7`` (and asking for ``["007"]`` found
+    nobody), and a session ``01`` beside a missing one as ``1.0``."""
+    root = _root(tmp_path, fmt=fmt)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(["007", "010"], persons_per_shard=2)
+    tables = _tables(["007", "010"])
+    for frame in tables.values():
+        frame["session_id"] = pd.array(["01", pd.NA, "02", "02"], dtype="string")
+    features.write_feature_shard(tables, root, slug=slug, shard_idx=0, shard_index=plan, config=_config())
+
+    back = features.read_feature_tables(root, slug)
+    one = features.read_feature_tables(root, slug, participant_ids=["007"])
+    for name in features.FEATURE_TABLES:
+        assert back[name]["participant_id"].tolist() == ["007", "007", "010", "010"]
+        assert back[name]["session_id"].tolist() == ["01", pd.NA, "02", "02"]
+        assert one[name]["participant_id"].tolist() == ["007", "007"]
+        # Every other column comes back with its declared type too.
+        assert {c: str(t) for c, t in back[name].dtypes.items()} == features._DTYPES[name]
+
+
+@pytest.mark.parametrize("declared, written", [("parquet", "parquet"), ("csv", "parquet"), ("parquet", "csv")])
+def test_reading_an_unfinished_set_warns_and_a_finished_one_does_not(tmp_path, declared, written):
+    """An unfinished set gave the people written so far without a word. Judged in the format the reader is given,
+    not the one the folder declares: a finished parquet set in a folder declaring csv is finished."""
+    root = _root(tmp_path, fmt=declared)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(["sub-001", "sub-002"], persons_per_shard=1)
+
+    def write(shard_idx, person):
+        features.write_feature_shard(_tables([person]), root, slug=slug, shard_idx=shard_idx, shard_index=plan,
+                                     config=_config(), tabular_format=written)
+
+    write(0, "sub-001")
+    with pytest.warns(RuntimeWarning, match=f"the feature set '{slug}' is not finished") as warned:
+        back = features.read_feature_tables(root, slug, tabular_format=written)
+    assert set(back["window_qc"]["participant_id"]) == {"sub-001"}
+    assert warned[0].filename == __file__      # the caller's line, not RISE UP's
+
+    write(1, "sub-002")
+    assert features.finalize_feature_store(root, slug, plan, tabular_format=written)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        back = features.read_feature_tables(root, slug, tabular_format=written)
+    assert set(back["window_qc"]["participant_id"]) == {"sub-001", "sub-002"}
+    assert features.is_feature_store_complete(root, slug, tabular_format=written)
 
 
 # --- resumption --------------------------------------------------------------
@@ -397,6 +502,125 @@ def test_finalize_refuses_to_bless_a_partial_store(tmp_path):
     assert features.is_feature_store_complete(root, slug) is True
 
 
+# --- a resume keeps the batches the set was started with ----------------------
+#
+# A shard is known by its number alone, and the index says who a number holds. A
+# plan cut into other batches would count a saved shard as written for people it
+# does not hold, so every caller of the resume path compares the two plans.
+
+FOUR_PEOPLE = ["sub-001", "sub-002", "sub-003", "sub-004"]
+
+
+@pytest.fixture(params=["local", "bucket"])
+def store(request, tmp_path):
+    """A dataset folder as its caller addresses it, ``(root, filesystem)``: a local one, or a ``gs://`` one
+    through a filesystem."""
+    root = _root(tmp_path)
+    if request.param == "local":
+        return root, None
+    from pyarrow import fs
+
+    return f"gs://{root.name}", fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+
+
+def _begun(root, filesystem=None, *, persons_per_shard=2, shards=(0,), people=tuple(FOUR_PEOPLE)):
+    """A set with ``shards`` of its plan written, and the plan: ``(slug, plan)``."""
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(people, persons_per_shard=persons_per_shard)
+    _write_shards(root, slug, plan, shards, filesystem)
+    return slug, plan
+
+
+def _write_shards(root, slug, plan, shards, filesystem=None):
+    for shard_idx in shards:
+        members = plan.loc[plan["shard_idx"] == shard_idx, "participant_id"].tolist()
+        features.write_feature_shard(
+            _tables(members), root, slug=slug, shard_idx=shard_idx, shard_index=plan, config=_config(),
+            filesystem=filesystem,
+        )
+
+
+def test_a_resume_cut_into_other_batches_is_refused(store):
+    """One batch of four people plans one shard, and shard 0 is there with two of them: counted as written, the
+    set would be complete without the other two."""
+    root, filesystem = store
+    slug, _ = _begun(root, filesystem)
+    other = canonical.plan_shards(FOUR_PEOPLE, persons_per_shard=25)
+    with pytest.raises(ValueError, match="started with other batches") as refused:
+        features.pending_feature_shards(root, slug, other, filesystem=filesystem)
+    said = str(refused.value)
+    assert "--batch-size: started with 2, now 4 or more" in said
+    assert "--overwrite" in said and not any(person in said for person in FOUR_PEOPLE)
+
+
+def test_a_resume_with_other_people_is_refused_counting_them(store):
+    root, filesystem = store
+    slug, _ = _begun(root, filesystem)
+    other = canonical.plan_shards(["sub-000", *FOUR_PEOPLE[1:], "sub-005"], persons_per_shard=2)
+    with pytest.raises(ValueError, match="participants: 2 added; 1 removed") as refused:
+        features.pending_feature_shards(root, slug, other, filesystem=filesystem)
+    assert "--batch-size:" not in str(refused.value) and "sub-0" not in str(refused.value)
+
+
+def test_a_resume_with_the_same_batches_goes_on_where_it_stopped(store):
+    root, filesystem = store
+    slug, plan = _begun(root, filesystem)
+    assert features.pending_feature_shards(root, slug, plan, filesystem=filesystem) == {1}
+    # Cut at another size into the same batches, there is nothing to refuse.
+    same = canonical.plan_shards(FOUR_PEOPLE, persons_per_shard=2).sample(frac=1, random_state=0)
+    assert features.pending_feature_shards(root, slug, same, filesystem=filesystem) == {1}
+    _write_shards(root, slug, plan, [1], filesystem)
+    assert features.finalize_feature_store(root, slug, plan, filesystem=filesystem) is True
+    assert features.is_feature_store_complete(root, slug, filesystem=filesystem) is True
+
+
+def test_the_batches_of_one_set_of_a_split_are_not_said_to_have_a_batch_size(tmp_path):
+    """Such a set has a batch for each shard of the epochs table that holds one of its people."""
+    root = _root(tmp_path)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps",
+                                population=features.population_slug("my_split", "pretrain_held_out"))
+    plan = canonical.plan_shards(FOUR_PEOPLE, persons_per_shard=1)
+    _write_shards(root, slug, plan, [0])
+    moved = plan.assign(shard_idx=[0, 0, 1, 2])
+    with pytest.raises(ValueError, match="started with other batches") as refused:
+        features.pending_feature_shards(root, slug, moved)
+    assert "--batch-size:" not in str(refused.value)
+    assert "batches: started as 4 of up to 1 participant(s), now 3 of up to 2" in str(refused.value)
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_text_set_keeps_the_identifiers_its_batches_were_planned_with(tmp_path, fmt):
+    """``007`` read back from a text index as the number 7 would be another person, and every resume refused."""
+    root = _root(tmp_path, fmt=fmt)
+    slug, plan = _begun(root, people=("001", "002", "003"), persons_per_shard=1)
+    assert features.read_shard_index(root, slug)["participant_id"].tolist() == ["001", "002", "003"]
+    assert features.pending_feature_shards(root, slug, plan) == {1, 2}
+    _write_shards(root, slug, plan, [1, 2])
+    assert features.finalize_feature_store(root, slug, plan) is True
+
+
+def test_finalize_never_marks_a_set_whose_batches_are_others(store):
+    root, filesystem = store
+    slug, _ = _begun(root, filesystem)
+    other = canonical.plan_shards(FOUR_PEOPLE, persons_per_shard=25)
+    with pytest.raises(ValueError, match="started with other batches"):
+        features.finalize_feature_store(root, slug, other, filesystem=filesystem)
+    assert features.is_feature_store_complete(root, slug, filesystem=filesystem) is False
+
+
+def test_a_set_marked_complete_without_every_batch_its_index_names_reads_as_unfinished(store):
+    """The marker says one batch, the index two: what a resume with another batch size used to leave."""
+    root, filesystem = store
+    slug, plan = _begun(root, filesystem)
+    canonical.write_complete_marker(features.config_dir(root, slug), "parquet", n_shards=1, filesystem=filesystem)
+    assert features.is_feature_store_complete(root, slug, filesystem=filesystem) is False
+    # The batches it was started with finish it.
+    _write_shards(root, slug, plan, features.pending_feature_shards(root, slug, plan, filesystem=filesystem),
+                  filesystem)
+    assert features.finalize_feature_store(root, slug, plan, filesystem=filesystem) is True
+    assert features.is_feature_store_complete(root, slug, filesystem=filesystem) is True
+
+
 # --- the guards --------------------------------------------------------------
 
 
@@ -411,7 +635,7 @@ def test_a_different_threshold_is_refused_rather_than_blended(tmp_path):
     features.write_feature_shard(
         _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan, config=_config()
     )
-    with pytest.raises(ValueError, match="different configuration"):
+    with pytest.raises(ValueError, match="min_valid_hours_per_day: started with 16, now 12"):
         features.write_feature_shard(
             _tables(["sub-002"]), root, slug=slug, shard_idx=1, shard_index=plan,
             config=_config(min_valid_hours_per_day=12),
@@ -439,7 +663,7 @@ def test_a_moved_shard_plan_is_refused(tmp_path):
     )
 
     moved = canonical.plan_shards(["sub-001", "sub-002", "sub-003"], persons_per_shard=2)
-    with pytest.raises(ValueError, match="shard plan stored at"):
+    with pytest.raises(ValueError, match="started with other batches"):
         features.write_feature_shard(
             _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=moved,
             config=_config(),
@@ -529,7 +753,7 @@ def test_a_different_max_gap_days_is_refused(tmp_path):
     features.write_feature_shard(
         _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan, config=_config()
     )
-    with pytest.raises(ValueError, match="different configuration"):
+    with pytest.raises(ValueError, match="max_gap_days: started with 1, now 7"):
         features.write_feature_shard(
             _tables(["sub-002"]), root, slug=slug, shard_idx=1, shard_index=plan,
             config=_config(max_gap_days=7),
@@ -551,7 +775,7 @@ def test_a_different_epoch_length_is_refused_even_under_a_forced_slug(tmp_path):
     features.write_feature_shard(
         _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan, config=_config()
     )
-    with pytest.raises(ValueError, match="different configuration"):
+    with pytest.raises(ValueError, match="epoch_length_s: started with 3600, now 60"):
         features.write_feature_shard(
             _tables(["sub-002"]), root, slug=slug, shard_idx=1, shard_index=plan,
             config=_config(epoch_length_s=60),
@@ -577,7 +801,7 @@ def test_a_sidecar_predating_the_epoch_length_key_is_refused(tmp_path):
     del legacy["epoch_length_s"]
     features.config_path(root, slug).write_text(json.dumps(legacy, indent=2), encoding="utf-8", newline="\n")
 
-    with pytest.raises(ValueError, match="epoch_length_s: stored None"):
+    with pytest.raises(ValueError, match="epoch_length_s: started with none, now 3600"):
         features.write_feature_shard(
             _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan,
             config=_config(),
@@ -592,6 +816,23 @@ def test_store_config_records_the_circadian_definitions_from_the_code():
     assert "circadian_definitions" in features.CONFIG_KEYS
     # Not a parameter: nothing passed alongside can claim another version.
     assert _config(circadian_definitions="older")["circadian_definitions"] == CIRCADIAN_DEFINITIONS
+
+
+def test_store_config_records_the_version_that_computed_the_set_and_no_resume_compares_it(tmp_path):
+    import riseup
+
+    config = _config()
+    assert config["riseup_version"] == riseup.__version__
+    assert _config(riseup_version="another")["riseup_version"] == riseup.__version__
+    assert "riseup_version" not in (*features.CONFIG_KEYS, *features.RESUME_KEYS)
+    # A set begun by another version, or before the key existed, resumes; the file keeps who started it.
+    root = _root(tmp_path)
+    slug = features.config_slug(epoch_length_s=3600, length=7, step_size=1, signal_column="steps")
+    plan = canonical.plan_shards(["sub-001", "sub-002"], persons_per_shard=1)
+    for shard_idx, (person, version) in enumerate([("sub-001", "0.0.1"), ("sub-002", riseup.__version__)]):
+        features.write_feature_shard(_tables([person]), root, slug=slug, shard_idx=shard_idx, shard_index=plan,
+                                     config={**config, "riseup_version": version})
+    assert features.read_config(root, slug)["riseup_version"] == "0.0.1"
 
 
 @pytest.mark.parametrize("legacy_value", [None, "2026-01-01"])
@@ -611,7 +852,7 @@ def test_a_store_computed_under_other_circadian_definitions_is_refused(tmp_path,
         legacy["circadian_definitions"] = legacy_value
     features.config_path(root, slug).write_text(json.dumps(legacy, indent=2), encoding="utf-8", newline="\n")
 
-    with pytest.raises(ValueError, match="circadian_definitions: stored"):
+    with pytest.raises(ValueError, match="computes the circadian features: started with"):
         features.write_feature_shard(
             _tables(["sub-001"]), root, slug=slug, shard_idx=0, shard_index=plan,
             config=_config(),
@@ -795,19 +1036,18 @@ def test_a_sync_cache_stops_the_sidecars_being_re_read_every_batch(tmp_path, mon
     root = _root(tmp_path)
     plan = canonical.plan_shards(["p1", "p2", "p3"], persons_per_shard=1)
     reads = {"config": 0, "index": 0}
-    real_config, real_one = features.read_config, features._read_one
+    real_config, real_index = features.read_config, canonical._read_index_frame
 
     def _count_config(*a, **k):
         reads["config"] += 1
         return real_config(*a, **k)
 
-    def _count_one(path, *a, **k):
-        if str(path).endswith(f"{canonical.SHARD_INDEX_STEM}.parquet"):
-            reads["index"] += 1
-        return real_one(path, *a, **k)
+    def _count_index(*a, **k):
+        reads["index"] += 1
+        return real_index(*a, **k)
 
     monkeypatch.setattr(features, "read_config", _count_config)
-    monkeypatch.setattr(features, "_read_one", _count_one)
+    monkeypatch.setattr(canonical, "_read_index_frame", _count_index)
 
     cache: set[str] = set()
     for shard_idx, pid in enumerate(["p1", "p2", "p3"]):
@@ -825,3 +1065,57 @@ def test_a_sync_cache_stops_the_sidecars_being_re_read_every_batch(tmp_path, mon
             shard_index=plan, config=_config(),
         )
     assert reads == {"config": 3, "index": 3}   # the pre-F8 behaviour, per batch
+
+
+# --- list_feature_sets -------------------------------------------------------
+
+
+def _written(root, *slugs):
+    """Feature sets under ``features/``, each a folder with its ``config.json``."""
+    for slug in slugs:
+        folder = root / "features" / slug
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text("{}", encoding="utf-8", newline="\n")
+
+
+def test_the_feature_sets_of_a_folder_are_listed_by_name_and_a_stray_file_is_not(tmp_path):
+    root = _root(tmp_path)
+    _written(root, "E3600_L7_S1_steps", "E3600_L7_S1_hr_avg")
+    (root / "features" / "notes.txt").write_text("mine", encoding="utf-8", newline="\n")
+    assert features.list_feature_sets(root) == ["E3600_L7_S1_hr_avg", "E3600_L7_S1_steps"]
+    assert features.list_feature_sets(str(root)) == ["E3600_L7_S1_hr_avg", "E3600_L7_S1_steps"]
+
+
+def test_a_folder_with_no_feature_set_or_no_folder_at_all_gives_an_empty_list(tmp_path):
+    root = _root(tmp_path)
+    assert features.list_feature_sets(root) == []
+    (root / "features").mkdir()
+    assert features.list_feature_sets(root) == []
+    assert features.list_feature_sets(tmp_path / "nowhere") == []
+
+
+def test_a_listed_name_reads_its_feature_set_an_unfinished_one_with_a_warning(tmp_path):
+    root = _root(tmp_path)
+    plan = canonical.plan_shards(["sub-001", "sub-002"], persons_per_shard=1)
+    features.write_feature_shard(_tables(["sub-001"]), root, slug="E60_L7_S1_enmo", shard_idx=0, shard_index=plan,
+                                 config=_config())
+    [name] = features.list_feature_sets(root)
+    with pytest.warns(RuntimeWarning, match="is not finished"):
+        assert len(features.read_feature_tables(root, name)["windowed_features"]) == 2
+
+
+def test_a_file_called_features_and_a_cloud_location_without_its_filesystem_are_refused(tmp_path):
+    root = _root(tmp_path)
+    (root / "features").write_text("not a folder", encoding="utf-8", newline="\n")
+    with pytest.raises(NotADirectoryError):
+        features.list_feature_sets(root)
+    with pytest.raises(ValueError, match="filesystem"):
+        features.list_feature_sets("gs://bucket/study")
+
+
+def test_the_feature_sets_of_a_cloud_location_are_listed_with_its_filesystem(tmp_path):
+    from pyarrow import fs
+
+    _written(tmp_path / "bucket" / "study", "E3600_L7_S1_steps")
+    bucket = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+    assert features.list_feature_sets("gs://bucket/study", filesystem=bucket) == ["E3600_L7_S1_steps"]

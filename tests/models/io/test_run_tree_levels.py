@@ -41,6 +41,7 @@ PLACED: dict[str, str] = {
     "labelling_id": "task",
     "split_id": "task",
     "canonical_build_id": "task",
+    "unfinished_build_id": "task",
     "data": "task",
     # learner: a registered model and its inputs (the input level is the learner's)
     "level": "learner",

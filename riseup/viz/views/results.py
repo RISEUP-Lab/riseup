@@ -24,6 +24,10 @@ What it decides, and why it is decided here:
 - **how a permutation control is shown in the results tables** (:func:`without_draws`): one row, the mean
   over its draws the results already hold (``<base>@seeds``, :data:`SEED_SUMMARY_SUFFIX`), its draws left
   out; their spread is the controls' own table;
+- **which intervals a score is shown with** (:func:`with_across_parts`): the people interval the results hold, and,
+  where a model's scores are the mean over held-out parts (:func:`shows_across_parts`), the interval across the parts
+  beside it, Nadeau and Bengio's corrected interval, which the tab has ``experiments.results`` compute from the
+  parts' values when the record is read; the caption says what each counts (:data:`POOLED_INTERVAL_WORDS`);
 - **how a trial is shown** (:func:`trials_rows`): the values it tried of the settings searched, from the
   record, its score and whether it was chosen or tied, never the stored table's identifiers; a tie at the
   best score is said with how it was settled (:data:`TIE_WORDS`);
@@ -47,7 +51,7 @@ What it decides, and why it is decided here:
 - **how a model that could not be scored is said** (:func:`unscored_rungs`, :func:`unscored_banner`,
   :func:`reason_words`): from the record alone, each model once with its rounds, its reasons in the page's words
   and what follows: no results over the rounds, no kept model. :data:`REASON_TEMPLATES` copies the library's reason
-  constants (``models.fit``, ``models.search``) because ``viz`` may not import ``riseup.models``
+  constants (``models.fit``, ``models.search``, ``models.apply``) because ``viz`` may not import ``riseup.models``
   (``tests/dashboard/test_import_purity.py``, ``test_viz_does_not_import_analysis_or_models``); a test holds each
   copy equal to its constant;
 - **how a Describe clustering's numbers of clusters are compared** (:func:`criteria_reading`):
@@ -79,8 +83,12 @@ import pandas as pd
 from riseup.preprocessing.outcomes import splits
 from riseup.viz.views import model as model_view
 from riseup.viz.views import split_use
+from riseup.viz.words import plural
 
 __all__ = [
+    "AGREEMENT_ACROSS_PARTS",
+    "AGREEMENT_ACROSS_PARTS_WORDS",
+    "agreement_across_parts_words",
     "BASELINE_CHECK_CASE_CONTROL_WORDS",
     "CLASS_MIX_WORDS",
     "beside_tables",
@@ -99,6 +107,7 @@ __all__ = [
     "ODDS_RATIO_COUNT_COLUMNS",
     "ODDS_RATIO_HEADING",
     "PART_COLUMN",
+    "POOLED_INTERVAL_WORDS",
     "POOLED_PART",
     "REFERENCE_HELP",
     "REFERENCE_LABEL",
@@ -232,13 +241,22 @@ __all__ = [
     "has_intervals",
     "headline_table",
     "held_out_words",
+    "APPLIED_SCORING_HEADING",
+    "APPLY_EXTERNAL_CHECK",
+    "APPLY_HELD_OUT",
+    "applied_scoring_words",
     "interval_words",
     "ratio_words",
     "is_listed",
     "kept_evaluation_words",
     "kept_words",
     "left_out",
+    "calibration_not_drawn_words",
     "calibration_words",
+    "CALIBRATION_NOT_DRAWN",
+    "VOTE_AGGREGATIONS",
+    "VOTE_CALIBRATION_NOT_DRAWN",
+    "vote_calibration_words",
     "level_noun",
     "level_plural",
     "marks_words",
@@ -267,12 +285,23 @@ __all__ = [
     "several_labels_words",
     "sizes_caption",
     "sizes_table",
+    "task_representative",
     "task_table",
     "trials_rows",
     "typed_clusters",
     "undefined_words",
     "unscored_banner",
     "unscored_rungs",
+    "ACROSS_PARTS_COLUMNS",
+    "ACROSS_PARTS_KEY",
+    "CONTROL_MIN_DRAWS",
+    "CORRECTED_HIGH",
+    "CORRECTED_LOW",
+    "HEADLINE_READING",
+    "HEADLINE_STRATA",
+    "has_across_parts",
+    "shows_across_parts",
+    "with_across_parts",
 ]
 
 #: The tab's one-line introduction.
@@ -286,7 +315,7 @@ NO_EXPERIMENT: str = ("No experiment is recorded on this dataset yet. Ask a ques
                       "finishes.")
 
 #: Each rung's role in an experiment (``models.experiment``'s ``reference``, ``learner``, ``control``), in words: a
-#: reference reads no wearable data, the page's *trivial baseline* (``viz.views.model.GLOSSARY``).
+#: reference reads no input, the page's *trivial baseline* (``viz.views.model.GLOSSARY``).
 ROLE_WORDS: dict[str, str] = {"reference": "trivial baseline", "learner": "model", "control": "permutation control"}
 
 #: Whose score one row is (a task's level), in words: the one a result describes, and the scored unit the Models tab
@@ -637,6 +666,8 @@ def overall_row_words(tables: t.Mapping[str, t.Iterable[str]]) -> str | None:
 #: (:data:`OVERALL_ROW_WORDS`). Matched by their start, the library's words; a test holds them to it.
 _SAID_ELSEWHERE: tuple[str, ...] = (
     "no permutation control was run for this task",
+    "the overall choice's performance is estimated by the procedure's row",
+    # The same sentence as the records already written word it.
     "the overall choice's expected performance is the procedure's",
 )
 
@@ -670,14 +701,15 @@ def _says_patterns(metric: str) -> list[tuple[re.Pattern, str]]:
          "Nothing was chosen: no model could be scored on {data}."),
         (re.compile(rf"^no learner beat the chance floor: the rung chosen on {_SELECTION_DATA}, (?P<chosen>.+?) "
                     r"\((?P<model>[^()]+)\), reads no input$"),
-         "No model beat the trivial baseline: the one chosen, {chosen}, reads no wearable data."),
+         "No model beat the trivial baseline: the one chosen, {chosen}, reads neither the wearable data nor any "
+         "other table."),
         (re.compile(r"^the rung chosen, (?P<chosen>.+?) \((?P<model>[^()]+)\), reads no input: every learner in the "
                     rf"choice \((?P<learners>.+)\) failed to be scored on {_SELECTION_DATA}, so none competed$"),
-         "The model chosen, {chosen}, is a trivial baseline, reading no wearable data: every other model "
-         "({learners}) failed to be scored {failed_where}, so none competed."),
+         "The model chosen, {chosen}, is a trivial baseline, reading neither the wearable data nor any other table: "
+         "every other model ({learners}) failed to be scored {failed_where}, so none competed."),
         (re.compile(r"^the rung chosen, (?P<chosen>.+?) \((?P<model>[^()]+)\), reads no input: no learner competed$"),
-         "The model chosen, {chosen}, is a trivial baseline, reading no wearable data: no model reading wearable "
-         "data competed."),
+         "The model chosen, {chosen}, is a trivial baseline, reading neither the wearable data nor any other table: "
+         "no model reading wearable data competed."),
         (re.compile(r"^no chance floor was run for this task: .*$"),
          "No trivial baseline was run in this experiment, so nothing here says whether a model does better than a "
          "guess."),
@@ -753,8 +785,9 @@ def choice_says(choice: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | N
 # --- a model that could not be scored --------------------------------------------------------------------------
 
 
-#: The library's reasons a model, a setting or a round could not be scored or fitted, by the constant that writes
-#: each (``riseup.models.fit``, ``riseup.models.search``), said again because ``viz`` may not import ``models``; a test
+#: The library's reasons a model, a setting or a round could not be scored or fitted, and a kept model applied to a
+#: dataset was scored on nobody there, by the constant that writes each (``riseup.models.fit``,
+#: ``riseup.models.search``, ``riseup.models.apply``), said again because ``viz`` may not import ``models``; a test
 #: holds each equal to its constant. :func:`reason_words` says each in the page's words.
 REASON_TEMPLATES: dict[str, str] = {
     "fit.TARGET_UNDEFINED_ON_KEYS": ("the model-reported target {target!r} is undefined on these keys (one cluster "
@@ -771,6 +804,23 @@ REASON_TEMPLATES: dict[str, str] = {
                              "fitted only for a rung with a model in every outer round, the rounds that estimate the "
                              "kept model's performance"),
     "search.NO_SUCCESSFUL_TRIAL": "the search at {path} has no successful trial among {n}: {reasons}",
+    "apply.NOBODY_NESTED_CV": ("the kept model is nested_cv's final round, fitted on every part of the experiment's "
+                               "people: its performance is estimated by the experiment's own outer rounds, each part "
+                               "scored by a model that never saw it, so nobody here is scored"),
+    "apply.NOBODY_DESCRIPTIVE": ("the kept model was fitted and read on the same people (descriptive): nobody here is "
+                                 "scored"),
+    "apply.NOBODY_UNSAID": ("the kept model's record (protocol {protocol!r}, round {role!r}) does not say which people "
+                            "its experiment held out for evaluation, so nobody is scored"),
+    "apply.NOBODY_SPLIT_UNREADABLE": ("the split the model was kept under, {split!r}, cannot be read here ({error}), "
+                                      "so nobody is scored"),
+    "apply.NOBODY_SPLIT_DIFFERS": ("split {split!r} in this dataset folder is not the one the model was kept under "
+                                   "(its membership differs), so the people its experiment held out cannot be told "
+                                   "here and nobody is scored"),
+    "apply.NOBODY_UNLABELLED": "this dataset folder holds no labels of the kept task's kind: predictions only",
+    "apply.NOBODY_RECORD_UNREADABLE": ("the kept model's record of purpose cannot be read here, so the people its "
+                                       "experiment held out cannot be told and nobody is scored"),
+    "apply.NOBODY_NONE_LABELLED": ("none of the people the kept model's experiment held out for evaluation is labelled "
+                                   "here, so there is no score"),
 }
 
 
@@ -796,6 +846,24 @@ _REASON_WORDS: dict[str, t.Callable[[t.Mapping[str, str]], str]] = {
                                        f"{f['rounds']}, so it keeps no model: a model is kept only when it has one in "
                                        "every round, the rounds that say how well it does"),
     "search.NO_SUCCESSFUL_TRIAL": lambda f: f"{_settings_words(f['n'])} could be scored: {f['reasons']}",
+    "apply.NOBODY_NESTED_CV": lambda f: ("its model is the final one of a nested cross-validation, fitted on everyone "
+                                         "in the experiment it was kept from, so nobody here is new to it: how well it "
+                                         "does is what that experiment found, each part scored by a model that never "
+                                         "saw it"),
+    "apply.NOBODY_DESCRIPTIVE": lambda f: ("its model was fitted and read on the same people "
+                                           f"({split_use.DESIGN_WORDS[split_use.DESCRIBE]}), so nobody here is new to "
+                                           "it"),
+    "apply.NOBODY_UNSAID": lambda f: ("the record of its model does not say whom the experiment it was kept from held "
+                                      "out for evaluation"),
+    "apply.NOBODY_SPLIT_UNREADABLE": lambda f: (f"the split it was kept under, {f['split']}, cannot be read here: "
+                                                f"{f['error']}"),
+    "apply.NOBODY_SPLIT_DIFFERS": lambda f: (f"the split {f['split']} here holds other people than when its model was "
+                                             "kept, so whom it held out for evaluation cannot be told"),
+    "apply.NOBODY_UNLABELLED": lambda f: "this dataset holds no labels for its question: it gives predictions only",
+    "apply.NOBODY_RECORD_UNREADABLE": lambda f: ("the record of its model cannot be read here, so whom its experiment "
+                                                 "held out for evaluation cannot be told"),
+    "apply.NOBODY_NONE_LABELLED": lambda f: ("none of the people held out for evaluation in the experiment it was kept "
+                                             "from is labelled here"),
 }
 
 
@@ -984,7 +1052,38 @@ def absent_words(record: t.Mapping[str, t.Any], listed: t.Iterable[str], *,
 #: states no threshold policy reports only the metrics that need no threshold (``experiments.results.reported``).
 _FOUND_CAPTION: str = ("Each model's score{interval}, on each set of people it was scored on, for every metric "
                        "the experiment reports{which}. The model-selection set is where the choice was made; the "
-                       "evaluation set (or the held-out parts) says how well it does on people it never saw.{baseline}")
+                       "evaluation set (or the held-out parts) says how well it does on people it never saw.{baseline}"
+                       "{pooled}")
+
+#: Said in :data:`_FOUND_CAPTION` where a table shown holds an interval and the scores are the mean over held-out
+#: parts (``nested_cv``). Each part also trained the other rounds' models, so the parts' scores move together, and
+#: the interval, which re-draws people within each part as if the parts were independent, is too narrow: most of all
+#: near chance, where a nominal 95 % interval was measured to cover the truth about four times in five.
+_NARROW_WORDS: str = (" Over the held-out parts this interval re-draws people only, and it is narrower than it should "
+                      "be, most of all near chance, because each part also trained the other rounds' models.")
+
+#: Said after :data:`_NARROW_WORDS` where a table shown holds the interval across the parts
+#: (:data:`ACROSS_PARTS_COLUMNS`): Nadeau and Bengio's corrected resampled t interval, read from how the held-out
+#: parts' scores spread, which counts the variation between training runs that the people interval leaves out. It is
+#: usually the wider of the two, not always: it rests on the K parts' scores alone, a t interval on K - 1 degrees of
+#: freedom whose own width varies a lot from study to study, so it comes out narrower now and then (with five parts,
+#: about one study in ten).
+_ACROSS_PARTS_WORDS: str = (" The interval across the parts beside it applies a standard correction for the overlap "
+                            "between training sets (Nadeau and Bengio's): an approximation, not an exact interval. It "
+                            "also counts how the score would move with another training run, so it is usually wider; "
+                            "resting on the parts' own scores alone (K − 1 degrees of freedom for K parts), it can "
+                            "also come out narrower.")
+
+#: The fewest draws a permutation control is read on as more than weak (``analysis.permutation.MIN_DRAWS``): said
+#: again because ``viz`` may not import ``analysis``; a test holds the two equal.
+CONTROL_MIN_DRAWS: int = 20
+
+#: Said last: whether a model beats chance is read from the draws of a permutation control, not from either interval.
+_CHANCE_WORDS: str = (" Whether a model beats chance is read from a permutation control (the model trained on shuffled "
+                      f"labels) of at least {CONTROL_MIN_DRAWS} draws.")
+
+#: What :func:`found_caption` adds under ``nested_cv`` where the found tables show both intervals.
+POOLED_INTERVAL_WORDS: str = f"{_NARROW_WORDS}{_ACROSS_PARTS_WORDS}{_CHANCE_WORDS}"
 
 #: Said in :data:`_FOUND_CAPTION` only where a table shown holds a trivial baseline's row, and where one holds an
 #: interval.
@@ -996,7 +1095,7 @@ _WITH_INTERVAL: str = " with its interval"
 _CLUSTERING_FOUND_CAPTION: dict[bool, str] = {
     False: ("Each model's score{interval}, on each set of people it was scored on, for every metric the "
             "experiment reports{which}. The model-selection set is where the choice was made; the evaluation set (or "
-            "the held-out parts) says how the clusters hold on people the model never saw."),
+            "the held-out parts) says how the clusters hold on people the model never saw.{pooled}"),
     True: ("Each model's score{interval}, on everyone, for every metric the experiment reports{which}: "
            "nobody is held out, and nothing is chosen."),
 }
@@ -1006,16 +1105,47 @@ def _threshold_policy(record: t.Mapping[str, t.Any]) -> t.Mapping[str, t.Any] | 
     return (((record.get("spec") or {}).get("metrics")) or {}).get("threshold_policy") or None
 
 
-def found_caption(record: t.Mapping[str, t.Any], *, clustering: bool, intervals: bool, baseline: bool) -> str:
+#: The unit aggregations that decide at the cut-off: ``riseup.analysis.aggregate``'s aggregators whose
+#: ``needs_threshold`` is true, said again because ``viz`` may not import ``analysis``; a test holds the two equal.
+VOTE_AGGREGATIONS: tuple[str, ...] = ("majority_vote",)
+
+
+def _units_aggregation(record: t.Mapping[str, t.Any]) -> str | None:
+    """The record's spec's ``level_aggregation.units``; ``None`` where it holds none (a novelty experiment)."""
+    return (((record.get("spec") or {}).get("level_aggregation")) or {}).get("units")
+
+
+def found_caption(record: t.Mapping[str, t.Any], *, clustering: bool, intervals: bool, baseline: bool,
+                  across_parts: bool = False) -> str:
     """The caption under *What this experiment found*: every metric the experiment reports, those needing a threshold
     among them only where its spec states a threshold policy. A clustering's (``clustering``, the dashboard's reading
     of the record's task kind) says no trivial baseline is to be beaten, and under Describe that nothing is held out.
     It says the scores' interval only where a table shown holds one (``intervals``: :func:`has_intervals`), and the
-    trivial baseline to beat only where a table shown holds its row (``baseline``). **Pure.**"""
-    caption = _CLUSTERING_FOUND_CAPTION[describes(record)] if clustering else _FOUND_CAPTION
+    trivial baseline to beat only where a table shown holds its row (``baseline``). Where the scores are the mean over
+    held-out parts (the spec's ``protocol`` is ``nested_cv``) and an interval is shown, a model's caption says the
+    interval is too narrow and that chance is read from a permutation control; where a table shown also holds the
+    interval across the parts (``across_parts``: :func:`has_across_parts`), it says what that one counts too: all of
+    :data:`POOLED_INTERVAL_WORDS`. A clustering holding a permutation control (a rung whose role is ``control``) gets
+    the same words, since the same interval sits beside the same kind of chance level; one holding none says the
+    interval's caution and what the interval across the parts counts only where a table shown holds that interval,
+    and nothing of a permutation control. **Pure.**"""
+    if clustering:
+        caption = _CLUSTERING_FOUND_CAPTION[describes(record)]
+    else:
+        caption = _FOUND_CAPTION
+    pooled = intervals and _protocol(record) == "nested_cv"
+    words = ""
+    if pooled and clustering and "control" not in _rung_roles(record).values():
+        words = f"{_NARROW_WORDS}{_ACROSS_PARTS_WORDS}" if across_parts else ""
+    elif pooled:
+        words = POOLED_INTERVAL_WORDS if across_parts else f"{_NARROW_WORDS}{_CHANCE_WORDS}"
     return caption.format(which="" if _threshold_policy(record) else " that needs no cut-off",
                           interval=_WITH_INTERVAL if intervals else "",
-                          baseline=_BEATS_BASELINE if baseline else "")
+                          baseline=_BEATS_BASELINE if baseline else "", pooled=words)
+
+
+def _protocol(record: t.Mapping[str, t.Any]) -> t.Any:
+    return (record.get("spec") or {}).get("protocol")
 
 
 #: The scores that count the results placed in each group (``analysis.metrics.classification``: the metrics reading a
@@ -1190,6 +1320,12 @@ def cutoff_words(record: t.Mapping[str, t.Any]) -> str | None:
     group = f"*{task['positive_class']}*" if task.get("positive_class") else model_view.HIGH_SCORE_GROUP
     lead = "**The cut-off**: the scores that need one (sensitivity, specificity and the rest) are computed at"
     name = policy.get("policy")
+    if name == "fixed" and _units_aggregation(record) in VOTE_AGGREGATIONS:
+        noun = LEVEL_WORDS.get(str(task.get("level")), "person")
+        return (f"**The cut-off**: {float(policy['value']):.3g}, the number the experiment gives, is compared with "
+                f"each window's probability: a window at or above it votes for {group}, and a {noun} is counted in "
+                f"{group} when at least half its windows do. So every score reads it, the AUROC too, which ranks "
+                f"{level_plural(task.get('level'))} by their share of windows voting for {group}.")
     if name == "fixed":
         return (f"{lead} {float(policy['value']):.3g}, the number the experiment gives: a score at or above it "
                 f"counts a {LEVEL_WORDS.get(str(task.get('level')), 'person')} in {group}.")
@@ -1227,6 +1363,54 @@ def scored_on_words(task_set: t.Any, *, fold: t.Any = None) -> str:
 def _the(where: str) -> str:
     """:func:`scored_on_words`' words as a sentence says them, after *on*: ``the evaluation set``, ``everyone``."""
     return where if where == _EVERYONE else f"the {where}"
+
+
+#: How an experiment applying kept models records whom each was scored on (its record's ``scored_on``, each entry's
+#: ``scoring``): copies of ``models.apply.HELD_OUT`` and ``models.apply.EXTERNAL_CHECK``, since ``viz`` may not
+#: import ``models``; a test holds each equal to its constant. ``None`` is nobody.
+APPLY_HELD_OUT: str = "held_out"
+APPLY_EXTERNAL_CHECK: str = "external_check"
+
+#: Said above :func:`applied_scoring_words`' sentences.
+APPLIED_SCORING_HEADING: str = "**Whom each model was scored on**"
+
+
+def applied_scoring_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | None = None) -> list[str]:
+    """Whom each model of an experiment that applies kept models was scored on, one sentence each, by its name in
+    ``names`` (by the experiment's name for it); empty for any other experiment. **Pure.**
+
+    From the record's ``scored_on`` (``models.apply.whom_scored``'s rule, recorded per model; its ``units`` list
+    every labelled unit whoever was scored): a model kept on this dataset is scored on the evaluation set of the
+    experiment it was kept from only (:func:`scored_on_words`), the people that experiment never fitted or chose on,
+    with the count scored here; one kept on another dataset on everyone labelled here, an external check; one scored
+    on nobody here says why (:func:`reason_words`).
+    """
+    entries = record.get("scored_on")
+    if not isinstance(entries, t.Mapping):
+        return []
+    names = names or {}
+    lines = []
+    for rung, entry in entries.items():
+        entry = entry or {}
+        name = names.get(str(rung), str(rung))
+        n = entry.get("n_people_scored")
+        counted = "" if n is None or pd.isna(n) else f" ({plural(int(n), 'person', 'people')})"
+        scoring = entry.get("scoring")
+        if scoring == APPLY_HELD_OUT:
+            lines.append(f"**{name}** was kept on this dataset, so it is scored on the "
+                         f"{scored_on_words(splits.TASK_EVALUATE)} of the experiment it was kept from only{counted}: "
+                         "the people that experiment never fitted or chose on. Everyone else here gets its predictions "
+                         "but no score.")
+        elif scoring == APPLY_EXTERNAL_CHECK:
+            lines.append(f"**{name}** was kept on another dataset, so it is scored on everyone labelled "
+                         f"here{counted}: an external check.")
+        elif scoring is None:
+            reason = entry.get("reason")
+            lines.append(f"**{name}** is scored on nobody here"
+                         + (f": {reason_words(reason)}." if reason else "."))
+        else:
+            lines.append(f"**{name}** is scored on {scoring}{counted}.")
+    return lines
 
 
 def cutoff_table(record: t.Mapping[str, t.Any]) -> pd.DataFrame | None:
@@ -1291,9 +1475,9 @@ BEST_MARK: str = "✓"
 #: What the marks in the results tables mean, said once above them (:func:`best_rows`, :func:`baseline_rows`).
 BEST_MARKS_WORDS: str = f"In each table, {BEST_MARK} and bold mark the best model on each set of people."
 MARKS_WORDS: str = (f"{BEST_MARKS_WORDS} The shaded row "
-                    "is the trivial baseline, which reads no wearable data: it is never ticked, even when it tops a "
-                    "score for a trivial reason (calling everyone a patient gives a perfect sensitivity). A model "
-                    "worth having beats it.")
+                    "is the trivial baseline, which reads neither the wearable data nor any other table: it is never "
+                    "ticked, even when it tops a score for a trivial reason (calling everyone a patient gives a "
+                    "perfect sensitivity). A model worth having beats it.")
 
 #: The same for a clustering, whose trivial baseline draws clusters at random: a check, not the level to beat, since
 #: AMI and ARI are already corrected for chance.
@@ -1438,6 +1622,89 @@ def has_intervals(tables: t.Iterable[pd.DataFrame]) -> bool:
     """Whether any results table shown (:func:`headline_table`) holds an interval, so the page says what one is.
     **Pure.**"""
     return any(c in table.columns and table[c].notna().any() for table in tables for c in INTERVAL_COLUMNS)
+
+
+# --- the interval across the held-out parts ---------------------------------------------------------
+
+#: A results table's interval across the held-out parts (:func:`with_across_parts`), beside the people interval
+#: (:data:`INTERVAL_COLUMNS`).
+ACROSS_PARTS_COLUMNS: tuple[str, str] = ("across the parts from", "across the parts to")
+
+#: The columns of a corrected interval frame (``experiments.results.CORRECTED_LOW``, ``CORRECTED_HIGH``), said again
+#: because ``viz`` may not import ``experiments``; a test holds them equal.
+CORRECTED_LOW: str = "t_low"
+CORRECTED_HIGH: str = "t_high"
+
+#: The results' columns that key a pooled row, the key a corrected interval frame is read by
+#: (``experiments.results.corrected_intervals``' ``by``): the model, the set scored on (empty on every row scored over
+#: held-out parts), the people read (the stratum), the reading and the metric.
+ACROSS_PARTS_KEY: tuple[str, ...] = ("rung", "task_set", "stratum", "analysis", "metric")
+
+#: The reading leaderboard (b)'s headline rows are read from (``analysis.leaderboard.headline``'s default
+#: ``analysis``), and their stratum by whether they are on everyone (``analysis.experiment.STRATUM_ALL``) or on the
+#: representative people (``analysis.experiment.STRATUM_REPRESENTATIVE``): said again because ``viz`` may not import
+#: ``analysis``; a test holds each equal.
+HEADLINE_READING: str = "unmatched"
+HEADLINE_STRATA: dict[bool, str] = {True: "all", False: "representative"}
+
+
+def shows_across_parts(record: t.Mapping[str, t.Any]) -> bool:
+    """Whether the found tables show the interval across the held-out parts: where a model's scores are the mean over
+    held-out parts (the spec's ``protocol`` is ``nested_cv``), so the people interval beside it is pooled over
+    rounds; a clustering's too (its AMI, ARI and cluster AUROC; a criterion the fitted model reports has no people
+    interval, so nothing is set beside it). A single split (one round) gets none. **Pure.**"""
+    return _protocol(record) == "nested_cv"
+
+
+def with_across_parts(table: pd.DataFrame, rows: pd.DataFrame, corrected: pd.DataFrame | None, *, metric: str,
+                      on_everyone: bool | None) -> pd.DataFrame:
+    """A results table (:func:`headline_table`, ``rows`` its headline rows, in order) with the interval across the
+    held-out parts beside the people interval: :data:`ACROSS_PARTS_COLUMNS`, right after the people interval's ``to``.
+    **Pure.**
+
+    ``corrected`` is the experiment's corrected interval frame (``experiments.results.corrected_intervals`` over its
+    results, by :data:`ACROSS_PARTS_KEY`: Nadeau and Bengio's corrected resampled t interval of each pooled row, from
+    its parts' values); the rows of the headline's reading (:data:`HEADLINE_READING`), stratum (``on_everyone``,
+    :data:`HEADLINE_STRATA`) and ``metric`` are joined to the table's rows by model and set scored on (an empty set
+    matching an empty one). It is shown only beside a people interval: a row with no people interval, or with no such
+    interval (a permutation control's mean over its draws, one part's value not finite, every part's value the same),
+    is left empty, and the table
+    is returned unchanged where it shows no people interval, where ``corrected`` is ``None`` or where no row has
+    both.
+    """
+    if corrected is None or on_everyone is None or INTERVAL_COLUMNS[1] not in table.columns or not len(table):
+        return table
+    mine = corrected.loc[((corrected["metric"].astype(str) == metric)
+                          & (corrected["analysis"].astype(str) == HEADLINE_READING)
+                          & (corrected["stratum"].astype(str) == HEADLINE_STRATA[bool(on_everyone)])).to_numpy(
+                             dtype=bool)]
+    # One row per (model, set scored on): the frame holds one row per key of ACROSS_PARTS_KEY.
+    found = mine.set_index(pd.MultiIndex.from_arrays([mine["rung"].astype(str), _set_key(mine["task_set"])]))
+    wanted = pd.MultiIndex.from_arrays([rows["rung"].astype(str), _set_key(rows["task_set"])])
+    low = pd.to_numeric(found[CORRECTED_LOW].reindex(wanted), errors="coerce").to_numpy(dtype="float64")
+    high = pd.to_numeric(found[CORRECTED_HIGH].reindex(wanted), errors="coerce").to_numpy(dtype="float64")
+    people = (np.isfinite(pd.to_numeric(table[INTERVAL_COLUMNS[0]], errors="coerce").to_numpy(dtype="float64"))
+              & np.isfinite(pd.to_numeric(table[INTERVAL_COLUMNS[1]], errors="coerce").to_numpy(dtype="float64")))
+    beside = people & np.isfinite(low) & np.isfinite(high)
+    if not beside.any():
+        return table
+    low, high = np.where(beside, low, np.nan), np.where(beside, high, np.nan)
+    out = table.copy()
+    at = list(out.columns).index(INTERVAL_COLUMNS[1]) + 1
+    out.insert(at, ACROSS_PARTS_COLUMNS[0], low)
+    out.insert(at + 1, ACROSS_PARTS_COLUMNS[1], high)
+    return out
+
+
+def _set_key(task_set: pd.Series) -> pd.Series:
+    """The set scored on as a join key: an empty set (scored over held-out parts) as ``""``, so it matches itself."""
+    return task_set.astype(object).where(task_set.notna(), "").astype(str).reset_index(drop=True)
+
+
+def has_across_parts(tables: t.Iterable[pd.DataFrame]) -> bool:
+    """Whether any results table shown holds the interval across the parts (:func:`with_across_parts`), so the page
+    says what it is. **Pure.**"""
+    return any(c in table.columns and table[c].notna().any() for table in tables for c in ACROSS_PARTS_COLUMNS)
 
 
 def several_labels_words(record: t.Mapping[str, t.Any]) -> str | None:
@@ -1604,16 +1871,78 @@ def held_out_words(rows: pd.DataFrame) -> str:
 
 def roc_words(level: t.Any, rows: pd.DataFrame) -> str:
     """The ROC curve's caption: how well the scores rank the scored units (:func:`level_plural`), where it is read
-    (:func:`held_out_words`)."""
+    (:func:`held_out_words`), and how its area relates to the table's AUROC.
+
+    On the evaluation set the curve and the table read the same scores, so the area is the table's AUROC. Under
+    ``nested_cv`` (rows with no task set) the curve pools every held-out part's scores, while the table's AUROC is the
+    mean of each part's own, so the two may differ.
+    """
+    area = ("the area under it is the AUROC above" if rows[splits.TASK_SET_COLUMN].notna().any() else
+            "the area under it is that of the held-out parts' scores pooled together, which may differ from the "
+            "AUROC above, the mean of each part's own")
     return (f"How well the scores rank {level_plural(level)}, on {held_out_words(rows)}: the higher the curve above "
-            "the diagonal (a guess), the better; the area under it is the AUROC above.")
+            f"the diagonal (a guess), the better; {area}.")
 
 
-def calibration_words(level: t.Any) -> str:
-    """The calibration curve's caption: what it shows, and that the scored units (:func:`level_plural`) are put in
-    bins of equal size (:data:`CALIBRATION_STRATEGY`)."""
-    return ("Whether the predicted probabilities come true as often as they say: on the diagonal, a predicted 30 % "
-            f"happens 30 % of the time. {level_plural(level).capitalize()} are put in bins of equal size.")
+def task_representative(record: t.Mapping[str, t.Any]) -> t.Any:
+    """The task's ``representative``, Study design ⑥'s answer, as the record's spec holds it: ``None``, ``"all"`` or a
+    marked part (``split_use.recruitment_of`` says it as the answer). **Pure.**"""
+    return ((record.get("spec") or {}).get("task_spec") or {}).get("representative")
+
+
+def calibration_words(level: t.Any, representative: t.Any = None) -> str:
+    """The calibration curve's caption: what it shows, that the scored units (:func:`level_plural`) are put in bins of
+    equal size (:data:`CALIBRATION_STRATEGY`), and, where a marked part was drawn from the population, that it is
+    drawn on that part alone (``analysis.experiment.prevalence_rows``, the people the Brier score is read on)."""
+    words = ("Whether the predicted probabilities come true as often as they say: on the diagonal, a predicted 30 % "
+             f"happens 30 % of the time. {level_plural(level).capitalize()} are put in bins of equal size.")
+    choice, column, values = split_use.recruitment_of(representative)
+    if choice == "column":
+        words += (f" Drawn on those marked {_and_list([str(v) for v in values])} in `{column}`, the people drawn from "
+                  "the population, since how often a probability comes true depends on how common the group is.")
+    return words
+
+
+#: Said in place of the calibration curve where it is not drawn (``analysis.experiment.prevalence_rows`` gives no
+#: rows), by Study design ⑥'s answer (``split_use.recruitment_of``): under the first, as the scores that depend on how
+#: common each group is are not reported (``models_view.chosen_numbers_words``); under a marked part, where no one
+#: scored is in it. ``{group}`` is the group a high probability points to; ``{marked}`` the marked part.
+CALIBRATION_NOT_DRAWN: dict[str, str] = {
+    "none": ("**No calibration curve**: this study chose how many people to recruit in each group, so the share of "
+             "{group} among the people evaluated is not their share in a clinic or the population, and how often a "
+             "predicted probability comes true changes with that share even when the model does not. So it is not "
+             "drawn, as the Brier score is not reported."),
+    "column": ("**No calibration curve**: it is drawn only on the people drawn from the population, those marked "
+               "{marked}, and none of the people scored here is."),
+}
+
+
+#: Said in place of the calibration curve under a vote (:data:`VOTE_AGGREGATIONS`): a scored unit's value is its share
+#: of windows voting for the group, not a probability, as the Brier score and the log loss are refused for it.
+#: ``{group}`` is the group the windows vote for; ``{unit}`` the scored unit.
+VOTE_CALIBRATION_NOT_DRAWN: str = (
+    "**No calibration curve**: these models decide by a vote of the windows, so a {unit}'s score is its share of "
+    "windows voting for {group}, not a probability, and there is no forecast whose coming true to check. So it is not "
+    "drawn, as the Brier score is not reported under a vote.")
+
+
+def vote_calibration_words(record: t.Mapping[str, t.Any], positive: str | None) -> str | None:
+    """Why no calibration curve is drawn under a vote (:data:`VOTE_CALIBRATION_NOT_DRAWN`); ``None`` under every other
+    aggregation, where the curve's other conditions decide (:func:`calibration_not_drawn_words`). **Pure.**"""
+    if _units_aggregation(record) not in VOTE_AGGREGATIONS:
+        return None
+    level = ((record.get("spec") or {}).get("task_spec") or {}).get("level")
+    return VOTE_CALIBRATION_NOT_DRAWN.format(group=f"*{positive}*" if positive else "the group",
+                                             unit=level_noun(level))
+
+
+def calibration_not_drawn_words(representative: t.Any, positive: str | None) -> str:
+    """Why no calibration curve is drawn (:data:`CALIBRATION_NOT_DRAWN`), by the task's ``representative``. **Pure.**"""
+    choice, column, values = split_use.recruitment_of(representative)
+    if choice == "column":
+        return CALIBRATION_NOT_DRAWN["column"].format(
+            marked=f"{_and_list([str(v) for v in values])} in `{column}`")
+    return CALIBRATION_NOT_DRAWN["none"].format(group=f"*{positive}*" if positive else "the group")
 
 
 def point_words(level: t.Any) -> str:
@@ -1669,7 +1998,8 @@ def _sort_key(value: t.Any) -> tuple[int, t.Any]:
     return (0, value) if isinstance(value, (int, float)) and not isinstance(value, bool) else (1, str(value))
 
 
-def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | None = None) -> list[str]:
+def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | None = None,
+                 rule: str | None = None) -> list[str]:
     """For each model that tried several settings, what it tried and which won, in a sentence. **Pure.**
 
     Read from the record's ``runs`` (each round's ``trials``, their ``params`` the searched settings alone, and its
@@ -1678,12 +2008,15 @@ def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | 
     that round's inner folds, as the choice read it, and the next best is the best other setting's; which way is
     better is the choice's own (the chosen setting's score is the best of its round). Where the rounds chose
     differently, each choice is said with its rounds; the kept model's, trained on everyone, is said where the record
-    holds it. A model with one setting tried is not said.
+    holds it. A model with one setting tried is not said. ``rule`` is a sentence saying how the settings
+    were chosen where the best value of the measure alone did not decide (a novelty experiment's): the winner is then
+    said to have won, not to have scored best, without the scores, and the rule follows.
     """
     import json
 
     names = names or {}
-    metric = metric_name(selection_metric(record) or "", markdown=True) if selection_metric(record) else None
+    metric = metric_name(selection_metric(record), markdown=True) if rule is None and selection_metric(record) else None
+    won = "scored best" if rule is None else "won"
     out: list[str] = []
     for rung, entries in (record.get("runs") or {}).items():
         rounds, final = [], None
@@ -1753,7 +2086,7 @@ def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | 
                 average = " on average" if n > 1 else ""
                 numbers = (f" ({metric} {sum(g[0] for g in gaps) / n:.2f}{average}, the next best "
                            f"{sum(g[1] for g in gaps) / n:.2f})")
-            text = (f"{model} tried {tried}; {winner} scored best in {_rounds_list(outers)}{numbers}{unscored}.")
+            text = (f"{model} tried {tried}; {winner} {won} in {_rounds_list(outers)}{numbers}{unscored}.")
         elif len(by) == 1:
             (winner, _), = by.items()
             where = "in every round" if n > 1 else ""
@@ -1763,7 +2096,7 @@ def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | 
                 mean_next = sum(g[1] for g in gaps) / n
                 average = " on average" if n > 1 else ""
                 numbers = f" ({metric} {mean_top:.2f}{average}, the next best {mean_next:.2f})"
-            text = (f"{model} tried {tried}; {winner} scored best{(' ' + where) if where else ''}{numbers}, so the "
+            text = (f"{model} tried {tried}; {winner} {won}{(' ' + where) if where else ''}{numbers}, so the "
                     f"results below use {winner}.")
         else:
             parts = []
@@ -1784,13 +2117,13 @@ def search_words(record: t.Mapping[str, t.Any], *, names: t.Mapping[str, str] | 
         if final is not None and final["chosen"] in final["trials"] and n > 1:
             text += (f" The kept model, trained on everyone, uses {said(final['trials'][final['chosen']]['params'])}, "
                      "chosen again on all the rounds' data.")
-        out.append(text)
+        out.append(text if rule is None else f"{text} {rule}")
     return out
 
 
 #: Said after a search's sentence where its best score was a tie (the record's ``chosen.tied_trials``): the search
 #: draws one of the tied settings with the model's seed (``models.search.choose``), so a rerun draws the same.
-TIE_WORDS: str = (" The best score was a tie between {k} settings, exactly equal; the one used was drawn at random "
+TIE_WORDS: str = (" The best score was a tie between {k} settings, equal up to rounding; the one used was drawn at random "
                   "with the model's seed, so a rerun draws the same.")
 TIE_ROUNDS_WORDS: str = (" In {rounds}, the best score was a tie between settings, settled by a draw with the model's "
                          "seed, so a rerun draws the same.")
@@ -1859,8 +2192,8 @@ def _nested_kept(chosen: bool) -> str:
 
 
 _NESTED_KEPT_HOLDOUT: str = (
-    " Its setting was chosen on every model-selection fold at once, a steadier choice than each round's one fold, so "
-    "those results describe a noisier choice than this one's: cautious, never flattering.")
+    " Its setting was chosen on every model-selection fold at once, while each round chose on its one fold, so those "
+    "results measure a choice made on fewer people than this model's.")
 
 
 def kept_evaluation_words(kept: t.Mapping[str, t.Any], *, setting_chosen: bool) -> str | None:
@@ -1889,9 +2222,12 @@ def kept_evaluation_words(kept: t.Mapping[str, t.Any], *, setting_chosen: bool) 
 
 #: How a kept model makes one result from its windows (its decision rule's ``aggregation``, the experiment's
 #: ``level_aggregation.units``: ``analysis.aggregate``'s aggregators), as :func:`kept_words` says it after *by*; the
-#: same aggregators as Study design's *How results are made* (``study_design.UNITS_WORDS``).
+#: same aggregators as Study design's *How results are made* (``study_design.UNITS_WORDS``). ``{group}`` is the group
+#: a high score points to, as :func:`kept_words` names it; the vote's cut-off is said after, *deciding at* its value.
 AGGREGATION_WORDS: dict[str, str] = {
     "mean_probability": "the mean of its windows' probabilities",
+    "majority_vote": ("a vote of its windows, each window at or above the cut-off voting for {group} and the result "
+                      "being that group when at least half do"),
     "mean_value": "the mean of its windows' numbers",
 }
 
@@ -1907,7 +2243,9 @@ def kept_words(kept: t.Mapping[str, t.Any], *, positive: str | None = None) -> s
                  else f", deciding at "
                  f"{model_view.threshold_words(rule['threshold'], positive=positive, units=level_plural(rule.get('level')))}")
     aggregation = str(rule.get("aggregation") or "")
-    how = AGGREGATION_WORDS.get(aggregation) or f"the {aggregation} of its windows"
+    group = f"*{positive}*" if positive else model_view.HIGH_SCORE_GROUP
+    how = (AGGREGATION_WORDS[aggregation].format(group=group) if aggregation in AGGREGATION_WORDS
+           else f"the {aggregation} of its windows")
     return (f"Fitted as **{kept['learner']['model']}**, on the split `{provenance.get('split', {}).get('name')}`; "
             f"it scores one {level_noun(rule.get('level'))} by {how}{threshold}.")
 
@@ -2295,8 +2633,10 @@ CONTROL_NOT_COMPARED_WORDS: str = ("**{model}** is a permutation control, and is
                                    "labels, and the clusters are fitted without them, so its clusters would be its "
                                    "model's own over again.")
 
-#: Said of a category with fewer than ``split_use.FEW_PEOPLE`` people read (the split page's threshold; a warning
-#: only, hiding nothing).
+#: Said of a category with fewer than ``split_use.FEW_PEOPLE`` people read: the Study design page's number, RISE UP's
+#: own rule of thumb for drawing attention to a small group, not a published threshold. The words state the count and
+#: that a number read on so few is uncertain, never that 10 is a published limit. A warning only, hiding and refusing
+#: nothing.
 FEW_PEOPLE_WORDS: str = ("Category *{category}* has fewer than {few} people read ({where}), so any number read on it "
                          "is uncertain.")
 
@@ -2435,8 +2775,9 @@ def beside_tables(overlap: t.Mapping[str, t.Any], *, enrichment: bool = True) ->
 
 def few_people_words(readings: t.Sequence[t.Mapping[str, t.Any]], *, per_part: bool) -> list[str]:
     """For each category with fewer than ``split_use.FEW_PEOPLE`` people read in some reading (its ``class_mix``), one
-    warning: the fewest, and under nested cross-validation the parts where. **Pure.** A warning only: nothing is
-    hidden or refused."""
+    warning: the fewest, and under nested cross-validation the parts where. **Pure.** ``split_use.FEW_PEOPLE`` is
+    RISE UP's rule of thumb, not a published threshold (:data:`FEW_PEOPLE_WORDS`). A warning only: nothing is hidden
+    or refused."""
     few: dict[str, dict[t.Any, int]] = {}
     for reading in readings:
         for category, n in (reading["overlap"].get("class_mix") or {}).items():
@@ -2616,11 +2957,15 @@ PART_COLUMN: str = "part"
 POOLED_PART: str = "mean over the parts"
 
 
-def agreement_table(rows: pd.DataFrame, *, per_part: bool) -> pd.DataFrame:
+def agreement_table(rows: pd.DataFrame, *, per_part: bool, corrected: pd.DataFrame | None = None) -> pd.DataFrame:
     """AMI and ARI with their intervals, one row per model (and part), from ``experiments.results.agreement_rows``.
 
     Under ``nested_cv`` (``per_part``) every part has a row and the reading over every part is
-    named "mean over the parts"; read on one side, the part column is dropped.
+    named "mean over the parts"; read on one side, the part column is dropped. ``corrected``, where the tab
+    passes it (``experiments.results.corrected_intervals`` of the reading's scores by model and metric: Nadeau and
+    Bengio's corrected interval of each reading over every part, from the parts' own values), adds the interval
+    across the parts after each metric's interval, :data:`AGREEMENT_ACROSS_PARTS`, on the reading over every part
+    alone and only beside a people interval; a column with no such value is left out.
     """
     table = rows.pivot_table(index=["rung", "fold"], columns="metric", values="value", aggfunc="first", sort=False)
     spans = rows.assign(interval=[interval_words(lo, hi) for lo, hi in zip(rows["ci_low"], rows["ci_high"])])
@@ -2629,9 +2974,49 @@ def agreement_table(rows: pd.DataFrame, *, per_part: bool) -> pd.DataFrame:
     people = rows.groupby(["rung", "fold"], sort=False)["n_participants"].first()
     out = pd.DataFrame({"AMI": table.get("ami"), "AMI interval": spans.get("ami"), "ARI": table.get("ari"),
                         "ARI interval": spans.get("ari"), "people read": people}).reset_index()
+    if corrected is not None and per_part:
+        out = _agreement_across_parts(out, rows, corrected)
     out = out.rename(columns={"rung": "model", "fold": PART_COLUMN})
     if not per_part:
         return out.drop(columns=[PART_COLUMN])
     pooled = set(rows.loc[rows["pooled"].to_numpy(dtype=bool), "fold"].astype(str))
     out[PART_COLUMN] = [(POOLED_PART if str(p) in pooled else p) for p in out[PART_COLUMN]]
+    return out
+
+
+#: :func:`agreement_table`'s interval across the parts of each metric, after its interval.
+AGREEMENT_ACROSS_PARTS: dict[str, str] = {"ami": "AMI across the parts", "ari": "ARI across the parts"}
+
+#: Said under an agreement table holding :data:`AGREEMENT_ACROSS_PARTS` (:func:`agreement_across_parts_words`): what
+#: each of the two intervals of the reading over every part counts, in the words the found tables' caption uses
+#: (:data:`_NARROW_WORDS`, :data:`_ACROSS_PARTS_WORDS`).
+AGREEMENT_ACROSS_PARTS_WORDS: str = (f"On the *{POOLED_PART}* row, AMI and ARI each have two intervals, the first over "
+                                     f"re-drawn people.{_NARROW_WORDS}{_ACROSS_PARTS_WORDS}")
+
+
+def agreement_across_parts_words(table: pd.DataFrame) -> str | None:
+    """:data:`AGREEMENT_ACROSS_PARTS_WORDS` where an agreement table (:func:`agreement_table`, or
+    :func:`comparison_table` of one) holds an interval across the parts; ``None`` otherwise. **Pure.**"""
+    return AGREEMENT_ACROSS_PARTS_WORDS if any(c in table.columns for c in AGREEMENT_ACROSS_PARTS.values()) else None
+
+
+def _agreement_across_parts(out: pd.DataFrame, rows: pd.DataFrame, corrected: pd.DataFrame) -> pd.DataFrame:
+    """``out`` (one row per model and part, before renaming) with :data:`AGREEMENT_ACROSS_PARTS` after each metric's
+    interval: ``corrected``'s interval of the model's metric on the pooled row, where that row has a people interval
+    and both ends are finite; empty elsewhere, and the column left out where it holds nothing."""
+    pooled = set(rows.loc[rows["pooled"].to_numpy(dtype=bool), "fold"].astype(str))
+    found = corrected.set_index([corrected["rung"].astype(str), corrected["metric"].astype(str)])
+    for metric, column in AGREEMENT_ACROSS_PARTS.items():
+        heading = f"{metric.upper()} interval"
+        if heading not in out.columns:
+            continue
+        words = []
+        for rung, fold, people in zip(out["rung"].astype(str), out["fold"].astype(str), out[heading]):
+            low = high = float("nan")
+            if fold in pooled and isinstance(people, str) and people and (rung, metric) in found.index:
+                low, high = (float(found.loc[(rung, metric), CORRECTED_LOW]),
+                             float(found.loc[(rung, metric), CORRECTED_HIGH]))
+            words.append(interval_words(low, high) if np.isfinite(low) and np.isfinite(high) else "")
+        if any(words):
+            out.insert(list(out.columns).index(heading) + 1, column, words)
     return out

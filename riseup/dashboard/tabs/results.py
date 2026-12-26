@@ -7,7 +7,9 @@ question, **Models** chooses and fits the models that answer it, and **Results**
 from ``riseup.analysis``: the task view and the experiments on a task
 (``analysis.leaderboard.task_view``, ``experiments_view``), the overall choice and the
 permutation controls' readings (the experiment record), leaderboard (b)'s headline
-(``analysis.leaderboard.headline``), the curves (``analysis.curves``) over a rung's
+(``analysis.leaderboard.headline``) and, where a model's scores are the mean over held-out parts, the
+corrected interval of each beside the people interval (``riseup.experiments.results.corrected_intervals``,
+computed from the parts' rows when the record is read), the curves (``analysis.curves``) over a rung's
 scored rows (rebuilt from its rounds by ``riseup.experiments.readers``), and each kept
 model's record of purpose (``kept.json``). Every figure is drawn by ``viz.render`` from a
 frame and can be saved through ``viz.figures`` (``figures/analyse/``, the folder's name kept
@@ -27,17 +29,17 @@ and beside them the people holding more than one label, as the record counts the
 instead (``results_clusters``): their sizes, how well they separate, and their overlap with any
 label file on the dataset.
 
-**What a kept model relies on is not on the page in this version** (:data:`OFFERS_EXPLANATIONS`):
-an explanation is made with ``riseup.run.explain``, and the pane that draws and makes them,
-``results_explain`` (**Explain this model**), stays built and tested, switched off, until it returns
-as a tab of its own.
+**What a kept model relies on is the Explain tab's** (``tabs/explain``): under each kept model a
+line says so, with a button to it, where that tab explains it; where it does not (a readout of
+frozen foundation models, a novelty experiment's detector), the line says why instead
+(``viz.views.explain.not_explained_words``, the rule the Explain tab refuses on). Where the app does
+not show that tab (``viz.views.model.explain_shown``), neither line is drawn.
 
 **A readout of frozen foundation models** is a row of the same tables:
 which rungs are readouts, with their models' names and the people each gave no score, is
 ``riseup.experiments.results.readouts``' answer from the record (never a rung's name), and its
-words are ``riseup.viz.views.readouts``': its name wherever a model is named, the people it gave no
-score under the results (and under it in detail), and, where explanations are offered, why what
-it relies on is not.
+words are ``riseup.viz.views.readouts``': its name wherever a model is named, and the people it gave no
+score under the results (and under it in detail).
 
 Its words and layouts are ``riseup.viz.views.results``; what needs ``models`` or ``analysis``
 to say is ``riseup.experiments.results``.
@@ -61,23 +63,17 @@ from riseup.dashboard import state
 from riseup.dashboard import style
 from riseup.experiments import readers
 from riseup.experiments import results as experiment_results
+from riseup.models import schema as models_schema
 from riseup.preprocessing.io import paths
 from riseup.viz import figures
 from riseup.viz.render import mpl
 from riseup.viz.views import experiment_files as files_view
+from riseup.viz.views import explain as explain_view
 from riseup.viz.views import model as model_view
 from riseup.viz.views import readouts as readouts_view
 from riseup.viz.views import results as results_view
 
 _KEY = "riseup.results"
-
-#: Whether a kept model's explanations (``results_explain``: those on the dataset, drawn, and **Explain this
-#: model**) are offered under it. Off in this version: a model kept under nested cross-validation was fitted on
-#: everyone, so most of whom the pane offers to explain it on is in sample or refused, and its choices are being
-#: reworked. Explanations are made with ``riseup.run.explain`` meanwhile, and return to the dashboard as a tab of
-#: their own. The pane's tests switch it on.
-OFFERS_EXPLANATIONS: bool = False
-
 
 def _k(name: str, root: str) -> str:
     return f"{_KEY}.{name}.{root}"
@@ -164,6 +160,17 @@ def _across_detectors(record: dict | None) -> str | None:
     return ACROSS_DETECTORS
 
 
+def _choice_rule(record: dict) -> str | None:
+    """The rule a novelty record's settings were chosen by, said beside its trials, among which the chosen one's
+    improvement need not be the largest (``experiments.novelty.CHOICE_WORDS``); ``None`` for any other record, whose
+    choice is the best score."""
+    if not readers.is_novelty(record):
+        return None
+    from riseup.experiments.novelty import CHOICE_WORDS
+
+    return CHOICE_WORDS
+
+
 def _task_names(records: dict[str, dict]) -> dict[tuple[str, str], str]:
     """The readouts among the rows of every model tried, by ``(analysis_id, rung)``: each experiment's record says
     what its rungs read (``experiments.results.readouts``)."""
@@ -200,6 +207,11 @@ def _render_found(root: str, filesystem, analysis_id: str, experiment: results_i
     names = readouts_view.names(readouts)
     clustering = readers.is_clustering(record)
     reported_all = list(experiment_results.reported(record, results))
+    # Over held-out parts, the corrected interval of every pooled row, computed from the parts' rows the results hold.
+    corrected = (experiment_results.corrected_intervals(
+        results, by=list(results_view.ACROSS_PARTS_KEY), round_column="fold", pooled=models_schema.FOLD_ALL,
+        alpha=experiment_results.record_level(record))
+        if results_view.shows_across_parts(record) else None)
     # Each reported metric's table as shown, worked out first: what the captions above them say depends on it.
     shown = []
     for reported in reported_all:
@@ -207,7 +219,10 @@ def _render_found(root: str, filesystem, analysis_id: str, experiment: results_i
         table, where = (results_view.one_set(results_view.headline_table(
             rows, reported.metric, names=names, greater_is_better=reported.greater_is_better))
             if len(rows) else (None, None))
-        shown.append((reported, rows, None if table is None else results_view.without_empty_intervals(table), where))
+        if table is not None:
+            table = results_view.with_across_parts(results_view.without_empty_intervals(table), rows, corrected,
+                                                   metric=reported.metric, on_everyone=reported.on_everyone)
+        shown.append((reported, rows, table, where))
     tables = [table for _, _, table, _ in shown if table is not None]
     intervals = results_view.has_intervals(tables)
     baseline = any(results_view.baseline_rows(rows).any() for _, rows, table, _ in shown if table is not None)
@@ -224,11 +239,12 @@ def _render_found(root: str, filesystem, analysis_id: str, experiment: results_i
             st.markdown(procedure)
         for line in results_view.choice_says(choice, names=names):
             st.caption(line)
-    for line in results_view.search_words(record, names=names):
+    for line in results_view.search_words(record, names=names, rule=_choice_rule(record)):
         st.markdown(line)
     if choice:
         st.caption(model_view.GLOSSARY["model selection"])
-    st.caption(results_view.found_caption(record, clustering=clustering, intervals=intervals, baseline=baseline))
+    st.caption(results_view.found_caption(record, clustering=clustering, intervals=intervals, baseline=baseline,
+                                          across_parts=results_view.has_across_parts(tables)))
     if intervals:
         st.caption(model_view.GLOSSARY["interval"])
     cutoff = results_view.cutoff_words(record)
@@ -345,12 +361,8 @@ def _render_detail(root: str, filesystem, analysis_id: str, experiment: results_
         else:
             _render_classes(root, analysis_id, rung, mine, record)
     kept = cache.kept_records(root, analysis_id, filesystem).get(rung)
-    _render_kept(kept, record, rung)
-    if kept is not None and OFFERS_EXPLANATIONS:
-        from riseup.dashboard.tabs import results_explain
-
-        results_explain.render(root, filesystem, analysis_id, rung, kept,
-                               not_offered=None if readout is None else readouts_view.explain_words(readout))
+    _render_kept(kept, record, rung, not_explained=explain_view.not_explained_words(
+        readout, later_version=readers.is_novelty(record) or readers.is_clustering(record)))
 
 
 def _provenance(root: str, analysis_id: str, rung: str, figure: str, **inputs) -> dict:
@@ -377,15 +389,24 @@ def _render_classes(root: str, analysis_id: str, rung: str, rows: pd.DataFrame, 
         return
     with right:
         st.markdown("**Calibration**")
-        st.caption(results_view.calibration_words(level))
+        representative = results_view.task_representative(record)
+        voted = results_view.vote_calibration_words(record, positive)
+        if voted:
+            st.caption(voted)
+            return
+        st.caption(results_view.calibration_words(level, representative))
         if not experiment_results.calibration_applies(rows):
             st.caption("This model gives scores, not probabilities, so it has no calibration to draw.")
+            return
+        if analysis_experiment.prevalence_rows(rows, representative) is None:
+            st.caption(results_view.calibration_not_drawn_words(representative, positive))
             return
         low, high = results_view.CALIBRATION_BIN_RANGE
         bins = st.slider("Bins", min_value=low, max_value=high, value=results_view.CALIBRATION_BINS,
                          key=_k(f"bins.{analysis_id}.{rung}", root))
         strategy = results_view.CALIBRATION_STRATEGY
-        calibration = curves.calibration_curve(rows, positive_class=positive, n_bins=bins, strategy=strategy)
+        calibration = curves.calibration_curve(rows, positive_class=positive, representative=representative,
+                                               n_bins=bins, strategy=strategy)
         fig = mpl.calibration_figure(calibration, title=f"{rung}: calibration",
                                      units=results_view.level_plural(level))
         st.pyplot(fig)
@@ -430,7 +451,11 @@ def _render_files(root: str, filesystem, analysis_id: str) -> None:
             st.dataframe(files_view.trainings_table(found), hide_index=True, width="stretch")
 
 
-def _render_kept(kept: dict | None, record: dict, rung: str) -> None:
+def _render_kept(kept: dict | None, record: dict, rung: str, *, not_explained: str | None) -> None:
+    """The kept model's record of purpose, and where what it relies on is read: the Explain tab, with a button to
+    it, only where that tab explains it (``not_explained`` is ``viz.views.explain.not_explained_words``, the rule the
+    Explain tab refuses on); otherwise why it is not explained. Neither where the app does not show that tab
+    (``viz.views.model.explain_shown``)."""
     st.markdown("**The kept model**")
     if kept is None:
         st.caption("The experiment kept no trained copy of this model.")
@@ -442,6 +467,13 @@ def _render_kept(kept: dict | None, record: dict, rung: str) -> None:
         st.caption(evaluation)
     with st.expander("Its record of purpose (kept.json)"):
         st.code(json.dumps(kept, indent=2, default=str), language="json")
+    if not model_view.explain_shown():
+        return
+    if not_explained:
+        st.caption(not_explained)
+        return
+    st.caption("What this model relies on is on the **Explain** tab.")
+    navigation.go_to(navigation.EXPLAIN, where=f"results_kept_{rung}")
 
 
 __all__ = ["render"]

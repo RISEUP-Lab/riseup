@@ -37,6 +37,10 @@ and skdh's activity endpoints compare ``N wear hours`` with
 ``min_wear_time``. Counting clock hours that are each half worn instead
 would make a day worn for 30 minutes of every hour -- 12 h of wear -- a valid
 day. At 3600 s an hour holds one epoch, so the two counts coincide.
+``min_valid_hours_per_day`` must be a whole number from 1 to 24
+(:func:`check_min_valid_hours_per_day`): a day with no epochs keeps its row
+(below) with no wear, and at 0 it would count as valid; above 24 no day
+could be; and the table records it as a whole number.
 
 Both thresholds are recorded on every row of the canonical table, beside
 ``wear_minutes``, which is the same worn-epoch count in minutes: under the
@@ -108,11 +112,15 @@ source with partial coverage would need a minimum-evidence rule, and adding
 one is an undecided scientific question, not a defaulted parameter.
 """
 
+import numbers
+import warnings
+
 import numpy as np
 import pandas as pd
 
 from riseup.preprocessing import schema, timebase
 from riseup.preprocessing.schema import DAILY_COLUMNS, DAILY_DTYPES
+from riseup.preprocessing.tables.epochs import check_min_valid_fraction
 from riseup.preprocessing.tables.reduce import single_or_none
 
 #: An hour counts as valid when at least this fraction of its epochs are worn.
@@ -188,6 +196,68 @@ DAILY_VALIDITY_DTYPES: dict[str, str] = {
 HOURS_PER_DAY: int = 24
 
 
+def check_min_valid_hours_per_day(min_valid_hours_per_day: float) -> None:
+    """Refuse a minimum of hours of wear for a valid day that is not a whole number from 1 to 24.
+
+    The one definition of the rule, called before any work by every function
+    that takes the minimum (:func:`build_daily_table`,
+    :func:`compute_daily_validity`, :func:`daily_validity`, the classical
+    sweep, ``sensors_extraction.extract_canonical_tables``) and by the
+    commands' parser. Three reasons:
+
+    - a day with no wear at all has 0 hours of it, so at a minimum of 0 or
+      below it would count as a valid day, and the ``daily`` table keeps a row
+      with no wear for every day between two sessions;
+    - a day has :data:`HOURS_PER_DAY` hours, so above that no day could be valid;
+    - the ``daily`` table records the minimum on every row as a whole number of
+      hours, so a fraction would be applied as one value and recorded as
+      another, and a row's verdict could not be derived again from it. A float
+      with no fraction (``16.0``) is accepted, and so is a NumPy number.
+
+    A value that is not a real number (a string, ``pd.NA``, ``None``) is
+    refused as such, and so is ``True`` or ``False``, which Python would
+    otherwise count as 1 or 0 hours.
+
+    Parameters
+    ----------
+    min_valid_hours_per_day : float
+        The hours of wear time a valid day needs.
+
+    Raises
+    ------
+    TypeError
+        ``min_valid_hours_per_day`` is not a real number, or is a bool.
+    ValueError
+        ``min_valid_hours_per_day`` is 0 or below, or not a number that
+        compares above 0 (NaN); above 24; or not a whole number. The message
+        names the setting and the value.
+    """
+    hours = min_valid_hours_per_day
+    if isinstance(hours, bool) or not isinstance(hours, numbers.Real):
+        raise TypeError(
+            f"min_valid_hours_per_day must be a number of hours, got {hours!r} ({type(hours).__name__}): give a "
+            f"whole number from 1 to {HOURS_PER_DAY}"
+        )
+    # A number as it reads, so a NumPy one is not shown as `np.float64(16.5)`.
+    shown = str(hours)
+    # `not x > 0` rather than `x <= 0`, so NaN is refused too.
+    if not hours > 0:
+        raise ValueError(
+            f"min_valid_hours_per_day must be above 0 hours, got {shown}: at 0 or "
+            "below, a day with no wear at all would count as a valid day"
+        )
+    if hours > HOURS_PER_DAY:
+        raise ValueError(
+            f"min_valid_hours_per_day must be at most {HOURS_PER_DAY} hours, got {shown}: "
+            f"a day has {HOURS_PER_DAY}, so no day could be valid"
+        )
+    if hours != int(hours):
+        raise ValueError(
+            f"min_valid_hours_per_day must be a whole number of hours, got {shown}: the "
+            "daily table records it as one on every row"
+        )
+
+
 def validate_single_subject(epochs: pd.DataFrame) -> None:
     """Assert an epoch table holds exactly one subject, resolution and source.
 
@@ -201,6 +271,66 @@ def validate_single_subject(epochs: pd.DataFrame) -> None:
             raise ValueError(
                 f"epochs must contain a single {column}, got {sorted(epochs[column].unique())}"
             )
+
+
+def warn_signal_column_deprecated(signal_column: str | None, *, function: str) -> None:
+    """Warn, pointed at the caller's caller, that ``signal_column`` was given: it changes nothing.
+
+    The one message for the deprecated parameter of :func:`build_daily_table`,
+    :func:`compute_daily_validity` and
+    ``sensors_extraction.extract_canonical_tables``. The canonical ``daily``
+    table reads wear from ``wear_flag`` alone (the pinned ``"flag"`` rule), so
+    no column of it depends on a signal. A ``FutureWarning``, as scikit-learn
+    deprecates a parameter, so that a user sees it; ``None`` warns of nothing.
+
+    Parameters
+    ----------
+    signal_column : str or None
+        What the caller passed.
+    function : str
+        The public function that was given it, as the message names it.
+    """
+    if signal_column is None:
+        return
+    warnings.warn(
+        f"{function}: signal_column is deprecated and has no effect (got {signal_column!r}): the daily table "
+        "reads wear from wear_flag alone, so no column of it depends on a signal. Stop passing it; it will be "
+        "removed in a later release.",
+        FutureWarning,
+        # 1 is this function, 2 the public function, 3 its caller.
+        stacklevel=3,
+    )
+
+
+def check_daily_input(epochs: pd.DataFrame) -> None:
+    """Refuse one participant's epochs whose times carry a time zone or repeat.
+
+    Run by :func:`build_daily_table` and :func:`compute_daily_validity` before
+    any work, on a table with rows. Each check is a rule the epochs gate holds
+    (``schema.assert_canonical_epochs``), applied to the frame these functions
+    take, which may lack the gate's other columns (``session_id`` among
+    them): a day is read from local clock times (``timebase.check_naive_times``),
+    and a ``timestamp`` given twice would count each copy (the gate's
+    uniqueness on ``participant_id`` and ``timestamp``, which within one
+    participant is uniqueness on ``timestamp``). The message for a repeat is
+    this function's own, since it names the time where the gate names the key.
+
+    Raises
+    ------
+    ValueError
+        ``timestamp`` carries a time zone, or a ``timestamp`` appears more than
+        once; the message counts the rows that repeat an earlier time and names
+        the first such time.
+    """
+    timebase.check_naive_times(epochs["timestamp"], name="the 'timestamp' column")
+    repeated = epochs["timestamp"].duplicated()
+    if repeated.any():
+        first = epochs["timestamp"][repeated].iloc[0]
+        raise ValueError(
+            f"the 'timestamp' column repeats a time: {int(repeated.sum())} row(s) give a time an earlier row "
+            f"already gives, the first {first}. A canonical epochs table holds one row per epoch, and a copy "
+            "would be counted twice; keep one row for each time first"
+        )
 
 
 def complete_day_range(
@@ -347,7 +477,7 @@ def effective_wear(
 def _effective_wear(
     epochs: pd.DataFrame,
     in_range: pd.DataFrame,
-    signal_column: str,
+    signal_column: str | None,
     wear_rule: str,
 ) -> pd.Series:
     """This subject's per-epoch wear under ``wear_rule``, as a nullable boolean (:func:`effective_wear`).
@@ -365,7 +495,8 @@ def _effective_wear(
     in_range : pd.DataFrame
         The rows inside ``dates``, which is what the returned series indexes.
     signal_column, wear_rule
-        As :func:`hourly_summary`.
+        As :func:`hourly_summary`, which refuses ``None`` under a rule that
+        reads the signal.
     """
     wear = in_range["wear_flag"].astype("boolean")
     if wear_rule == "flag":
@@ -379,7 +510,7 @@ def _effective_wear(
 def hourly_summary(
     epochs: pd.DataFrame,
     dates: pd.DatetimeIndex,
-    signal_column: str,
+    signal_column: str | None,
     min_wear_fraction_per_hour: float,
     *,
     wear_rule: str,
@@ -403,9 +534,13 @@ def hourly_summary(
         One subject's canonical epoch table.
     dates : pd.DatetimeIndex
         The calendar days to summarise, one row per hour of each.
-    signal_column : str
+    signal_column : str or None
         The epoch column averaged into ``signal_mean``. Under
-        ``wear_rule="flag_or_signal"`` it is also read as wear evidence.
+        ``wear_rule="flag_or_signal"`` it is also read as wear evidence, so
+        that rule needs one. ``None`` (under ``"flag"``) leaves
+        ``signal_mean`` and ``masked_signal_mean`` ``NaN`` on every row and
+        every other column as it is: the canonical ``daily`` table, which
+        reads neither, passes ``None``.
     min_wear_fraction_per_hour : float
         An hour is valid when this fraction of its *measured* epochs were worn.
     wear_rule : str
@@ -422,13 +557,19 @@ def hourly_summary(
     Raises
     ------
     ValueError
-        If ``wear_rule`` names no known rule.
+        If ``wear_rule`` names no known rule, or reads the signal and
+        ``signal_column`` is ``None``.
     """
     if wear_rule not in HOURLY_WEAR_RULES:
         raise ValueError(
             f"unknown wear_rule {wear_rule!r}; expected one of "
             f"{list(HOURLY_WEAR_RULES)}. There is deliberately no default: see "
             "tables/daily.HOURLY_WEAR_RULES."
+        )
+    if signal_column is None and wear_rule != "flag":
+        raise ValueError(
+            f"wear_rule {wear_rule!r} reads the signal as wear evidence, so it needs a signal_column; "
+            "only 'flag' can summarise hours without one"
         )
     columns = [
         "date",
@@ -480,7 +621,12 @@ def hourly_summary(
     # between versions, and the conservative reading is the one we want stated.
     worn_mask = in_range["_wear_effective"].fillna(False).astype(bool)
     worn = in_range[worn_mask]
-    signal_mean = worn.groupby(["date", "hour"])[signal_column].mean().reindex(full_index)
+    # Without a signal the two mean columns are NaN, as an hour with no worn epoch's are: nothing is averaged.
+    signal_mean = (
+        pd.Series(np.nan, index=full_index)
+        if signal_column is None
+        else worn.groupby(["date", "hour"])[signal_column].mean().reindex(full_index)
+    )
     n_worn_epochs = worn.groupby(["date", "hour"]).size().reindex(full_index, fill_value=0)
 
     hourly = pd.DataFrame(index=full_index)
@@ -525,7 +671,8 @@ def daily_validity(
     hourly : pd.DataFrame
         :func:`hourly_summary`'s output.
     min_valid_hours_per_day : int
-        Hours of wear time a valid day needs.
+        Hours of wear time a valid day needs; a whole number from 1 to 24
+        (:func:`check_min_valid_hours_per_day`).
     epoch_length_s : int
         The epochs' resolution, in seconds. Required: it is what turns a count
         of worn epochs into time.
@@ -535,7 +682,15 @@ def daily_validity(
     pd.DataFrame
         ``date``, ``n_valid_hours``, ``is_valid_day``, one row per date of
         ``hourly``.
+
+    Raises
+    ------
+    ValueError
+        ``min_valid_hours_per_day`` of 0 or below, above 24 or not whole,
+        checked first; or
+        ``epoch_length_s`` not a positive number of seconds.
     """
+    check_min_valid_hours_per_day(min_valid_hours_per_day)
     if hourly.empty:
         return pd.DataFrame(columns=DAILY_VALIDITY_COLUMNS)
     if int(epoch_length_s) <= 0:
@@ -552,7 +707,7 @@ def daily_validity(
 def compute_daily_validity(
     epochs: pd.DataFrame,
     *,
-    signal_column: str,
+    signal_column: str | None = None,
     min_wear_fraction_per_hour: float = DEFAULT_MIN_WEAR_FRACTION_PER_HOUR,
     min_valid_hours_per_day: int = DEFAULT_MIN_VALID_HOURS_PER_DAY,
 ) -> pd.DataFrame:
@@ -567,23 +722,20 @@ def compute_daily_validity(
     Parameters
     ----------
     epochs : pd.DataFrame
-        A single subject's canonical epoch-level table.
-    signal_column : str
-        Epoch column fed to ``hourly_summary``, e.g. ``"enmo"``. **Validated
-        against ``epochs``, but inert** -- see below.
-        🛑 **It cannot change this function's output**. Under the ``wear_rule="flag"`` this function pins
-        inline, ``_effective_wear`` returns ``wear_flag`` and never reads the
-        column; the only surviving consumer is ``hourly_summary``'s
-        ``signal_mean``/``masked_signal_mean``, which neither ``daily_validity``
-        nor :data:`~riseup.preprocessing.schema.DAILY_COLUMNS` carries. It stays
-        **required** so that a caller states which column it means, and so the
-        day a signal-reading wear rule is adopted here the parameter is already
-        in place -- a test pins the current inertness, and would fail loudly on
-        that day.
+        A single subject's canonical epoch-level table, with the columns
+        :func:`build_daily_table` needs.
+    signal_column : str, optional
+        Deprecated, and ignored: giving it warns (``FutureWarning``) and
+        changes nothing, as for :func:`build_daily_table`. Under the
+        ``wear_rule="flag"`` this function pins, wear is read from
+        ``wear_flag`` alone and no returned column depends on a signal.
     min_wear_fraction_per_hour : float
-        The worn share that makes an hour valid (``n_valid_hours``).
+        The worn share that makes an hour valid (``n_valid_hours``), from 0 to
+        1 (``tables.epochs.check_min_valid_fraction``).
     min_valid_hours_per_day : int
-        The hours of wear time that make a day valid (:func:`daily_validity`).
+        The hours of wear time that make a day valid (:func:`daily_validity`);
+        a whole number from 1 to 24, checked before anything else
+        (:func:`check_min_valid_hours_per_day`).
 
     Returns
     -------
@@ -592,15 +744,27 @@ def compute_daily_validity(
         range, including days with no epochs at all, minus a partial day at any
         edge of the recording. Empty (0 rows, correctly typed) if ``epochs`` is empty
         or spans fewer than one complete calendar day.
+
+    Raises
+    ------
+    ValueError
+        As :func:`build_daily_table`: a threshold out of its range, checked
+        first; more than one participant, epoch length or ``source``; a
+        ``timestamp`` with a time zone, or given twice (:func:`check_daily_input`).
+    TypeError
+        As :func:`build_daily_table`, before anything else: a threshold that is
+        not a number, or is ``True`` or ``False``.
     """
+    warn_signal_column_deprecated(signal_column, function="compute_daily_validity")
+    check_min_valid_hours_per_day(min_valid_hours_per_day)
+    check_min_valid_fraction(min_wear_fraction_per_hour, name="min_wear_fraction_per_hour")
     empty = pd.DataFrame(columns=DAILY_VALIDITY_COLUMNS).astype(DAILY_VALIDITY_DTYPES)
 
     if epochs.empty:
         return empty
 
-    if signal_column not in epochs.columns:
-        raise ValueError(f"signal_column {signal_column!r} not found in epochs columns")
     validate_single_subject(epochs)
+    check_daily_input(epochs)
 
     epoch_length_s = int(epochs["epoch_length_s"].iloc[0])
     epochs_sorted = epochs.sort_values("timestamp")
@@ -617,7 +781,7 @@ def compute_daily_validity(
     # parameter means the choice is visible in one place and a caller cannot
     # move it.
     hourly = hourly_summary(
-        epochs_sorted, dates, signal_column, min_wear_fraction_per_hour,
+        epochs_sorted, dates, None, min_wear_fraction_per_hour,
         wear_rule="flag",
     )
     daily = daily_validity(hourly, min_valid_hours_per_day, epoch_length_s=epoch_length_s)
@@ -627,75 +791,238 @@ def compute_daily_validity(
 def build_daily_table(
     epochs: pd.DataFrame,
     *,
-    signal_column: str,
+    signal_column: str | None = None,
     min_wear_fraction_per_hour: float = DEFAULT_MIN_WEAR_FRACTION_PER_HOUR,
     min_valid_hours_per_day: int = DEFAULT_MIN_VALID_HOURS_PER_DAY,
 ) -> pd.DataFrame:
-    """Build the canonical ``daily`` table from one subject's epoch table.
+    """Build one participant's ``daily`` table from their epoch table.
 
-    Everything derivable from epochs is derived; everything that is not is left
-    null rather than invented. Concretely, ``resting_hr`` has no epoch-level
-    source on any path and is always null here -- a vendor daily summary
-    supplies it, and a vendor adapter is where that belongs.
+    The ``daily`` table has one row per calendar day: how long the device was
+    worn, the day's steps, and whether the day holds enough wear to be
+    analysed (a *valid day*). The commands that build the canonical tables
+    write it for every participant. Call this function to see which days are
+    valid under other thresholds without building the tables again, or to make
+    the ``daily`` table of epochs you bring yourself. It takes one participant
+    at a time; the examples show how to loop over a study.
+
+    A day is valid when the device was worn for at least
+    ``min_valid_hours_per_day`` hours of it: 16 by default, the default of the
+    reference implementation GGIR, an open-source R package for processing
+    accelerometer recordings. Wear is read from the ``wear_flag`` of the
+    epochs (an *epoch* is the fixed slice of time, such as a minute or an
+    hour, that one row of the ``epochs`` table summarises).
 
     Parameters
     ----------
-    epochs : pd.DataFrame
-        A single subject's canonical epoch-level table.
-    signal_column : str
-        Epoch column fed to ``hourly_summary``, e.g. ``"enmo"`` for the
-        accelerometer path. **Validated against ``epochs``, but inert** -- see
-        below.
-        🛑 **It cannot change this function's output**. Under the ``wear_rule="flag"`` this function pins
-        inline, ``_effective_wear`` returns ``wear_flag`` and never reads the
-        column; the only surviving consumer is ``hourly_summary``'s
-        ``signal_mean``/``masked_signal_mean``, which neither ``daily_validity``
-        nor :data:`~riseup.preprocessing.schema.DAILY_COLUMNS` carries. It stays
-        **required** so that a caller states which column it means, and so the
-        day a signal-reading wear rule is adopted here the parameter is already
-        in place -- a test pins the current inertness, and would fail loudly on
-        that day.
-    min_wear_fraction_per_hour : float
-        The worn share that makes an hour valid (``n_valid_hours``). Recorded
-        on every output row.
-    min_valid_hours_per_day : int
-        The hours of wear time that make a day valid (:func:`daily_validity`).
-        Recorded on every output row.
+    epochs : pandas.DataFrame
+        One participant's ``epochs`` table, of one epoch length and one
+        ``source`` (the column that names each row's study and device). The
+        columns ``participant_id``, ``timestamp``, ``epoch_length_s``,
+        ``wear_flag`` and ``source`` are needed; ``steps`` and ``session_id``
+        are used when present. Two rules of the canonical schema are checked
+        before anything is computed, because breaking them would change the
+        result: each ``timestamp`` appears once, since a row given twice
+        would count twice, and the times carry no time zone, since a day is
+        read from the local clock time. The rest of the schema is not checked
+        here. To have a table you made yourself checked in full, pass it to
+        ``riseup.preprocessing.assert_canonical_epochs``, which asks for
+        every column of the canonical table.
+    signal_column : str, optional
+        Deprecated, and ignored: it has no effect, and will be removed in a
+        later release. Giving it shows a ``FutureWarning`` and changes
+        nothing, whatever column it names, because wear is read from
+        ``wear_flag`` alone. Leave it out.
+    min_wear_fraction_per_hour : float, default 0.5
+        The share of an hour's epochs that must be worn for the hour to count
+        in ``n_valid_hours``, from 0 to 1. The share is taken over the epochs
+        whose wear is known. It does not decide ``is_valid_day``.
+    min_valid_hours_per_day : int, default 16
+        The hours of wear that a day needs to be valid; a day with exactly
+        this much wear is valid. It must be a whole number from 1 to 24: a day
+        with no wear has 0 hours of it, so at 0 it would count as valid; above
+        24 no day could be valid; and the table records the value on every
+        row as a whole number. A float with no fraction, such as ``16.0``, is
+        accepted.
 
     Returns
     -------
-    pd.DataFrame
-        The canonical ``daily`` table -- passes
-        ``schema.assert_canonical_daily``. Empty (0 rows, correctly typed) if
-        ``epochs`` is empty or spans fewer than one complete calendar day.
+    pandas.DataFrame
+        The participant's canonical ``daily`` table, one row per day in date
+        order, with these columns:
+
+        - ``participant_id`` (string): as in ``epochs``.
+        - ``session_id`` (string): the session that the day's epochs share (a
+          *session* is one deployment of a device on a participant); ``<NA>``
+          where they come from more than one session or name none, and on a
+          day with no epoch.
+        - ``date`` (``datetime64[ns]``): the day, as its midnight.
+        - ``steps_total`` (float): the sum of ``steps`` over the day's epochs,
+          worn or not; missing where no epoch of the day reports steps.
+        - ``wear_minutes`` (float): the minutes worn, which is the number of
+          the day's epochs whose ``wear_flag`` is ``True`` times the epoch
+          length.
+        - ``resting_hr`` (float): always missing. This function computes no
+          resting heart rate.
+        - ``n_valid_hours`` (``Int64``): the clock hours of the day whose worn
+          share reaches ``min_wear_fraction_per_hour``.
+        - ``is_valid_day`` (bool): whether ``wear_minutes`` reaches
+          ``min_valid_hours_per_day`` hours.
+        - ``min_wear_fraction_per_hour`` (float) and
+          ``min_valid_hours_per_day`` (``Int64``): the two thresholds used,
+          repeated on every row.
+        - ``source`` (string): as in ``epochs``.
+
+        The table is empty when ``epochs`` is empty or holds no complete day.
+
+    Raises
+    ------
+    ValueError
+        Before anything else, even for an empty ``epochs``: if
+        ``min_valid_hours_per_day`` is 0 or below, above 24 or not a whole
+        number, or ``min_wear_fraction_per_hour`` is below 0 or above 1. Then,
+        before any day is computed: if ``epochs`` holds more than one
+        participant, epoch length or ``source``; if ``timestamp`` carries a
+        time zone (the canonical tables hold local times without one); or if
+        a ``timestamp`` appears more than once, with the number of rows that
+        repeat a time and the first time repeated.
+    TypeError
+        Before anything else, even for an empty ``epochs``: if
+        ``min_valid_hours_per_day`` is not a number (text, ``None`` or
+        ``pandas.NA``, say) or is ``True`` or ``False``, which Python would
+        count as 1 or 0 hours; or if ``min_wear_fraction_per_hour`` is not a
+        number, such as text or ``None``, or is ``True`` or ``False``
+        (``tables.epochs.check_min_valid_fraction``). The message names the
+        setting and the value.
+    KeyError
+        If ``epochs`` lacks one of the columns the function needs.
+
+    Warns
+    -----
+    FutureWarning
+        If ``signal_column`` is given: it has no effect and will be removed.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_canonical_tables``: reads the ``epochs`` and
+      ``daily`` tables that a dataset folder holds.
+    - ``riseup.preprocessing.wear_from_coverage``: sets ``wear_flag`` from the
+      minutes of valid data, for a consumer device.
+    - ``riseup.preprocessing.aggregate_epochs``: summarises epochs into longer
+      epochs instead of days.
+    - ``riseup.preprocessing.assert_canonical_epochs``: checks an ``epochs``
+      table against the canonical schema, which this function does not do.
+    - ``riseup.preprocessing.assert_canonical_daily``: checks a ``daily`` table
+      against the canonical schema.
 
     Notes
     -----
-    ``wear_minutes`` is the day's worn epochs times the epoch length, in
-    minutes: the wear time :func:`daily_validity` compares with
-    ``min_valid_hours_per_day``, so under the pinned ``"flag"`` rule
-    ``is_valid_day`` is exactly ``wear_minutes >= 60 * min_valid_hours_per_day``.
-    At 60 s it is the minutes the source showed worn. At a coarser resolution
-    the epoch is the unit of measurement: at 3600 s a day with 20 worn epochs
-    reports 1200 minutes, each worn hour counting 60 minutes however much of it
-    the source covered (that coverage is the ``epochs`` row's
-    ``n_valid_minutes``).
+    **Which days have a row.** Every calendar day from the first complete day
+    of the recording to the last. A day with no epoch at all is included: it
+    has no wear and is not valid. A day on which the recording starts or stops
+    part-way has no row, because its totals would describe only part of a
+    day: the first day has a row only if its first epoch starts at midnight,
+    and the last only if its last epoch ends at midnight. Where the data has
+    sessions, the recording starts and stops with each of them, so the days
+    on which a session begins and ends part-way have no row either. Two
+    sessions count as one recording when the second begins no later than the
+    first ends. The days between two sessions that are weeks apart therefore
+    all have rows, with no wear, so that an analysis over a run of days sees
+    the gap as days without data rather than as days that do not exist. None
+    of them is valid, which is why ``min_valid_hours_per_day`` must be at
+    least 1.
 
-    **Every wear-derived column here is a LOWER BOUND** where the source could
-    not determine wear -- see this module's "Undetermined wear" section.
-    ``wear_minutes``, ``n_valid_hours`` and ``is_valid_day`` all count only what
-    was *proven*, so ``is_valid_day = False`` reads as "not established as
-    valid", not "established as invalid". ``steps_total`` is unaffected: it is
-    summed over every epoch in range regardless of ``wear_flag``, which is what
-    lets a steps-based validity criterion be derived downstream.
+    **Wear that could not be determined.** An epoch whose ``wear_flag`` is
+    ``<NA>`` is never counted as worn, so ``wear_minutes``, ``n_valid_hours``
+    and ``is_valid_day`` state only what is known. For a participant whose
+    tracker has no heart-rate sensor, and whose wear is therefore
+    undetermined in every epoch, every day comes out with no wear and not
+    valid: read ``is_valid_day = False`` as "not shown to be valid".
+    ``steps_total`` does not depend on wear, so a rule of your own, such as a
+    minimum number of steps in the day, can be applied to the table
+    afterwards.
+
+    Such epochs are also left out of an hour's worn share: an hour with one
+    worn epoch and fifty-nine undetermined ones counts in ``n_valid_hours``.
+    It adds one epoch to ``wear_minutes``, so it cannot make a day valid.
+
+    **Hourly epochs.** Each worn hour counts as 60 minutes of
+    ``wear_minutes``, however many minutes of data the hour held (that number
+    is the ``n_valid_minutes`` of the ``epochs`` table).
+
+    Examples
+    --------
+    The examples use a demo dataset of four invented people, each wearing a
+    consumer tracker for about 24 weeks, with hourly epochs. Make it first, in
+    a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-longitudinal --kind longitudinal --participants 4
+    ```
+
+    One participant's days at the default thresholds:
+
+    >>> from riseup.preprocessing import build_daily_table, read_canonical_tables
+    >>> epochs = read_canonical_tables("riseup-demo-longitudinal", tables=["epochs"])["epochs"]
+    >>> person = epochs[epochs["participant_id"] == "demo-003"]
+    >>> daily = build_daily_table(person)
+    >>> daily.shape
+    (168, 11)
+    >>> shown = ["date", "steps_total", "wear_minutes", "n_valid_hours", "is_valid_day"]
+    >>> daily.loc[4:8, shown]
+            date  steps_total  wear_minutes  n_valid_hours  is_valid_day
+    4 2025-01-19       3654.0        1320.0             22          True
+    5 2025-01-20       4432.0         960.0             16          True
+    6 2025-01-21       6218.0        1440.0             24          True
+    7 2025-01-22          0.0           0.0              0         False
+    8 2025-01-23       3834.0        1380.0             23          True
+    >>> int(daily["is_valid_day"].sum())
+    119
+
+    20 January has exactly 16 hours of wear, so it is valid. Asking for 20
+    hours leaves it out, with two other days:
+
+    >>> strict = build_daily_table(person, min_valid_hours_per_day=20)
+    >>> int(strict["is_valid_day"].sum())
+    116
+
+    Every participant of the study, one at a time:
+
+    >>> import pandas as pd
+    >>> tables = [
+    ...     build_daily_table(p)
+    ...     for _, p in epochs.groupby("participant_id")
+    ... ]
+    >>> everyone = pd.concat(tables, ignore_index=True)
+    >>> everyone.groupby("participant_id")["is_valid_day"].sum()
+    participant_id
+    demo-001      0
+    demo-002    165
+    demo-003    119
+    demo-004      0
+    Name: is_valid_day, dtype: int64
+
+    ``demo-001`` and ``demo-004`` wear trackers with no heart-rate sensor, so
+    their wear is undetermined and no day is shown to be valid, although their
+    steps were counted:
+
+    >>> everyone.loc[everyone["participant_id"] == "demo-001", shown].head(3)
+            date  steps_total  wear_minutes  n_valid_hours  is_valid_day
+    0 2025-01-13      11360.0           0.0              0         False
+    1 2025-01-14       8903.0           0.0              0         False
+    2 2025-01-15       8852.0           0.0              0         False
     """
+    # `signal_column` reaches no output here: under the "flag" rule pinned below, wear is read from `wear_flag`
+    # alone, and the hourly summary is asked for no signal mean, which neither the validity nor a daily column
+    # reads. So it is deprecated, warned of and ignored: not looked up, not averaged.
+    warn_signal_column_deprecated(signal_column, function="build_daily_table")
+    check_min_valid_hours_per_day(min_valid_hours_per_day)
+    check_min_valid_fraction(min_wear_fraction_per_hour, name="min_wear_fraction_per_hour")
     empty = pd.DataFrame(columns=DAILY_COLUMNS).astype(DAILY_DTYPES)
 
     if epochs.empty:
         return empty
-    if signal_column not in epochs.columns:
-        raise ValueError(f"signal_column {signal_column!r} not found in epochs columns")
     validate_single_subject(epochs)
+    check_daily_input(epochs)
 
     epoch_length_s = int(epochs["epoch_length_s"].iloc[0])
     epochs_sorted = epochs.sort_values("timestamp")
@@ -711,7 +1038,7 @@ def build_daily_table(
     # parameter means the choice is visible in one place and a caller cannot
     # move it.
     hourly = hourly_summary(
-        epochs_sorted, dates, signal_column, min_wear_fraction_per_hour,
+        epochs_sorted, dates, None, min_wear_fraction_per_hour,
         wear_rule="flag",
     )
     validity = daily_validity(

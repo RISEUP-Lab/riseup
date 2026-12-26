@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from riseup.preprocessing.datasets.axivity import adapt, fetch, synthetic
+from riseup.preprocessing.provenance import ParticipantRefused
 from riseup.preprocessing.sensors.accelerometer import readers
 
 
@@ -477,20 +478,43 @@ def test_rails_the_file_does_not_establish_are_unknown_not_guessed(info):
 
 
 def test_the_rails_reach_the_metadata_from_the_file_not_the_sidecar():
-    # meta.json's accelRange says 16; the file's own fields say 8, and win.
-    session = synthetic.make_session(n_samples=10, sidecar={**synthetic.DEFAULT_SIDECAR, "accelRange": 16})
-    _, metadata = adapt.adapt_subject([session])
+    # meta.json declares no accelRange; the file's own fields give the rails.
+    sidecar = {k: v for k, v in synthetic.DEFAULT_SIDECAR.items() if k != "accelRange"}
+    _, metadata = adapt.adapt_subject([synthetic.make_session(n_samples=10, sidecar=sidecar)])
     assert metadata["accel_rails_g"] == [-8.0, 32767 / 4096]
     assert metadata["accel_lsb_g"] == 1 / 4096
-    assert metadata["accel_range_g"] == 16.0
+    assert metadata["accel_range_g"] is None
+
+
+@pytest.mark.parametrize("declared", [16, 2, "8 g"])
+def test_a_range_meta_json_declares_that_the_file_contradicts_refuses_the_participant(declared):
+    session = synthetic.make_session(n_samples=10, sidecar={**synthetic.DEFAULT_SIDECAR, "accelRange": declared})
+    session["info"]["Filename"] = "sourcedata/sub-001/ses-002/wearable/sub-001.cwa"
+    with pytest.raises(ParticipantRefused) as refused:
+        adapt.adapt_subject([session])
+    words = str(refused.value)
+    assert words.startswith("sourcedata/sub-001/ses-002/wearable/sub-001.cwa: ")
+    assert f"accelRange {declared!r}" in words and "+/-8 g" in words and "--overwrite" in words
+
+
+@pytest.mark.parametrize("declared, recorded", [(8, 8.0), (8.0, 8.0), ("8", 8.0), (None, 8.0), (16, None)])
+def test_a_range_is_compared_only_where_both_say_one_and_the_same_number_passes(declared, recorded):
+    sidecar = {**synthetic.DEFAULT_SIDECAR, "accelRange": declared}
+    if declared is None:
+        del sidecar["accelRange"]
+    session = synthetic.make_session(n_samples=10, sidecar=sidecar)
+    session["info"]["AccelRange"] = recorded
+    adapt.adapt_subject([session])
 
 
 def test_sessions_recorded_at_different_ranges_have_no_rails():
     first = synthetic.make_session(n_samples=10)
-    second = synthetic.make_session(n_samples=10, start="2026-01-02")
+    second = synthetic.make_session(n_samples=10, start="2026-01-02",
+                                    sidecar={**synthetic.DEFAULT_SIDECAR, "accelRange": 4})
     second["info"].update(AccelRange=4.0, AccelUnit=1 / 8192)
     _, metadata = adapt.adapt_subject([first, second])
     assert metadata["accel_rails_g"] is None and metadata["accel_lsb_g"] is None
+    assert metadata["accel_range_g"] is None
 
 
 def test_adapt_subject_rejects_no_sessions():

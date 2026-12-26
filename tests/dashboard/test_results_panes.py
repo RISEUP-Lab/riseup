@@ -16,18 +16,14 @@ governed root the command only; the study's own label file gets no form. The com
 reader (hand-made comparison records): who could be read, AMI and ARI with the experiment's choice first, the table,
 under case-control the spread and the odds ratios, the notes, and the label file changed since.
 
-**A kept model's explanations** are off the page in this version (``results.OFFERS_EXPLANATIONS``); with the
-pane switched on (the supervised root): none yet, then **Explain this model** -- the
-methods that apply, on whom, checked by the runner's own dry run (its plan in words, or its refusal),
-launched in the background and finished -- then drawn, with the in-sample mark where the people
-explained were fitted. **On a governed root** the command only. The stranger root opens Results and
+**A kept model's explanations** are the Explain tab's (``test_explain_tab``). The stranger root opens Results and
 says what is missing, and Results shows experiments only: no view of its own, no word of applied
 models.
 
 **A readout of a frozen foundation model** (the readout root: the weight-free fake embedder, heart
 rate never recorded for a few people): a row of the same tables named from
 its card, wherever a model is named; under the results, the people it gave no score, counted as the
-experiment counted them; and *What this model relies on* not offered, in words, with no way to try.
+experiment counted them.
 
 **Every cohort**: on the synthetic All of Us root (``_analyse_roots.aou_root``: no recording
 sessions, some people with no heart-rate sensor), a classification experiment with a readout is read
@@ -52,7 +48,6 @@ from riseup.dashboard import navigation
 from riseup.dashboard import state
 from riseup.dashboard import style
 from riseup.experiments import readers
-from riseup.models import explanations as explanations_mod
 from tests.experiments import _analyse_roots as ar
 from tests.models import _kept_root as kr
 
@@ -303,6 +298,76 @@ def test_a_nested_clustering_is_read_part_by_part(made):
     assert _columns(app, "AMI")["part"] == {"width": style.PART_COLUMN_WIDTH}
     part = _by_key(app.selectbox, f"riseup.results.clusters.table_part.{made.nested}.{made.root}")
     assert part.options == [str(p) for p in range(kr.N_PARTS)]
+
+
+def test_a_nested_clustering_whose_parts_all_agree_shows_no_interval_across_the_parts(made):
+    """Under ``nested_cv`` a clustering's pooled AMI and ARI get the interval across the parts beside their people
+    interval only where the parts' own values differ: on this root every held-out part is clustered perfectly (AMI and
+    ARI 1 in each), so Nadeau and Bengio's corrected interval is computed for none (an interval of no width would read
+    as certainty), and neither the found tables nor the agreement table show one, nor the caption its words (a
+    clustering with no permutation control says the people interval's caution only beside it); the people interval
+    stays. Where the parts differ, the agreement table shows it (the kept comparison
+    read part by part, the next test) and so do the found tables (the nested supervised root's Brier score, further
+    down)."""
+    from riseup.analysis.io import results as results_io
+    from riseup.experiments import results as experiment_results
+    from riseup.models import schema as models_schema
+    from riseup.viz.views import results as rv
+
+    found = readers.clusters(made.root, made.nested)
+    reading = readers.overlap_with(made.root, found, kr.LABELLING)
+    parts = reading.scores.loc[reading.scores["fold"].astype(str) != models_schema.FOLD_ALL]
+    assert len(parts) and (parts["value"] == 1.0).all()  # the root's premise: every part clustered perfectly
+    record = results_io.read_record(made.root, made.nested)
+    corrected = experiment_results.corrected_intervals(reading.scores, by=["rung", "metric"], round_column="fold",
+                                                       pooled=models_schema.FOLD_ALL,
+                                                       alpha=experiment_results.record_level(record))
+    assert corrected[[rv.CORRECTED_LOW, rv.CORRECTED_HIGH]].isna().all().all()
+    app = _open(made.root, made.nested)
+    texts = _texts(app)
+    assert "(Nadeau and Bengio's)" not in texts and "re-draws people only" not in texts
+    assert not [d for d in app.dataframe if rv.ACROSS_PARTS_COLUMNS[0] in d.value.columns]
+    agreement = _frame(app, {"AMI", "part"})
+    assert "AMI interval" in agreement.columns
+    assert not set(rv.AGREEMENT_ACROSS_PARTS.values()) & set(agreement.columns)
+    assert rv.AGREEMENT_ACROSS_PARTS_WORDS not in texts
+
+
+def test_a_kept_comparison_read_part_by_part_shows_its_interval_across_the_parts_at_its_own_level(monkeypatch):
+    """A kept comparison read over the held-out parts (``side`` ``outer_rounds``) at its own level (``alpha`` 0.1),
+    its parts' AMI 0.1, 0.2 and 0.3: the mean over the parts shows -0.067 to 0.467 across the parts (by hand:
+    0.2 ± t(0.95, 2) × √((1/3 + 1/2) × 0.01) = 0.2 ± 2.920 × 0.0913), not the experiment's level's -0.193 to 0.593,
+    and the caption says what it counts."""
+    from riseup.dashboard.tabs import results_clusters
+    from riseup.viz.views import results as rv
+
+    frames: list[pd.DataFrame] = []
+    captions: list[str] = []
+
+    class _Page:
+        def dataframe(self, frame, **_):
+            frames.append(frame)
+
+        def caption(self, text):
+            captions.append(text)
+
+        def info(self, *_, **__):
+            raise AssertionError("not a comparison under case-control")
+
+    monkeypatch.setattr(results_clusters, "st", _Page())
+    scores = [{"rung": "kmeans", "fold": fold, "metric": "ami", "value": value, "ci_low": value - 0.05,
+               "ci_high": value + 0.05, "n_participants": 30}
+              for fold, value in (("0", 0.1), ("1", 0.2), ("2", 0.3), ("all", 0.2))]
+    comparison = {"side": "outer_rounds", "representative": True, "bootstrap": {"n": 200, "seed": 0, "alpha": 0.1},
+                  "scores": scores, "readings": []}
+    experiment = {"spec": {"protocol": "nested_cv"},
+                  "overall_choice": {"chosen": "kmeans", "rungs": {"kmeans": {"role": "learner"}}}}
+    results_clusters._render_comparison_agreement(comparison, experiment)
+    [table] = frames
+    pooled = table.loc[table[rv.PART_COLUMN] == rv.POOLED_PART]
+    assert pooled[rv.AGREEMENT_ACROSS_PARTS["ami"]].tolist() == ["-0.067 to 0.467"]
+    assert table.loc[table[rv.PART_COLUMN] != rv.POOLED_PART, rv.AGREEMENT_ACROSS_PARTS["ami"]].eq("").all()
+    assert rv.AGREEMENT_ACROSS_PARTS_WORDS in captions
 
 
 # --- a clustering compared with a label file, and the comparisons kept ---------------------------------------------
@@ -649,87 +714,76 @@ def _rung(app, root, analysis_id: str, rung: str) -> AppTest:
     return _ok(app)
 
 
-def _ek(root, name: str) -> str:
-    return f"riseup.results.explain.{name}.{root}"
+def test_a_kept_model_points_to_the_explain_tab_and_offers_no_explanation_here(supervised, monkeypatch):
+    from riseup.viz.views import model as model_view
 
-
-@pytest.fixture
-def explanations_offered(monkeypatch):
-    """The explanations pane switched on, as it was before this version took it off the page."""
-    from riseup.dashboard.tabs import results as results_tab
-
-    monkeypatch.setattr(results_tab, "OFFERS_EXPLANATIONS", True)
-
-
-def test_a_kept_model_offers_no_explanation_in_this_version(supervised):
+    monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, "1")
     root, analysis_id = supervised
     app = _rung(_open(root, analysis_id), root, analysis_id, "hgb")
     texts = _texts(app)
-    assert "What this model relies on" not in texts and "Explain this model" not in texts
+    assert "What this model relies on is on the **Explain** tab." in texts
+    assert "Explain this model" not in texts and "What this model relies on**" not in texts
     keys = {w.key for w in (*app.button, *app.multiselect, *app.radio, *app.selectbox)}
-    assert not [k for k in keys if k and k.startswith("riseup.results.explain.")], keys
+    assert not [k for k in keys if k and ".explain." in k], keys
 
 
-@pytest.mark.usefixtures("explanations_offered")
-def test_a_kept_model_is_explained_from_the_page_checked_launched_finished_and_drawn(supervised, home):
-    pytest.importorskip("shap")
-    root, analysis_id = supervised
-    app = _rung(_open(root, analysis_id), root, analysis_id, "hgb")
-    texts = _texts(app)
-    assert "**What this model relies on**" in texts and "None yet on this dataset" in texts
-    methods = _by_key(app.multiselect, _ek(root, f"methods.{analysis_id}.hgb"))
-    assert methods.value == ["permutation", "shap"]  # the methods for a tree model
-    assert not any(b.key == _ek(root, f"launch.{analysis_id}.hgb") for b in app.button)  # not before a check
-    _by_key(app.button, _ek(root, f"check.{analysis_id}.hgb")).click().run()
-    _ok(app)
-    texts = _texts(app)
-    assert "**The plan**: hgb explained on 12 people" in texts and "permutation, shap" in texts
-    _by_key(app.button, _ek(root, f"launch.{analysis_id}.hgb")).click().run()
-    _ok(app)
-    [record] = [r for r in jobs.runs_for(str(root)) if r.runner == "explain"]
-    assert "--kept" in record.argv and f"{analysis_id}/hgb" in record.argv
-    jobs.wait(record, timeout=600)
-    assert jobs.outcome(record)["exit_code"] == 0, jobs.tail(record)
-    st.cache_data.clear()
-    app = _rung(_open(root, analysis_id), root, analysis_id, "hgb")
-    texts = _texts(app)
-    assert "finished: pick it above" in texts
-    # Where it is saved, its folder's code unsaid (codes only in the folded part).
-    assert "Saved in the dataset in a folder of its own under `runs/`" in texts
-    figure = _by_key(app.selectbox, _ek(root, f"figure.{jobs.outcome(record)['run_id']}"))
-    assert any(o.startswith("Permutation importance") for o in figure.options)
-    assert any(o.startswith("SHAP") for o in figure.options)
-    assert len(app.get("imagelist")) + len(app.get("image")) >= 1
-    assert "in sample" not in "\n".join(w.value for w in app.warning)  # task_evaluate: not in sample
-    # Models' list of runs lists it with the app's other runs.
-    runs = AppTest.from_file(APP, default_timeout=120)
-    runs.session_state["riseup.tab"] = "Models"
-    runs.session_state[state.ROOT_KEY] = str(root)
-    runs.session_state[state.FILESYSTEM_KEY] = None
-    runs.run()
-    _ok(runs)
-    assert any("explanation · done" in e.label for e in runs.expander)
-    assert "Written in a folder of its own under `runs/`" in _texts(runs)
-    assert jobs.outcome(record)["run_id"] not in _texts(runs)  # its code only in the folded part
+@pytest.fixture(scope="module")
+def case_control(tmp_path_factory):
+    """The supervised root's people under case-control: the task names no representative sample (``representative``
+    ``None``), so nothing that depends on how common each class is may be read."""
+    from riseup import experiments
+
+    base = tmp_path_factory.mktemp("results-case-control")
+    root = kr.write_root(base / "root")
+    kr.build_features(root)
+    task = {**kr.TASK, "representative": None}
+    path = kr.spec(base / "specs", rungs={"logreg": ar.SUPERVISED["logreg"]}, task=task, metrics=("auroc",),
+                   name="case_control.json")
+    return root, experiments.run(root, path, progress=False).scored["analysis_id"]
 
 
-@pytest.mark.usefixtures("explanations_offered")
-def test_an_in_sample_explanation_is_marked_and_the_check_warns_before(supervised):
-    pytest.importorskip("shap")
-    from riseup.run import explain as runner
+def test_a_calibration_curve_is_drawn_for_people_drawn_from_the_population_and_not_under_case_control(
+        supervised, case_control):
+    """Drawn from the population, the curve and its bins; under case-control, no curve and the page says why, as no
+    Brier score is reported (``analysis.experiment.prevalence_rows`` decides; the tab only shows)."""
+    from riseup.viz.views import results as results_view
 
     root, analysis_id = supervised
-    assert runner.main(["--data-root", str(root), "--kept", f"{analysis_id}/logreg", "--subset", "fit",
-                        "--n-repeats", "10", "--n-draws", "20", "--no-figures"]) == 0
     app = _rung(_open(root, analysis_id), root, analysis_id, "logreg")
-    warnings = "\n".join(w.value for w in app.warning)
-    assert explanations_mod.IN_SAMPLE in warnings
-    _by_key(app.radio, _ek(root, f"subset.{analysis_id}.logreg")).set_value("select").run()
-    _ok(app)
-    assert "**In sample**" in _texts(app)  # the term, explained where the choice is made
-    _by_key(app.button, _ek(root, f"check.{analysis_id}.logreg")).click().run()
-    _ok(app)
-    assert explanations_mod.IN_SAMPLE in "\n".join(w.value for w in app.warning)
+    assert [s for s in app.slider if s.label == "Bins"]
+    assert "No calibration curve" not in _texts(app)
+    root, analysis_id = case_control
+    app = _rung(_open(root, analysis_id), root, analysis_id, "logreg")
+    assert not [s for s in app.slider if s.label == "Bins"]
+    assert results_view.calibration_not_drawn_words(None, kr.POSITIVE) in _texts(app)
+
+
+@pytest.fixture(scope="module")
+def voted(tmp_path_factory):
+    """The supervised root's logreg deciding by a vote of its windows at a fixed 0.5 (a representative sample, so only
+    the vote keeps the curve undrawn)."""
+    from riseup import experiments
+
+    base = tmp_path_factory.mktemp("results-vote")
+    root = kr.write_root(base / "root")
+    kr.build_features(root)
+    path = kr.spec(base / "specs", rungs={"logreg": ar.SUPERVISED["logreg"]}, metrics=("auroc", "recall"),
+                   threshold_policy={"policy": "fixed", "value": 0.5}, name="vote.json",
+                   level_aggregation={"units": "majority_vote", "blocks": "mean"})
+    return root, experiments.run(root, path, progress=False).scored["analysis_id"]
+
+
+def test_under_a_vote_no_calibration_curve_is_drawn_and_the_page_says_why(voted):
+    """A vote's scores are shares of windows, not probabilities: no curve, no bins, and the reason
+    (``viz.views.results.vote_calibration_words`` decides; the tab only shows)."""
+    from riseup.analysis.io import results as results_io
+    from riseup.viz.views import results as results_view
+
+    root, analysis_id = voted
+    app = _rung(_open(root, analysis_id), root, analysis_id, "logreg")
+    assert not [s for s in app.slider if s.label == "Bins"]
+    record = results_io.read_record(root, analysis_id)
+    assert results_view.vote_calibration_words(record, kr.POSITIVE) in _texts(app)
 
 
 # --- under nested cross-validation -------------------------------------------------------------------------------
@@ -784,80 +838,57 @@ def test_each_model_in_detail_opens_on_the_choice_and_a_floor_is_not_said_to_hav
     assert "setting" not in kept  # one fixed setting: nothing was chosen for it either
 
 
-@pytest.mark.usefixtures("explanations_offered")
-def test_explaining_a_nested_kept_model_says_it_was_fitted_on_everyone(nested):
-    """Its options never say *never fitted* or *(recommended)*; each says the kept model was fitted on them. Checked
-    on the default people: a model whose rounds kept no trained model is in sample, said once and why, pointing to no
-    reading that does not exist; one whose rounds kept theirs explains each part by its own round's model."""
-    from riseup.viz.views import model as model_view
+def test_under_nested_cv_each_score_shows_the_interval_across_the_parts_beside_its_people_interval(nested):
+    """Beside each pooled score's people interval, the interval across the held-out parts: Nadeau and Bengio's
+    corrected interval of the parts' own scores, computed when the record is read, at the record's level; the people
+    interval as the results hold it; the caption says what each counts. Read on the Brier score, whose parts differ:
+    on this root every part ranks its people perfectly (AUROC 1, and the trivial baseline's 0.5), so the AUROC's
+    parts all agree and its table shows no interval across them."""
+    from riseup.analysis import bootstrap
+    from riseup.analysis.io import results as results_io
+    from riseup.experiments import results as experiment_results
+    from riseup.viz.views import results as results_view
 
     root, analysis_id = nested
-    app = _rung(_open(root, analysis_id), root, analysis_id, "logreg")
-    radio = _by_key(app.radio, _ek(root, f"subset.{analysis_id}.logreg"))
-    assert list(radio.options) == [model_view.NESTED_EXPLAIN_SUBSETS[s][0] for s in explanations_mod.SUBSETS]
-    assert list(radio.proto.captions) == [model_view.NESTED_EXPLAIN_SUBSETS[s][1] for s in explanations_mod.SUBSETS]
-    shown = "\n".join([*radio.options, *radio.proto.captions])
-    assert "never fitted" not in shown and "recommended" not in shown
-    assert model_view.GLOSSARY["in sample"] in _texts(app) and "honest reading" not in _texts(app)
-    _by_key(app.button, _ek(root, f"check.{analysis_id}.logreg")).click().run()
-    [warning] = [w.value for w in _ok(app).warning if explanations_mod.IN_SAMPLE in w.value]
-    assert warning.count(explanations_mod.IN_SAMPLE) == 1 and warning.lower().count("in sample") == 1
-    assert "not every round kept its own trained model" in warning and "honest" not in warning
-    assert warning == f"**{explanations_mod.IN_SAMPLE}.** " + model_view.in_sample_words(
-        "evaluate", kept=readers.kept_records(root, analysis_id)["logreg"])
-
-    app = _rung(_open(root, analysis_id), root, analysis_id, "logreg_kept")
-    _by_key(app.button, _ek(root, f"check.{analysis_id}.logreg_kept")).click().run()
-    _ok(app)
-    assert not [w for w in app.warning if explanations_mod.IN_SAMPLE in w.value]
-    assert "Each of the 3 held-out parts is explained by the model its own round kept, which never saw it." in \
-        _texts(app)
-
-
-@pytest.mark.usefixtures("explanations_offered")
-def test_a_finished_in_sample_explanation_of_a_nested_kept_model_says_why_once(nested):
-    """A finished explanation of a nested kept model whose rounds kept no trained model: listed on whom in the
-    page's words, and marked in sample once, with why, pointing to no honest reading."""
-    from riseup.run import explain as runner
-
-    root, analysis_id = nested
-    assert runner.main(["--data-root", str(root), "--kept", f"{analysis_id}/logreg", "--methods", "permutation",
-                        "--n-repeats", "10", "--n-draws", "20", "--no-figures"]) == 0
-    app = _rung(_open(root, analysis_id), root, analysis_id, "logreg")
-    picked = _by_key(app.selectbox, _ek(root, f"run.{analysis_id}.logreg"))
-    assert "the held-out parts, by the kept model (in sample)" in picked.options[0]
-    assert "never fitted" not in picked.options[0]
-    [warning] = [w.value for w in app.warning if explanations_mod.IN_SAMPLE in w.value]
-    assert warning.lower().count("in sample") == 1 and "honest" not in warning
-    assert "The kept model was fitted on everyone in the split" in warning
+    app = _open(root, analysis_id)
+    assert results_view.POOLED_INTERVAL_WORDS.strip() in _texts(app)
+    low, high = results_view.ACROSS_PARTS_COLUMNS
+    table = _frame(app, {low, high, *results_view.INTERVAL_COLUMNS, results_view.metric_name("brier")})
+    ranked = _frame(app, {*results_view.INTERVAL_COLUMNS, results_view.metric_name("auroc")})
+    assert low not in ranked.columns and high not in ranked.columns
+    columns = list(table.columns)
+    assert columns.index(low) == columns.index(results_view.INTERVAL_COLUMNS[1]) + 1
+    found = results_io.read_experiment(root, analysis_id)
+    results = found.results
+    level = experiment_results.record_level(found.record)
+    brier = results.loc[(results["metric"] == "brier") & (results["analysis"] == "unmatched")
+                        & (results["stratum"] == results_view.HEADLINE_STRATA[True])]
+    for rung in ("logreg", "logreg_kept"):
+        mine = brier.loc[brier["rung"] == rung]
+        parts = mine.loc[mine["fold"] != "all", "value"].to_numpy(dtype=float)
+        assert len(set(parts.tolist())) > 1  # the parts differ, so the interval exists
+        pooled = mine.loc[mine["fold"] == "all"].iloc[0]
+        expected = bootstrap.corrected_t_interval(parts, level)
+        [row] = table.loc[table["model"] == rung].itertuples(index=False)
+        shown = dict(zip(columns, row))
+        assert (shown[low], shown[high]) == pytest.approx(expected, abs=1e-12)
+        # The people interval is the stored one.
+        assert (shown[results_view.INTERVAL_COLUMNS[0]], shown[results_view.INTERVAL_COLUMNS[1]]) == pytest.approx(
+            (pooled["ci_low"], pooled["ci_high"]), abs=1e-12)
+    for name in results_view.ACROSS_PARTS_COLUMNS:
+        assert name in style.RESULTS_COLUMNS  # a header and a width, as the people interval's
 
 
-@pytest.mark.usefixtures("explanations_offered")
-def test_a_refusal_is_shown_in_the_runners_words(supervised, monkeypatch):
+def test_under_a_single_split_no_interval_across_parts_is_shown(supervised):
+    """One round, nothing pooled: the people interval alone, and no words of the other."""
+    from riseup.viz.views import results as results_view
+
     root, analysis_id = supervised
-    from riseup.viz.views import model as model_view
-
-    # A floor has nothing of its own to permute; its plan is checked and shown all the same.
-    app = _rung(_open(root, analysis_id), root, analysis_id, "prior")
-    assert _by_key(app.multiselect, _ek(root, f"methods.{analysis_id}.prior")).value == ["permutation"]
-    real = model_view.explain_argv
-    monkeypatch.setattr(model_view, "explain_argv",
-                        lambda *a, **kw: [*real(*a, **kw)[:4], "--kept", f"{analysis_id}/no_such_rung"])
-    app = _rung(_open(root, analysis_id), root, analysis_id, "prior")
-    _by_key(app.button, _ek(root, f"check.{analysis_id}.prior")).click().run()
-    _ok(app)
-    assert "RISE UP refused this, and said why:" in "\n".join(e.value for e in app.error)
-
-
-@pytest.mark.usefixtures("explanations_offered")
-def test_a_governed_root_shows_the_explain_command_only(supervised, monkeypatch):
-    root, analysis_id = supervised
-    monkeypatch.setattr(guards, "is_governed_root", lambda r: True)
-    app = _rung(_open(root, analysis_id), root, analysis_id, "hgb")
-    assert any("-m riseup.run.explain" in c.value and f"{analysis_id}/hgb" in c.value for c in app.code)
-    assert "started from a terminal" in _texts(app)
-    keys = {b.key for b in app.button}
-    assert _ek(root, f"check.{analysis_id}.hgb") not in keys and _ek(root, f"launch.{analysis_id}.hgb") not in keys
+    app = _open(root, analysis_id)
+    assert any(results_view.INTERVAL_COLUMNS[0] in d.value.columns for d in app.dataframe)
+    assert not [d for d in app.dataframe if set(results_view.ACROSS_PARTS_COLUMNS) & set(d.value.columns)]
+    texts = _texts(app)
+    assert "Nadeau" not in texts and "across the parts" not in texts
 
 
 def test_results_on_everyone_are_named_by_the_stratum_analysis_declares(supervised):
@@ -891,7 +922,7 @@ def test_results_shows_experiments_only_with_no_view_of_applied_models(tmp_path)
     from riseup.viz.views import results as results_view
 
     app = _open(fx.write_root(tmp_path / "nk"))
-    assert [t.label for t in app.tabs] == list(navigation.TAB_TITLES)
+    assert [t.label for t in app.tabs] == list(navigation.shown_titles())
     texts = _texts(app)
     assert results_view.INTRO in [c.value for c in app.caption]
     assert "Applied models" not in texts and "applied to this dataset" not in texts
@@ -955,22 +986,38 @@ def test_under_the_results_the_people_a_readout_gave_no_score_are_counted_as_the
     assert [c.value for c in app.caption].count(results_view.DRAWS_WORDS) == 1
 
 
-@pytest.mark.usefixtures("explanations_offered")
-def test_what_a_readout_relies_on_is_not_offered_before_the_reader_tries(readout):
+def test_a_kept_model_says_nothing_of_explaining_it_where_the_explain_tab_is_not_shown(readout):
+    """Neither the line and button to the tab, nor why a readout is not explained: without the tab, no answer to a
+    question nobody asked."""
     from riseup.viz.views import readouts as readouts_view
 
     root, analysis_id = readout
+    app = _open(root, analysis_id)
+    for rung in ("probe", "steps_logreg"):
+        app = _rung(app, root, analysis_id, rung)
+        assert "**The kept model**" in _texts(app)
+        assert "Explain" not in _texts(app) and "relies on" not in _texts(app)
+        assert readouts_view.EXPLAIN_WORDS.format(model="Fake") not in [c.value for c in app.caption]
+        assert navigation.button_key(navigation.EXPLAIN, f"results_kept_{rung}") not in {b.key for b in app.button}
+
+
+def test_a_readouts_kept_model_says_why_it_is_not_explained_and_offers_no_way_to_the_explain_tab(
+        readout, monkeypatch):
+    """Results points to the Explain tab only where that tab explains the model, by the rule it refuses on
+    (``viz.views.explain.not_explained_words``): a readout's kept model says why instead; a feature model beside it
+    keeps the line and its button."""
+    from riseup.viz.views import model as model_view
+    from riseup.viz.views import readouts as readouts_view
+
+    monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, "1")
+    root, analysis_id = readout
     app = _rung(_open(root, analysis_id), root, analysis_id, "probe")
-    texts = _texts(app)
-    assert "**What this model relies on**" in texts
-    assert readouts_view.EXPLAIN_WORDS.format(model="Fake") in [i.value for i in app.info]
-    assert "have no score from this model" in " ".join(c.value for c in app.caption)  # said beside its curves too
-    keys = {b.key for b in app.button}
-    assert not [k for k in keys if k and k.startswith("riseup.results.explain.")], keys  # nothing to launch
-    assert "Explain this model" not in texts
-    # A model beside it that can be explained still offers it.
+    assert readouts_view.EXPLAIN_WORDS.format(model="Fake") in [c.value for c in app.caption]
+    assert "on the **Explain** tab" not in _texts(app)
+    assert navigation.button_key("Explain", "results_kept_probe") not in {b.key for b in app.button}
     app = _rung(app, root, analysis_id, "steps_logreg")
-    assert _ek(root, f"check.{analysis_id}.steps_logreg") in {b.key for b in app.button}
+    assert "What this model relies on is on the **Explain** tab." in _texts(app)
+    assert navigation.button_key("Explain", "results_kept_steps_logreg") in {b.key for b in app.button}
 
 
 # --- every cohort: the synthetic All of Us root ----------------------------------------------------------
@@ -990,7 +1037,7 @@ def test_on_all_of_us_an_experiment_is_read_with_nothing_that_needs_sessions(aou
     assert "session" not in texts.lower() and "visit" not in texts.lower()
     labels = [w.label for w in (*app.selectbox, *app.radio, *app.multiselect, *app.slider)]
     assert not [label for label in labels if "session" in label.lower() or "visit" in label.lower()], labels
-    assert [t.label for t in app.tabs] == list(navigation.TAB_TITLES)  # an experiment drawn, and no view of its own
+    assert [t.label for t in app.tabs] == list(navigation.shown_titles())  # an experiment drawn, and no view of its own
 
 
 def test_on_all_of_us_a_readout_gives_the_people_with_no_heart_rate_sensor_no_score_and_says_so(aou):

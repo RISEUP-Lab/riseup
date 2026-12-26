@@ -85,6 +85,39 @@ def test_compute_l5_m10_span_below_required_points_is_not_scored():
     assert nonparametric.compute_l5_m10(sparse) is None  # 3/10 < 0.5 for M10
 
 
+def test_starts_that_tie_on_paper_give_the_earliest_whatever_the_rounding():
+    """The means of two runs equal on paper can differ in their last digit, by the order in which the same hours are
+    added; the later start was then returned. The value is the best mean itself, as before."""
+    rng = np.random.default_rng(0)
+    moved = 0
+    for _ in range(300):
+        # Two rest blocks, and two active ones, each holding the same hours in another order.
+        rest, active = rng.uniform(0.1, 0.4, 5), rng.uniform(5, 9, 7)
+        profile = np.concatenate([rng.permutation(rest), rng.permutation(active), rng.permutation(rest),
+                                  rng.permutation(active)])
+        spans = np.array([np.concatenate([profile, profile])[i:i + 5].mean() for i in range(24)])
+        result = nonparametric.compute_l5_m10(profile)
+        assert result.l5_onset == 0.0
+        assert result.l5 == spans.min()
+        moved += int(np.argmin(spans) != 0)
+    assert moved  # the rounding did pass over the earliest start in some of them
+
+
+def test_a_tie_is_the_rounding_and_no_more():
+    """A difference far below any a recording can hold still chooses the hour, and the scale of the signal does not
+    enter: the tolerance is a share of the average day's largest value."""
+    for scale in (1e-6, 1.0, 1e6):
+        profile = np.full(24, 5.0)
+        profile[2:7], profile[12:17] = 1.0, 1.0 - 1e-9
+        assert nonparametric.compute_l5_m10(profile * scale).l5_onset == 12.0
+        profile[12:17] = 1.0 - 1e-14
+        assert nonparametric.compute_l5_m10(profile * scale).l5_onset == 2.0
+    # Around midnight the earliest is counted from 0:00, so 23:00 is the latest.
+    profile = np.full(24, 5.0)
+    profile[[23, 0, 1, 2, 3, 4]] = 0.0
+    assert nonparametric.compute_l5_m10(profile).l5_onset == 0.0
+
+
 def test_compute_ra_matches_l5_m10_formula():
     profile = _profile_with_known_blocks(
         rest_hours=range(1, 6), rest_value=2.0, active_hours=range(12, 22), active_value=8.0, baseline=5.0

@@ -150,6 +150,71 @@ def test_another_build_needs_both_builds_known_and_different():
     assert not fitted_on_another({"canonical_build_id": None}, "b")   # fitted on an unknown build
     assert not fitted_on_another({"canonical_build_id": "a"}, None)   # the store's build is unknown
     assert not fitted_on_another(None, "b")
+    # Fitted on a build that never recorded itself as finished: that build, under its own key.
+    assert fitted_on_another({"canonical_build_id": None, "unfinished_build_id": "a"}, "b")
+    assert not fitted_on_another({"canonical_build_id": None, "unfinished_build_id": "a"}, "a")
+
+
+#: What a record fitted on a finished build holds: the same keys as before a build that never recorded itself as
+#: finished had a key of its own.
+FINISHED_RECORD_KEYS = {"epoch_length_s", "channels", "transforms", "split", "shards", "statistics", "n_participants",
+                        "n_values", "canonical_build_id", "fitted_utc"}
+
+
+def _start_a_build(root):
+    """Open a build of the canonical tables that never records itself as finished (its tables stay whole); its id."""
+    return canonical.start_build(root, command="a build that never recorded itself as finished", overwrite=True)
+
+
+def test_statistics_fitted_on_a_finished_build_record_what_they_did_before(tmp_path):
+    root, index, parts, described = _setup(tmp_path)
+    first = _finish_a_build(root)
+    _, record, _ = _load_or_fit(root, index, parts, described)
+    assert set(record) == FINISHED_RECORD_KEYS and record["canonical_build_id"] == first
+    slug = normalise.slug_for(epoch_length_s=HOURLY, channels=CHANNELS)
+    assert set(normalise.read_record(root, slug)) == FINISHED_RECORD_KEYS
+
+
+def test_statistics_fitted_on_an_unfinished_build_name_it_and_are_refused_after_a_rebuild(tmp_path):
+    root, index, parts, described = _setup(tmp_path)
+    unfinished = _start_a_build(root)
+    _, record, fitted = _load_or_fit(root, index, parts, described)
+    assert fitted and record["canonical_build_id"] is None and record["unfinished_build_id"] == unfinished
+    assert not _load_or_fit(root, index, parts, described)[2]   # the same build: reused
+    canonical.finish_build(root, unfinished)                     # the same build, now finished: still reused
+    assert not _load_or_fit(root, index, parts, described)[2]
+
+    rebuilt = _finish_a_build(root)
+    with pytest.raises(ValueError, match=f"fitted on build {unfinished}.*rebuilt \\(build {rebuilt}\\)"):
+        _load_or_fit(root, index, parts, described)
+    _, record, fitted = _load_or_fit(root, index, parts, described, overwrite=True)
+    assert fitted and set(record) == FINISHED_RECORD_KEYS and record["canonical_build_id"] == rebuilt
+
+
+def test_statistics_of_a_finished_build_are_refused_once_another_build_starts(tmp_path):
+    """The root's last recorded build counts, finished or not: a build begun since (killed before it recorded itself
+    as finished, its tables whole) is another build."""
+    root, index, parts, described = _setup(tmp_path)
+    first = _finish_a_build(root)
+    _load_or_fit(root, index, parts, described)
+    started = _start_a_build(root)
+    with pytest.raises(ValueError, match=f"fitted on build {first}.*has been started since \\(build {started}\\)"):
+        _load_or_fit(root, index, parts, described)
+    _, record, fitted = _load_or_fit(root, index, parts, described, overwrite=True)
+    assert fitted and record["canonical_build_id"] is None and record["unfinished_build_id"] == started
+
+
+def test_a_record_without_the_unfinished_key_reads_as_before_an_unknown_build(tmp_path):
+    """A record fitted while the build was unfinished, before the key existed: its build is unknown, never out of
+    date, whatever the root holds since."""
+    root, index, parts, described = _setup(tmp_path)
+    _load_or_fit(root, index, parts, described)   # no build record: canonical_build_id null, no other key
+    slug = normalise.slug_for(epoch_length_s=HOURLY, channels=CHANNELS)
+    assert set(normalise.read_record(root, slug)) == FINISHED_RECORD_KEYS
+    _start_a_build(root)
+    assert not _load_or_fit(root, index, parts, described)[2]
+    _finish_a_build(root)
+    assert not _load_or_fit(root, index, parts, described)[2]
 
 
 def test_a_fit_over_a_handful_of_participants_is_made_whatever_the_root_declares(tmp_path):

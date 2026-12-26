@@ -336,7 +336,7 @@ def _lane(ax, y: float, spans, colour: str, *, hatch: str | None = None, alpha: 
             x0, x1 = axis.x([start, pd.Timestamp(start) + width])
             bars.append((x0, x1 - x0))
     else:
-        bars = [(mdates.date2num(s), w / pd.Timedelta(days=1)) for s, w in spans]
+        bars = [(mdates.date2num(s), w / pd.Timedelta(1, "D")) for s, w in spans]
     ax.broken_barh(
         bars,
         (y - 0.4, 0.8),
@@ -487,7 +487,7 @@ def signal_figure(
         if valid_days:
             for day, valid in zip(window.valid_days["date"], window.valid_days["is_valid_day"]):
                 swatch = palette.DAY_VALIDITY[bool(valid) if pd.notna(valid) else False]
-                _lane(strip, y["Valid day"], [(day, pd.Timedelta(days=1))], swatch.colour)
+                _lane(strip, y["Valid day"], [(day, pd.Timedelta(1, "D"))], swatch.colour)
                 legend.setdefault(swatch.label, Patch(facecolor=swatch.colour, label=swatch.label))
 
         strip.set_yticks(list(y.values()), list(y.keys()), fontsize=8)
@@ -500,7 +500,7 @@ def signal_figure(
         strip.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
 
         fig.suptitle(title or window.participant_id, x=0.01, ha="left", fontsize=12, fontweight="bold")
-        last = window.end - pd.Timedelta(days=1)
+        last = window.end - pd.Timedelta(1, "D")
         span = (f"{window.start:%Y-%m-%d}" if last == window.start
                 else f"{window.start:%Y-%m-%d} to {last:%Y-%m-%d}")
         axes[0].set_title(f"{span} · {_resolution(window.epoch_length_s)} epochs",
@@ -558,7 +558,7 @@ def _expand_rows(gram: actigram_view.Actigram) -> list[tuple[str, object]]:
             out.append(("divider", row))
         else:
             for i in range(row.n_days):
-                out.append(("missing", (row, row.first_date + pd.Timedelta(days=i))))
+                out.append(("missing", (row, row.first_date + pd.Timedelta(i, "D"))))
     return out
 
 
@@ -767,7 +767,7 @@ def coverage_figure(
     """
     lanes = _coverage_lanes(cov)
     y = {name: len(lanes) - 1 - i for i, name in enumerate(lanes)}
-    day = pd.Timedelta(days=1)
+    day = pd.Timedelta(1, "D")
     cmap = LinearSegmentedColormap.from_list("riseup_sequential", palette.SEQUENTIAL)
     with rc_context(_rc()):
         fig = into if into is not None else Figure(
@@ -938,9 +938,9 @@ def sleep_diary_figure(
                     ax.text((start_h + end_h) / 2, i + 0.5, "times not recorded by the device",
                             ha="center", va="center", fontsize=7, color=palette.INK_MUTED)
                     continue
-                noon = row.date + pd.Timedelta(hours=12)
-                a = (row.onset - noon) / pd.Timedelta(hours=1)
-                b = (row.wake - noon) / pd.Timedelta(hours=1)
+                noon = row.date + pd.Timedelta(12, "h")
+                a = (row.onset - noon) / pd.Timedelta(1, "h")
+                b = (row.wake - noon) / pd.Timedelta(1, "h")
                 flagged = row.passed is False
                 ax.add_patch(Rectangle(
                     (a, i + 0.18), b - a, 0.64,
@@ -1056,7 +1056,7 @@ def _draw_folds(axes, axis: "actigram_view.FoldedAxis", *, xlim: tuple[float, fl
                      color=palette.INK_SECONDARY, zorder=3,
                      bbox=dict(facecolor=palette.GROUND, edgecolor="none", pad=1.0))
 
-    day = pd.Timedelta(days=1)
+    day = pd.Timedelta(1, "D")
     span = xlim[1] - xlim[0]
     positions: list[float] = []
     stamps: list[pd.Timestamp] = []
@@ -1154,7 +1154,7 @@ def sleep_measures_figure(
                 low, high = axis.x([first, last])
                 _draw_folds(axes, axis, xlim=(float(low) - 1, float(high) + 1))
             else:
-                axes[-1].set_xlim(first - pd.Timedelta(days=1), last + pd.Timedelta(days=1))
+                axes[-1].set_xlim(first - pd.Timedelta(1, "D"), last + pd.Timedelta(1, "D"))
                 _date_axis(axes[-1], short=(last - first).days <= 14)
         fig.suptitle(title or view.participant_id, x=0.01, ha="left", fontsize=12, fontweight="bold")
         if legend:
@@ -1274,7 +1274,7 @@ def feature_figure(
             strip = axes[n]
             y = {name: len(lanes) - 1 - i for i, name in enumerate(lanes)}
             if view.applicable:
-                span = pd.Timedelta(days=max(1, min(view.step_days, view.length_days or 1)))
+                span = pd.Timedelta(max(1, min(view.step_days, view.length_days or 1)), "D")
                 for mid, lane in zip(w["mid"], w["lane"]):
                     swatch = (palette.WINDOW_QC_PASS if lane == features_view.LANE_PASS
                               else palette.WINDOW_QC_REASON[lane])
@@ -1285,7 +1285,7 @@ def feature_figure(
                 colours = palette.label_colours(list(label_states)) if label_states else {}
                 for start, end, state in zip(labels["start"], labels["end"], labels["state"]):
                     colour = colours.get(state, palette.OTHER.colour)
-                    _lane(strip, y["Label"], [(start, end + pd.Timedelta(days=1) - start)], colour,
+                    _lane(strip, y["Label"], [(start, end + pd.Timedelta(1, "D") - start)], colour,
                           axis=lane_axis)
                     legend.setdefault(f"label: {state}", Patch(facecolor=colour, label=f"Label: {state}"))
             strip.set_yticks(list(y.values()), list(y.keys()), fontsize=8)

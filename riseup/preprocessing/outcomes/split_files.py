@@ -1,17 +1,22 @@
 """Freeze and read a participant split: ``<root>/splits/<name>.parquet`` and its freeze record.
 
-A study may draw its split once, with its own rules, and **freeze** it: the
-file is never rewritten, and a different split is a new name (``my_split_v1``,
-then ``my_split_v2``). Reading it rather than drawing one is the ``"frozen"``
-strategy of ``outcomes/splits.py``, which holds the pure half; this module is
-the I/O.
+A study may draw its split once, with its own rules, and **freeze** it: a
+frozen split is not given other people in its sets or folds without
+``overwrite`` (which keeps the previous record), and a different split is a
+new name (``my_split_v1``, then ``my_split_v2``). Reading it rather than
+drawing one is the ``"frozen"`` strategy of ``outcomes/splits.py``, which
+holds the pure half; this module is the I/O.
 
 The file
 --------
 One row per participant, key ``participant_id``. ``pretrain_set``
 (``splits.PRETRAIN_SET_COLUMN``) is ``pretrain_fit``, ``pretrain_select``,
 ``pretrain_held_out`` or null (in no set: a study's excluded participants). Who
-is in which set (``splits.parts_from_frame``) is the split's identity.
+is in which set (``splits.parts_from_frame``) is the split's identity. The column
+is **optional**: a file without it holds everyone it lists out of pre-training,
+as a study that pre-trains nothing means, and :func:`check_split_frame` reads it
+as the column filled with ``pretrain_held_out``, identity included; a split
+:func:`freeze_split` writes always has the column.
 
 ``task_fold`` (``splits.TASK_FOLD_COLUMN``) is **recognised, and optional**: the outer
 fold of each ``pretrain_held_out`` participant, for the downstream tasks'
@@ -101,6 +106,12 @@ every frozen split on a root was drawn on, from the records alone, and
 a labelling another split was frozen on is refused by name, whatever its
 version, until that split's files are moved off the root.
 
+A study that bands people by a participants column to draw its split (the region a
+control must share with a case, say) may record in its provenance the cut points it
+banded them at, under ``<column>_cut_points`` (:data:`CUT_POINTS_SUFFIX`).
+:func:`recorded_cut_points` reads them, so that an analysis can band people as the
+split did, in place of cutting bands of its own.
+
 Who froze a split
 -----------------
 A record this package writes carries :data:`FROZEN_BY_KEY` (:data:`FROZEN_BY`;
@@ -126,6 +137,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
+import re
 import typing as t
 
 import pandas as pd
@@ -135,6 +148,7 @@ from riseup.preprocessing import schema
 from riseup.preprocessing.io import budget, paths
 
 __all__ = [
+    "CUT_POINTS_SUFFIX",
     "FOLD_RECORD_KEY",
     "LABEL_VERSIONS_KEY",
     "MATCHING_RECORD_KEY",
@@ -152,7 +166,9 @@ __all__ = [
     "FROZEN_BY_EARLIER",
     "FROZEN_BY_KEY",
     "FrozenSplit",
+    "MatchedSetsNotFrozen",
     "add_subsets",
+    "care_file",
     "check_label_versions",
     "check_matched_sets",
     "freeze_split",
@@ -164,9 +180,11 @@ __all__ = [
     "read_frozen_split",
     "read_matched_sets",
     "record_file_in_force",
+    "recorded_cut_points",
     "refuse_named_labels",
     "refuse_old_names",
     "subsets_from_frozen_folds",
+    "windows_file",
 ]
 
 #: Directory under a dataset root holding split files.
@@ -198,6 +216,10 @@ TASK_SETS_RECORD_KEY: str = "task_sets"
 #: split's roles were read from, at the versions read (:func:`check_label_versions`).
 LABEL_VERSIONS_KEY: str = "label_versions"
 
+#: The ending of a key of a freeze record's ``provenance`` holding the cut points a study banded a participants column
+#: at, ``<column>_cut_points``: numbers, ascending (:func:`recorded_cut_points`).
+CUT_POINTS_SUFFIX: str = "_cut_points"
+
 #: The freeze record's key saying where the task sets came from: ``{"from": SUBSETS_FROM_FOLDS,
 #: "mapping": {subset: [fold, ...]}}``, ``{"from": SUBSETS_FROM_FRACTIONS, "fractions": {subset:
 #: fraction}}`` or ``{"from": SUBSETS_SUPPLIED}``, with when they were frozen.
@@ -223,6 +245,11 @@ FROZEN_BY: str = "riseup.preprocessing.outcomes.split_files.freeze_split"
 FROZEN_BY_EARLIER: tuple[str, ...] = ("riseup.models.data.split_files.freeze_split",)
 
 
+class MatchedSetsNotFrozen(ValueError):
+    """Matched sets no freeze record fingerprints: a reader may go on without them, as where a split has none. Sets
+    that are frozen and no longer match their fingerprint raise a plain ``ValueError`` instead, and stop it."""
+
+
 def frozen_by_package(record: t.Mapping[str, t.Any], record_name: str) -> bool:
     """Whether a freeze record was written by this package, so it may be overwritten (``overwrite``).
 
@@ -240,19 +267,101 @@ def frozen_by_package(record: t.Mapping[str, t.Any], record_name: str) -> bool:
 
 
 def list_splits(root: paths.StorePath, *, filesystem=None) -> list[str]:
-    """The splits under ``splits/``, by name: each ``<name>.parquet`` that is not another's matched sets. Sorted.
+    """List the splits of a dataset folder, by name.
 
-    Reads the listing only, never a file; whether each is frozen and readable
-    is :func:`read_frozen_split`'s question.
+    A *split*, ``splits/<name>.parquet`` in the dataset folder, says which
+    participants an analysis uses for what: who a model is fitted on, who is
+    used to choose between models, and who it is finally evaluated on. A
+    folder may hold several, each under its own name. Use this function to
+    see the names you can pass to ``riseup.preprocessing.read_frozen_split``,
+    which refuses a name holding a character other than letters, digits,
+    ``.``, ``_`` and ``-``, such as a space, though it is listed here.
+
+    It reads the folder's listing and opens no file. Every Parquet file
+    directly in ``splits/`` is listed by its name without ``.parquet``,
+    except three that RISE UP keeps beside the split ``<name>``: its *matched
+    sets* (for each case, the people it is compared with), in
+    ``<name>_matching.parquet``, what is known of those people's care, in
+    ``<name>_control_care.parquet``, and dated stretches of those people's
+    lives that an analysis reads apart, in
+    ``<name>_control_windows.parquet``. Earlier matched sets of the split are
+    left out too: RISE UP moves them aside, as
+    ``<name>_matching.<time>.parquet``, when the split is replaced by one
+    frozen without them. Each is left out only while ``<name>.parquet`` is
+    there. Whether a listed split is frozen, and whether it passes its
+    checks, is for ``read_frozen_split`` to say. Since no file is opened, any
+    other Parquet file in ``splits/`` is listed too, and
+    ``read_frozen_split`` refuses one that is not a split.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``splits/``. A cloud location
+        such as ``"gs://bucket/study"`` is accepted when ``filesystem`` is
+        given.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+
+    Returns
+    -------
+    list of str
+        The names of the splits, sorted, such as ``["by_group_5folds"]``.
+        Empty when the folder has no ``splits/``, or no split in it, and
+        when the folder itself does not exist (see Notes).
+
+    Raises
+    ------
+    ValueError
+        If ``root`` is a cloud location and no ``filesystem`` is given.
+    NotADirectoryError
+        If ``splits`` in the folder is a file rather than a folder.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_frozen_split``: read one of the splits,
+      checked against its freeze record.
+    - ``riseup.preprocessing.freeze_split``: write a split of your own and
+      freeze it.
+    - ``riseup.preprocessing.list_labellings``: list the label files of the
+      same folder.
+
+    Notes
+    -----
+    A dataset folder that does not exist gives an empty list rather than an
+    error, as a folder with no split does: check the folder's name when you
+    expected splits and get none.
+
+    Examples
+    --------
+    The examples use the demo dataset ``riseup-demo-study``, 20 invented
+    people with label files and a split. Its split was drawn by the last of
+    these commands, run in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling group --column group --mode session
+    python -m riseup.run.split --data-root riseup-demo-study --name by_group_5folds --n-folds 5 --stratify-labelling group
+    ```
+
+    >>> from riseup.preprocessing import list_splits
+    >>> list_splits("riseup-demo-study")
+    ['by_group_5folds']
+
+    A dataset folder with no split gives an empty list:
+
+    >>> list_splits("riseup-demo-longitudinal")
+    []
     """
+    root = paths.location(root, filesystem)
     directory = paths.join(root, SPLITS_DIRNAME)
     if not paths.exists(directory, filesystem):
         return []
     files = {entry for entry, is_file in paths.list_dir(directory, filesystem) if is_file}
     return sorted(
         entry[: -len(".parquet")] for entry in files
-        if entry.endswith(".parquet") and not any(
-            entry == matching_file(other[: -len(".parquet")]) for other in files)
+        if entry.endswith(".parquet") and _replaced_matching_of(entry) not in files and not any(
+            entry in _beside(other[: -len(".parquet")]) for other in files)
     )
 
 
@@ -266,6 +375,36 @@ def matching_file(name: str) -> str:
     return f"{name}_matching.parquet"
 
 
+#: The time in the name of a file :func:`freeze_split` keeps beside a split it replaces (UTC, to the microsecond),
+#: and that form as a pattern (:func:`_replaced_matching_of`).
+_STAMP_FORMAT: str = "%Y%m%dT%H%M%S%fZ"
+_REPLACED_MATCHING = re.compile(r"(?P<name>.+)_matching\.\d{8}T\d{12}Z\.parquet")
+
+
+def _replaced_matching_of(entry: str) -> str | None:
+    """The split file whose earlier matched sets ``entry`` holds, moved aside by :func:`freeze_split`; ``None`` for
+    any other file."""
+    found = _REPLACED_MATCHING.fullmatch(entry)
+    return None if found is None else f"{found['name']}.parquet"
+
+
+def care_file(name: str) -> str:
+    """The file name of the table of split ``name``'s controls' care (``outcomes.control_care``), inside
+    :data:`SPLITS_DIRNAME`."""
+    return f"{name}_control_care.parquet"
+
+
+def windows_file(name: str) -> str:
+    """The file name of the table of split ``name``'s controls' windows (``outcomes.control_windows``), inside
+    :data:`SPLITS_DIRNAME`."""
+    return f"{name}_control_windows.parquet"
+
+
+def _beside(name: str) -> tuple[str, ...]:
+    """The files a split ``name`` may have beside it that are no split of their own."""
+    return matching_file(name), care_file(name), windows_file(name)
+
+
 @dataclasses.dataclass(frozen=True)
 class FrozenSplit:
     """A split file as read and checked.
@@ -275,7 +414,8 @@ class FrozenSplit:
     name : str
         The file's stem, e.g. ``"my_split"``.
     frame : pandas.DataFrame
-        The file, one row per participant.
+        The file, one row per participant, as :func:`check_split_frame` returns it (``pretrain_set`` added,
+        ``pretrain_held_out`` on every row, where the file has none).
     parts : dict
         ``splits.parts_from_frame(frame)``.
     assignment_hash : str
@@ -375,8 +515,13 @@ def check_split_frame(frame: pd.DataFrame, *, where: str, task_sets: t.Iterable[
     """A split's frame as a reader checks it, refused naming ``where`` (the file it came from).
 
     The one gate of a split's rows: ``participant_id`` unique, path-safe and
-    never missing; ``pretrain_set`` among :data:`splits.PRETRAIN_SETS` or missing;
-    ``task_fold`` and ``task_set``, when present, numbering and naming every
+    never missing; ``pretrain_set`` among :data:`splits.PRETRAIN_SETS` or missing.
+    A frame without ``pretrain_set`` holds everyone it lists out of pre-training,
+    which is what a study that pre-trains nothing means: the column is added after
+    ``participant_id``, ``pretrain_held_out`` on every row, so every reader reads it
+    as it reads the column filled so, and the split's identity
+    (``splits.assignment_hash``) is that frame's. A frame that has the column is
+    read as it is. ``task_fold`` and ``task_set``, when present, numbering and naming every
     ``pretrain_held_out`` participant's part and nobody else's, each declared task
     set holding someone (``task_sets``: the freeze record's declaration,
     ``splits.check_task_set_declaration``; ``None``, all three). Under a two-set
@@ -385,7 +530,8 @@ def check_split_frame(frame: pd.DataFrame, *, where: str, task_sets: t.Iterable[
     ``pretrain_set`` that is a token
     another tool writes for missing (``NA``, ``None``) is refused with the rule
     of a tsv or csv (``tables/participants.MISSING_RULE``). Returns the frame
-    with its columns typed (``string``, ``Int64``).
+    with its columns typed (``string``, ``Int64``), ``pretrain_set`` added where it
+    was absent; the frame given is changed in place.
 
     Raises
     ------
@@ -394,11 +540,21 @@ def check_split_frame(frame: pd.DataFrame, *, where: str, task_sets: t.Iterable[
     """
     from riseup.preprocessing.tables import participants as participants_table
 
+    # First, so that a column in another tool's names (``split`` for ``pretrain_set``) is refused, not read as absent.
     refuse_old_names(frame, where)
     part = splits.PRETRAIN_SET_COLUMN
-    missing = [c for c in ("participant_id", part) if c not in frame.columns]
-    if missing:
-        raise ValueError(f"{where} lacks the column(s) {missing}")
+    if "participant_id" not in frame.columns:
+        raise ValueError(f"{where} lacks the column(s) ['participant_id']")
+    if part not in frame.columns:
+        # Absent means everyone held out, so a column that is the name written otherwise (its case, a stray space, a
+        # hyphen) must not pass as absent: it is refused, as another tool's name is.
+        near = [c for c in frame.columns if isinstance(c, str) and c != part
+                and c.strip().casefold().replace("-", "_").replace(" ", "_") == part]
+        if near:
+            raise ValueError(f"{where} has no column {part!r} but has {near[0]!r}, read as it only when named exactly "
+                             f"{part!r}. Rename it in the file; nothing is renamed on reading.")
+        frame.insert(frame.columns.get_loc("participant_id") + 1, part,
+                     pd.array([splits.PRETRAIN_HELD_OUT] * len(frame), dtype=schema.ID_DTYPE))
     for column in ("participant_id", part):
         if frame[column].dtype == object:
             frame[column] = frame[column].astype(schema.ID_DTYPE)
@@ -544,6 +700,26 @@ def _check_folds(frame: pd.DataFrame, where: str) -> pd.Series:
     return pd.Series(folds, index=frame.index, name=column)
 
 
+def _price(path: paths.StorePath, where: str, *, filesystem, byte_budget: int | None, force_full_read: bool) -> None:
+    """Refuse the file at ``path`` over the byte budget before it is read, like every read of governed data, unless
+    ``force_full_read`` lifts the budget, as it does on every priced read.
+
+    ``byte_budget`` ``None`` is ``io.budget.BYTE_BUDGET_WARN``, read at call time. A split or matched-sets file holds
+    a row or a few per participant, so it is far below any budget a run is given: the price is a guard, not a limit.
+
+    Raises
+    ------
+    io.budget.OverBudget
+        Above the budget, naming the file as ``where``.
+    """
+    if force_full_read:
+        return
+    limit = budget.BYTE_BUDGET_WARN if byte_budget is None else byte_budget
+    size = paths.size(path, filesystem)
+    if size > limit:
+        raise budget.OverBudget(f"{where} is {budget.human(size)}, above the byte budget of {budget.human(limit)}")
+
+
 def read_frozen_split(
     root: paths.StorePath,
     name: str,
@@ -551,50 +727,275 @@ def read_frozen_split(
     filesystem=None,
     allow_unfrozen: bool = False,
     byte_budget: int | None = None,
+    force_full_read: bool = False,
 ) -> FrozenSplit:
-    """Read ``splits/<name>.parquet`` and check it against its freeze record.
+    """Read a split of a dataset folder, checked against its freeze record.
 
-    The record in force is the split's own ``<name>.frozen.json``, else the
-    legacy ``_FROZEN.json`` when it names this split.
+    A *split*, ``splits/<name>.parquet`` in the dataset folder, says which
+    participants an analysis uses for what, with one row per participant.
+    Its ``pretrain_set`` column holds each participant's set for
+    pre-training. A study that pre-trains a model on its own recordings
+    records who the model is pre-trained on (``pretrain_fit``, and
+    ``pretrain_select``, used to choose between models during pre-training)
+    and who is held out from pre-training (``pretrain_held_out``), so that
+    the analysis that follows is studied only on people the model has never
+    seen. A split that ``python -m riseup.run.split`` draws with its default
+    settings pre-trains nothing and puts everyone in ``pretrain_held_out``.
+    An empty value leaves a participant out of every set, as for someone the
+    study excludes. The column is optional: a file without it is read as if
+    it held ``pretrain_held_out`` on every row, which is what a study that
+    pre-trains nothing means, and is the same split as that file, with the
+    same fingerprint.
+
+    Two optional columns divide the people held out from pre-training for an
+    analysis. ``task_set`` puts each of them in the *training set*
+    (``task_fit``), on which a model is fitted, the *model-selection set*
+    (``task_select``), on which its settings are chosen, or the *evaluation
+    set* (``task_evaluate``), on which it is scored: the training, validation
+    and test sets of machine learning. ``task_fold`` deals them into *folds*,
+    groups numbered from 0, for an analysis repeated with each fold in turn
+    set aside (cross-validation).
+
+    When RISE UP writes a split, it *freezes* it
+    (``riseup.preprocessing.freeze_split``): it writes, beside the file, a
+    *freeze record* holding *fingerprints*, short codes computed from who is
+    in which set, which change if anyone moves. This function reads the
+    file and its record, checks every row, and computes the fingerprints
+    again. The one of who is in which pre-training set is always compared
+    with the record's; those of who is in which fold and which of the three
+    sets are compared where the record holds them, as it does when the file
+    had those columns when it was frozen. A file whose fingerprint differs
+    is refused. Nothing else is compared: a study's own columns may change, and a ``task_fold`` or
+    ``task_set`` added after the freeze is read without a fingerprint (see
+    ``folds_frozen`` and ``subsets_frozen`` below). So a frozen split that
+    passes holds, in every set its record fingerprints, the people it held
+    when it was frozen, and an analysis that reads it can say exactly which
+    people it used. Use it to look at a split, or to bring one to an
+    analysis of your own; RISE UP's experiments read their split through
+    it.
+
+    The record is ``splits/<name>.frozen.json``. Where the folder has none,
+    ``splits/_FROZEN.json`` is read in its place if it names this split: a
+    form of the record that holds a single split.
+
+    A file is refused, not repaired: no value in it is changed. A column's
+    type is restored only where no value changes: ``participant_id`` and
+    ``task_set`` come back as pandas strings, as does ``pretrain_set`` where
+    the file stored it as text, and ``task_fold`` as nullable whole numbers
+    (``Int64``), even from a file that stored them as decimals such as
+    ``3.0``. A file without ``pretrain_set`` comes back with it, after
+    ``participant_id``, holding ``pretrain_held_out`` on every row.
 
     Parameters
     ----------
-    root : Path or str
-        The dataset root, local or ``gs://`` (with ``filesystem``).
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``splits/``. A cloud location
+        such as ``"gs://bucket/study"`` is accepted when ``filesystem`` is
+        given.
     name : str
-        The split's name, the file's stem.
-    allow_unfrozen : bool
-        Read a split with no freeze record. Off by default: a run on an
-        unfrozen split is a run on a split that may still change.
+        The split's name: its file's name without ``.parquet``, as
+        ``riseup.preprocessing.list_splits`` lists it. Only letters, digits,
+        ``.``, ``_`` and ``-``.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+    allow_unfrozen : bool, default False
+        Read a split that has no freeze record. By default such a split is
+        refused: nothing records which people it held, so it could change
+        between two analyses without either of them knowing. A split that
+        has a record is checked against it either way.
     byte_budget : int, optional
-        ``io/budget.BYTE_BUDGET_WARN`` when ``None``.
+        The largest split file, in bytes, that is read: a larger one is
+        refused before it is opened. By default 3 GiB, RISE UP's budget for
+        one read. A split file, with one row per participant, is normally
+        far smaller.
+    force_full_read : bool, default False
+        Read the file whatever its size, as the commands'
+        ``--force-full-read`` does.
 
     Returns
     -------
     FrozenSplit
+        The split as read and checked, with these attributes:
+
+        - ``name`` (str): the split's name.
+        - ``frame`` (pandas.DataFrame): the file, one row per participant,
+          in the file's order, with the types above, and ``pretrain_set``
+          added where the file has none. Any other column the study wrote,
+          such as a status, is kept as stored, unchecked.
+        - ``parts`` (dict of str to list of str): for each of the three
+          pre-training sets, the identifiers of its participants, sorted. A
+          participant with an empty ``pretrain_set`` is in none. All three
+          keys are present, and a set with nobody in it is an empty list.
+        - ``assignment_hash`` (str): the fingerprint of who is in which
+          pre-training set, 16 hexadecimal characters. It is computed from
+          ``parts`` alone, so no other column moves it, and it equals the
+          record's.
+        - ``fold_assignment_hash`` (str or None): the fingerprint of who is
+          in which fold; ``None`` when the file has no ``task_fold``.
+        - ``subset_assignment_hash`` (str or None): the fingerprint of who
+          is in which of the training, model-selection and evaluation sets;
+          ``None`` when the file has no ``task_set``.
+        - ``record`` (dict or None): the freeze record as stored, whose
+          entries ``freeze_split`` describes under Returns; ``None`` for a
+          split read with ``allow_unfrozen=True`` that has no record.
+        - ``record_file`` (str or None): the record's file name in
+          ``splits/``, such as ``"by_group_5folds.frozen.json"``; ``None``
+          when ``record`` is.
+        - ``folds_frozen`` (bool): whether the record holds the folds'
+          fingerprint, so that the folds cannot have changed since the
+          freeze. ``False`` without a record, and for a record that holds
+          none, as for a split frozen without ``task_fold``.
+        - ``subsets_frozen`` (bool): the same, for the training,
+          model-selection and evaluation sets.
+        - ``matching_frozen`` (bool): whether the record holds the
+          fingerprint of the split's matched sets: for each case of a label
+          file, the people it is compared with, kept beside the split as
+          ``splits/<name>_matching.parquet``.
+        - ``declared_task_sets`` (tuple of str): the sets the people held
+          out from pre-training are divided among, as the record declares
+          them. ``("task_fit", "task_select", "task_evaluate")``, unless the
+          record declares ``("task_select", "task_evaluate")``: a
+          model-selection set and an evaluation set, with nobody in the
+          training set, for a method that fits nothing across people, such
+          as one that learns each person from their own recordings. A split
+          read with no record declares all three.
+        - ``task_sets`` (pandas.Series): each held-out participant's set,
+          indexed by ``participant_id``. Asking for it raises ``KeyError``
+          when the file has no ``task_set``.
+        - ``task_folds`` (pandas.Series): each held-out participant's fold,
+          indexed by ``participant_id``. Asking for it raises ``KeyError``
+          when the file has no ``task_fold``.
 
     Raises
     ------
     FileNotFoundError
-        No such file.
+        If the folder holds no ``splits/<name>.parquet``.
     ValueError
-        A malformed file; no freeze record (without ``allow_unfrozen``); a
-        record naming another split or file, or another assignment; over the
-        byte budget.
+        If ``root`` is a cloud location and no ``filesystem`` is given; if
+        ``name`` holds a character other than those above; if the file
+        is larger than ``byte_budget`` and ``force_full_read`` is ``False``,
+        as ``OverBudget``, a subclass of ``ValueError``; if the record is not
+        valid JSON, or declares sets other than the two forms above; if the
+        file fails one of the checks listed under Notes; if the file has no
+        freeze record and ``allow_unfrozen`` is ``False``; if the record
+        names another file; or if a fingerprint differs from the record's,
+        because who is in which pre-training set, fold or one of the three
+        sets changed after the split was frozen.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.list_splits``: the names of the splits a
+      dataset folder holds.
+    - ``riseup.preprocessing.freeze_split``: write a split of your own and
+      freeze it.
+    - ``riseup.preprocessing.read_labelling``: read a label file, such as
+      the one a split was balanced on.
+
+    Notes
+    -----
+    The file's rows are checked in this order, and the first check that
+    fails is raised:
+
+    1. No column or value is named as other software names it where RISE
+       UP reads a name of its own: a column ``split`` in place of
+       ``pretrain_set``, a test-set column in place of ``task_set`` or
+       ``task_fold``, or a value such as train, val or test in
+       ``pretrain_set`` or ``task_set``. The message lists each such name
+       beside the one to use; nothing is renamed.
+    2. The file has ``participant_id``. A file without ``pretrain_set``
+       is read from here on as if every row held ``pretrain_held_out``,
+       unless it has the name written otherwise (``Pretrain_set``,
+       ``pretrain-set``, a stray space), which is refused.
+    3. ``participant_id`` is text, filled on every row, never repeated, and
+       holds only letters, digits, ``.``, ``_`` and ``-``.
+    4. ``pretrain_set`` holds ``pretrain_fit``, ``pretrain_select``,
+       ``pretrain_held_out`` or nothing.
+    5. ``task_fold``, where the file has it, holds whole numbers, filled on
+       every ``pretrain_held_out`` row and on no other, numbering the folds
+       from 0 with none empty.
+    6. ``task_set``, where the file has it, is filled on every
+       ``pretrain_held_out`` row and on no other, with the declared sets
+       only, and each declared set holds someone. Under the declaration
+       ``("task_select", "task_evaluate")`` the file must have ``task_set``,
+       and its ``task_fold``, where it has one, must be 1 for the
+       model-selection set and 0 for the evaluation set.
+
+    Examples
+    --------
+    The examples use the demo dataset ``riseup-demo-study``, 20 invented
+    people with label files and a split. Its split was drawn by the last of
+    these commands, run in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.labels --data-root riseup-demo-study --labelling group --column group --mode session
+    python -m riseup.run.split --data-root riseup-demo-study --name by_group_5folds --n-folds 5 --stratify-labelling group
+    ```
+
+    >>> from riseup.preprocessing import read_frozen_split
+    >>> split = read_frozen_split("riseup-demo-study", "by_group_5folds")
+    >>> split.frame.head(3)
+      participant_id       pretrain_set  task_fold       task_set
+    0       demo-001  pretrain_held_out          3       task_fit
+    1       demo-002  pretrain_held_out          3       task_fit
+    2       demo-003  pretrain_held_out          1    task_select
+
+    The demo pre-trains no model, so everyone is held out from
+    pre-training:
+
+    >>> {name: len(people) for name, people in split.parts.items()}
+    {'pretrain_fit': 0, 'pretrain_select': 0, 'pretrain_held_out': 20}
+
+    The command dealt them into five folds of four, then made fold 0 the
+    evaluation set, fold 1 the model-selection set and the others the
+    training set, as the record says:
+
+    >>> split.task_folds.value_counts().sort_index().tolist()
+    [4, 4, 4, 4, 4]
+    >>> split.record["subsets"]["mapping"]
+    {'task_fit': [2, 3, 4], 'task_select': [1], 'task_evaluate': [0]}
+    >>> split.task_sets.value_counts()
+    task_set
+    task_fit         12
+    task_select       4
+    task_evaluate     4
+    Name: count, dtype: Int64
+
+    The record holds the fingerprints the file was checked against:
+
+    >>> split.record_file, split.folds_frozen, split.subsets_frozen
+    ('by_group_5folds.frozen.json', True, True)
+    >>> split.declared_task_sets
+    ('task_fit', 'task_select', 'task_evaluate')
+    >>> split.assignment_hash == split.record["assignment_hash"]
+    True
+
+    A file changed after it was frozen is refused. The next example copies
+    the demo's ``splits/`` into the folder ``my-read_frozen_split`` where you
+    run it, and moves one person to another fold. Delete the folder before
+    you run it again: ``shutil.copytree`` refuses a folder that exists.
+
+    >>> import shutil
+    >>> import pandas as pd
+    >>> folder = shutil.copytree("riseup-demo-study/splits", "my-read_frozen_split/splits")
+    >>> moved = pd.read_parquet(f"{folder}/by_group_5folds.parquet")
+    >>> moved.loc[0, "task_fold"] = 0
+    >>> moved.to_parquet(f"{folder}/by_group_5folds.parquet", index=False)
+    >>> read_frozen_split("my-read_frozen_split", "by_group_5folds")
+    Traceback (most recent call last):
+        ...
+    ValueError: splits/by_group_5folds.parquet holds folds …, and by_group_5folds.frozen.json froze folds …: the outer folds changed after they were frozen
     """
+    root = paths.location(root, filesystem)
     if not schema.ID_PATTERN.fullmatch(name):
         raise ValueError(f"{name!r} is not a split name: it becomes a file name ({schema.ID_PATTERN.pattern})")
     directory = paths.join(root, SPLITS_DIRNAME)
     path = paths.join(directory, f"{name}.parquet")
     if not paths.exists(path, filesystem):
         raise FileNotFoundError(f"no split {name!r}: {SPLITS_DIRNAME}/{name}.parquet does not exist")
-    # Priced before it is read, like every read of governed data. A split file is
-    # one row per participant, so a file over the budget is not a split file.
-    limit = budget.BYTE_BUDGET_WARN if byte_budget is None else byte_budget
-    size = paths.size(path, filesystem)
-    if size > limit:
-        raise budget.OverBudget(f"{SPLITS_DIRNAME}/{name}.parquet is {budget.human(size)}, above the byte budget "
-                         f"of {budget.human(limit)}")
+    _price(path, f"{SPLITS_DIRNAME}/{name}.parquet", filesystem=filesystem, byte_budget=byte_budget,
+           force_full_read=force_full_read)
     # The record first: it declares the task sets the file's rows are checked against.
     record, record_name = _read_record(root, name, filesystem)
     try:
@@ -693,129 +1094,351 @@ def freeze_split(
     report: dict | None = None,
     task_sets: t.Iterable[str] | None = None,
 ) -> dict:
-    """Write a split and freeze it: ``splits/<name>.parquet`` and ``splits/<name>.frozen.json``.
+    """Write a split into a dataset folder and freeze it.
 
-    The one writer of a split. The frame is checked as a
-    reader checks it (``participant_id`` unique and path-safe, ``pretrain_set``
-    among :data:`splits.PRETRAIN_SETS` or null, ``task_fold`` numbering every
-    ``pretrain_held_out`` participant's fold from 0 with none empty, ``task_set``
-    naming every ``pretrain_held_out`` participant's part with none empty), and its fingerprints are
-    computed (``splits.assignment_hash``; ``splits.fold_assignment_hash`` when
-    it has ``task_fold``; ``splits.subset_assignment_hash`` when it has
-    ``task_set``). The record is ``{"split", "file", "assignment_hash",
-    "fold_assignment_hash" (or null), "provenance", "frozen", "frozen_by"}``,
-    ``frozen`` an ISO-8601 UTC time and ``frozen_by`` :data:`FROZEN_BY`, and,
-    when the frame has task sets, :data:`SUBSET_RECORD_KEY` and
-    :data:`SUBSETS_RECORD_KEY` (where they came from, and when they were
-    frozen). **Matched sets a study supplies** (``matched_sets``)
-    are checked as a reader checks them (:func:`check_matched_sets`:
-    members in ``pretrain_held_out``, each set inside one fold and one task set, one case per
-    set), written as ``<name>_matching.parquet`` and fingerprinted under
-    :data:`MATCHING_RECORD_KEY`.
+    A *split*, ``splits/<name>.parquet`` in the dataset folder, says which
+    participants an analysis uses for what: ``riseup.preprocessing.read_frozen_split``
+    describes its columns. *Freezing* it writes, beside the file, a freeze
+    record holding *fingerprints*, short codes computed from who is in which
+    set, which change if anyone moves. A split whose people move afterwards
+    is then refused when it is read, so an analysis can say exactly which
+    people it used. Use this function to save and freeze a split
+    you drew yourself, in Python. ``python -m riseup.run.split``, which draws
+    a split or reads one from a file, saves it through this function too.
 
-    **A frozen name is never given another assignment silently.** Under a name
-    already frozen (its own record, or a legacy ``_FROZEN.json`` naming it):
-    the same sets, folds and task sets return the existing record and write
-    nothing; other sets or folds are refused unless ``overwrite``, which keeps
-    the previous record as ``splits/<name>.frozen.<stamp>.json`` before
-    writing. A split file with no record is not frozen, but replacing it with
-    another assignment is refused too unless ``overwrite``.
+    The function checks the frame as ``read_frozen_split`` checks a file (its
+    Notes list the checks), writes it as ``splits/<name>.parquet`` without
+    its index, as checked (with ``pretrain_set`` where the frame has none,
+    below), and writes the freeze record ``splits/<name>.frozen.json``,
+    holding the fingerprints, the ``provenance`` you give, which says how the
+    split was drawn, and the time. The frame you pass is not changed.
 
-    **Adding task sets** to a split frozen without them -- the same sets and
-    folds, the frame now carrying ``task_set`` -- moves nothing frozen, so it
-    needs no ``overwrite``: the
-    record in force is carried forward whole, its own ``provenance`` and
-    ``frozen`` included (``provenance`` given here is not used), with the two
-    subset keys added; it is rewritten under the same file name (the legacy
-    ``_FROZEN.json`` stays the legacy file), the previous one kept beside it as
-    ``<name>.frozen.<stamp>.json`` (``_FROZEN.<stamp>.json`` for a legacy
-    record). Where the split has matched sets, every set must lie inside one
-    task set. **Changing** frozen task sets (other ones, or none) is a change like
-    any other: refused on a split this package did not freeze, and needing
-    ``overwrite`` elsewhere.
+    A name already frozen is not given another split silently:
 
-    **A split this package did not freeze is never overwritten**, ``overwrite``
-    included (:func:`frozen_by_package`): the legacy ``_FROZEN.json``, or a
-    record frozen with matched sets before the package marked its own. Adding
-    task sets is the one change such a split takes. **Task sets, once frozen, never change on a
-    split with matched sets**, whoever froze it, ``overwrite``
-    included and whatever else changes (the assignment, the folds, the sets):
-    a freeze that would change or remove them is refused, and the changed split
-    is frozen under a new name. Overwriting a split of this package's that had
-    matched sets (and no frozen task sets) with one that has none keeps the old
-    sets beside it (``<name>_matching.<stamp>.parquet``), so no reader holds
-    them to the new split.
+    - the same people in each set and fold, and the same matched sets where
+      they are given: the existing record is returned, so the ``provenance``
+      given is not recorded, and nothing is written, unless the split's file
+      had been deleted, when it is written again from the frame;
+    - the same people in each pre-training set and fold, with ``task_set``
+      added to a split frozen without it: the sets are added without
+      ``overwrite``, since nobody moves. The record is carried forward, its own
+      ``provenance`` and time included, with the new sets' fingerprint added,
+      and the previous record is kept beside it as
+      ``<name>.frozen.<stamp>.json``, ``<stamp>`` the time in UTC
+      (``_FROZEN.<stamp>.json`` for a split recorded in
+      ``splits/_FROZEN.json``);
+    - anything else: refused, unless ``overwrite=True``, which replaces the
+      split and keeps the previous record beside the new one, as above.
 
-    A stratified split (``splits.draw_folds`` with ``strata``) is not stable
-    when the cohort grows: drawing it again on a grown cohort moves people
-    between folds, so it is a new name, or an ``overwrite`` that someone means.
+    A file under the name with no record is not frozen, but it too is
+    replaced by another split only with ``overwrite=True``; with the same
+    people in each set and fold it is frozen, the file written again from
+    the frame.
+
+    Two changes are refused even with ``overwrite=True``. A split whose
+    record RISE UP did not write is not replaced: one recorded in
+    ``splits/_FROZEN.json``, one whose record's ``frozen_by`` names other
+    software, or one whose record has no ``frozen_by`` and holds the
+    fingerprint of matched sets. Adding ``task_set`` is the one change such
+    a split takes. And on a split whose record holds the fingerprints of
+    both its matched sets and its training, model-selection and evaluation
+    sets, a freeze that would change or remove those three sets is refused,
+    so that no choice comes to depend on the evaluation set. Freeze the
+    changed split under a new name.
+
+    When a split that had matched sets is replaced by one frozen without
+    them, the old sets are moved aside, as
+    ``<name>_matching.<stamp>.parquet``, so that nothing reads them as the
+    new split's.
 
     Parameters
     ----------
-    root : Path or str
-        The dataset root, local or ``gs://`` (with ``filesystem``).
+    root : str or pathlib.Path
+        The dataset folder to write into; ``splits/`` is made in it when it
+        does not exist. A cloud location such as ``"gs://bucket/study"`` is
+        accepted when ``filesystem`` is given.
     name : str
-        The split's name, the file's stem (``[A-Za-z0-9._-]``).
+        The split's name, which becomes its file name: only letters, digits,
+        ``.``, ``_`` and ``-``. A split drawn anew is best frozen under a new
+        name (``my_split_v2`` after ``my_split_v1``), so that an analysis
+        already run on the old one still names the people it used.
     frame : pandas.DataFrame
-        One row per participant: ``participant_id``, ``pretrain_set``, optionally
-        ``task_fold`` and ``task_set``, and any other columns (written,
-        never hashed).
+        One row per participant, with these columns:
+
+        - ``participant_id``: the participant's identifier, as text.
+        - ``pretrain_set``, optional: ``pretrain_fit`` for the people a
+          model is pre-trained on, ``pretrain_select`` for those used to
+          choose between models during pre-training, ``pretrain_held_out``
+          for those held out from pre-training, or empty for someone in no
+          set. A study that pre-trains no model gives everyone
+          ``"pretrain_held_out"``, or leaves the column out, which means the
+          same: the split is written with the column, ``pretrain_held_out``
+          on every row, and has the same fingerprint either way. The folds
+          and the three sets below are cut from those people only.
+        - ``task_fold``, optional: each held-out participant's fold, a whole
+          number counted from 0, with no fold empty; empty on every other
+          row.
+        - ``task_set``, optional: each held-out participant's set,
+          ``task_fit``, ``task_select`` or ``task_evaluate``; empty on every
+          other row.
+
+        Any other column is written as it is, and enters no fingerprint.
     provenance : mapping
-        How the split was drawn, JSON-serialisable; ``riseup.run.split`` writes
-        ``strategy``, ``seed``, ``pretrain_held_out_fraction``, ``pretrain_select_fraction``, ``n_folds``
-        and ``fold_rule`` (null for a split with no outer folds),
-        ``stratified_on``, ``balanced_on``, the task sets' source (``subsets``, a
-        mapping from folds; ``fractions``, when drawn from fractions) and
-        ``defaults``.
+        How the split was drawn. Required: it has no default. The function
+        checks only that it is a mapping that can be written as JSON: text,
+        numbers, ``True``, ``False``, ``None``, and lists and mappings of
+        them. Python's ``int`` and ``float`` pass, and so does NumPy's
+        ``float64``, which is a Python ``float``; NumPy's whole numbers, ``float32`` and
+        ``bool_``, and pandas timestamps, are refused (convert them with
+        ``int()``, ``float()``, ``bool()`` or ``str()``). It saves the mapping
+        in the record as JSON gives it back (a tuple becomes a list) and reads
+        nothing in it. Record what someone would need to draw the split
+        again. For a split drawn in Python, as in the example:
+        ``"strategy": "supplied"``, since RISE UP did not draw it;
+        ``source``, how it was drawn, in words; and the ``seed``, the number
+        of folds (``n_folds``) and what it was balanced on (``balanced_on``,
+        a list of ``{"labelling": <label file>}`` or
+        ``{"column": <participants column>}`` in the order balanced). Notes
+        say which entries RISE UP reads later.
     filesystem : pyarrow.fs.FileSystem, optional
-    overwrite : bool
-        Replace a different frozen assignment, keeping the previous record;
-        never one the package did not freeze.
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+    overwrite : bool, default False
+        Replace a split frozen under ``name`` with a different one, or a file
+        under ``name`` that has no record. A previous record is kept beside
+        the new one as ``splits/<name>.frozen.<stamp>.json``. The two changes
+        refused even so are described above.
     subsets_from : mapping, optional
-        Where the frame's task sets came from, recorded under
-        :data:`SUBSETS_RECORD_KEY`: ``{"from": SUBSETS_FROM_FOLDS, "mapping":
-        {...}}`` (``riseup.run.split --add-subsets``, or a draw's default
-        mapping) or ``{"from": SUBSETS_FROM_FRACTIONS, "fractions": {...}}``
-        (``riseup.run.split --fractions``). ``None`` records ``{"from":
-        SUBSETS_SUPPLIED}``. Ignored for a frame without task sets.
+        Where the frame's ``task_set`` came from, saved in the record under
+        ``subsets`` with the time it was frozen:
+        ``{"from": "folds", "mapping": {...}}`` for sets made of whole folds,
+        the mapping naming each set's folds, such as
+        ``{"task_fit": [2, 3, 4], "task_select": [1], "task_evaluate": [0]}``;
+        or ``{"from": "fractions", "fractions": {...}}`` for sets drawn
+        person by person in given shares. By default ``{"from": "supplied"}``,
+        sets the study wrote itself. Like ``provenance``, it must be a mapping
+        that can be written as JSON. It is not used when the frame has no
+        ``task_set``.
     matched_sets : pandas.DataFrame, optional
-        Matched sets a study supplies with the split
-        (``splits.MATCHED_SET_COLUMNS``); the frame must carry outer folds.
-    dry_run : bool
+        Matched sets to freeze with the split: for each case of a label file,
+        the people held out from pre-training it is compared with, and the
+        days each contributes, so that every analysis that reads them
+        compares the same people over the same days. One row per member of a
+        set, with the columns ``set_id`` (a whole number naming the set);
+        ``task``, ``labelling`` and ``case_state`` (the kind of analysis, the
+        label file and the case's category the set is for; the supervised
+        analysis that reads matched sets takes only those whose ``task`` is
+        ``"trait"``); ``role`` (``"case"`` or
+        ``"control"``); ``participant_id``; ``rank`` (0 for the case, 1, 2,
+        … for its controls); ``window_start`` and ``window_end`` (the first
+        and last day the member contributes); and, optionally,
+        ``match_rule`` (0 for the study's own matching rule, 1 to 3 for the
+        fallbacks it tried in turn, the same on every row of a set). The
+        frame must have ``task_fold``. Every member must be in
+        ``pretrain_held_out`` and have days that do not end before they
+        start; each set must have exactly one case, distinct ranks, and lie
+        inside one fold, and inside one of the three sets where the frame has
+        ``task_set``. ``task``, ``labelling`` and ``case_state`` are not
+        checked here: an analysis that finds no set matching its own refuses
+        to run. The sets are written as ``splits/<name>_matching.parquet``
+        and their fingerprint is saved in the record.
+    dry_run : bool, default False
         Make every check and write nothing: the record that would be in force
-        is returned, and what would be refused is refused, so a dry run
-        refuses what the real one would.
+        is returned, and whatever a real call would refuse is refused.
     report : dict, optional
-        Filled with ``written``: whether anything was written (``False`` for a
-        split frozen identically already, or a dry run), and ``unchanged``:
-        whether the split is frozen identically already, so a run writes nothing
-        (a dry run included). How a caller says "nothing written" without
-        restating this function's comparison.
-    task_sets : iterable of str, optional
-        The task sets the split declares (``splits.check_task_set_declaration``):
-        ``None``, all three, each holding someone; ``splits.TWO_TASK_SETS``, a
-        two-set holdout (``task_fit`` empty, ``task_fold`` mirroring the two sets),
-        recorded under :data:`TASK_SETS_RECORD_KEY`. The frame is checked under it.
+        A dictionary to fill with two entries: ``written``, whether anything
+        was written, and ``unchanged``, whether the split was already frozen
+        exactly so. An unchanged split writes nothing, unless its file had
+        been deleted: the file is then written again from the frame.
+    task_sets : list of str, optional
+        The sets the people held out from pre-training are divided among. By
+        default, ``None``, all three, each of which must hold someone when
+        the frame has ``task_set``. ``["task_select", "task_evaluate"]``, in
+        either order, declares a model-selection set and an evaluation set
+        with nobody in the training set, for a method that fits nothing
+        across people, such as one that learns each person from their own
+        recordings. The frame must then have ``task_set``, with no
+        ``task_fit``, and its ``task_fold``, where it has one, must be 1 for
+        the model-selection set and 0 for the evaluation set. The
+        declaration is saved in the record under ``task_sets``, and
+        ``read_frozen_split`` checks the file against it. The three sets
+        listed in any order are the same as the default, and nothing is
+        saved. Any other value is refused.
 
     Returns
     -------
     dict
-        The freeze record in force: the one written (or, with ``dry_run``, that
-        would be), or the existing one.
+        The freeze record in force: the one written (with ``dry_run``, the
+        one that would be), or the existing one when nothing changed. Its
+        entries:
+
+        - ``split``: the name.
+        - ``file``: ``"splits/<name>.parquet"``.
+        - ``assignment_hash``: the fingerprint of who is in which
+          pre-training set, 16 hexadecimal characters.
+        - ``fold_assignment_hash``: the fingerprint of who is in which fold,
+          or ``None`` when the frame has no ``task_fold``.
+        - ``provenance``: as given.
+        - ``frozen``: the time of the freeze, in UTC, to the second, in ISO
+          8601.
+        - ``frozen_by``: the function that wrote the record, by its full
+          name, which is how RISE UP tells its own records from others'.
+        - ``subset_assignment_hash`` and ``subsets``, when the frame has
+          ``task_set``: the fingerprint of who is in which of the three sets,
+          and ``subsets_from`` with the time it was frozen.
+        - ``matching_hash``, with matched sets: their fingerprint.
+        - ``task_sets``, with the declaration
+          ``["task_select", "task_evaluate"]``.
+
+        A record to which ``task_set`` was added keeps its first
+        ``provenance`` and ``frozen``.
 
     Raises
     ------
+    TypeError
+        If ``provenance`` is not given.
     ValueError
-        A bad name; a malformed frame; a provenance that is not JSON; a matched
-        set across task sets; a different assignment, folds or task sets under
-        a frozen name, or under an existing file, without ``overwrite``; or
-        under a name this package did not freeze (a legacy record, or one with
-        ``matching_hash``), with it; other task sets, or none, under a name
-        frozen with matched sets and task sets, with it.
+        If ``root`` is a cloud location and no ``filesystem`` is given; if
+        ``name`` holds a character other than those above; if
+        ``provenance`` or ``subsets_from`` is not a mapping that can be
+        written as JSON; if ``task_sets`` is neither of the two declarations;
+        if the frame fails a check that ``read_frozen_split`` makes; if
+        ``matched_sets`` is given and the frame has no ``task_fold``, or a
+        set fails its checks; if the name is frozen with other pre-training
+        sets, folds, training, model-selection and evaluation sets or matched
+        sets, or holds a file with no record and other sets, and
+        ``overwrite`` is ``False``; if a file under the name has no record
+        and fails a check that ``read_frozen_split`` makes, while
+        ``overwrite`` is ``False``, with that file's error; if the split's
+        record was not written by RISE UP and the freeze would change
+        anything but add ``task_set``, whatever ``overwrite`` says; if the
+        freeze would change or remove the three sets of a split frozen with
+        them and with matched sets, whatever ``overwrite`` says; or if
+        ``task_set`` added to a frozen split would put the members of one of
+        its matched sets in two different sets, or the split's matched-sets
+        file is larger than 3 GiB, RISE UP's budget for one read.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_frozen_split``: read a split back,
+      checked against its freeze record.
+    - ``riseup.preprocessing.list_splits``: the names of the splits a
+      dataset folder holds.
+    - ``riseup.preprocessing.read_participants``: read the participants
+      file, such as the groups a split is balanced on.
+
+    Notes
+    -----
+    RISE UP reads these entries of the record later, where they are
+    present:
+
+    - the dashboard's Study design tab, in its table of splits, describes
+      how each was made from ``provenance``: one whose ``strategy`` is
+      ``"supplied"`` as supplied by the study, with its ``source`` (or "a
+      file" without one); one whose ``strategy`` is ``"hash"``, which is how
+      RISE UP draws, as drawn by RISE UP; an empty one as saved before RISE
+      UP recorded how; and any other as drawn by the study, with its
+      ``strategy`` in quotes. A drawn one is shown with what it records of
+      ``n_folds``, ``fractions``, ``subsets``, ``balanced_on`` and ``seed``;
+    - under a Hold-out or a Nested cross-validation design, the same tab
+      says what the split is balanced on, from ``balanced_on``; under a
+      Hold-out design it also says which folds became which set, from a
+      ``subsets_from`` of ``"folds"`` whose mapping names folds for all
+      three sets;
+    - ``label_versions`` in ``provenance``, a mapping from a label file's
+      name to the ``label_source_version`` the split was drawn from, makes
+      an experiment refuse a task that reads that label file at another
+      version;
+    - ``stratified_on`` in ``provenance``, ``{"labelling": <label file>}``,
+      which ``python -m riseup.run.split`` writes for a split balanced on a
+      label file, changes the advice an experiment gives when it refuses a
+      split because one of its folds holds none of one of the analysis's
+      groups.
+
+    Examples
+    --------
+    The example draws a split by hand, in a copy of the demo dataset
+    ``riseup-demo-study``: 20 invented people, half of them cases and half
+    controls. Make the demo first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    The copy, ``my-freeze_split``, is made where you run the example. Delete
+    it before you run the example again: ``shutil.copytree`` refuses a folder
+    that exists. Each participant's group is in the participants file, which
+    has a row for each recording session of each participant:
+
+    >>> import shutil
+    >>> import pandas as pd
+    >>> from riseup.preprocessing import freeze_split, read_frozen_split, read_participants
+    >>> folder = shutil.copytree("riseup-demo-study", "my-freeze_split")
+    >>> people = read_participants(folder).drop_duplicates("participant_id")
+    >>> people["group"].value_counts().sort_index()
+    group
+    case       10
+    control    10
+    Name: count, dtype: int64
+
+    The split shuffles the people with a seed and deals each group in turn
+    into five folds, so that every fold holds two cases and two controls.
+    Fold 0 becomes the evaluation set, fold 1 the model-selection set and
+    the others the training set. The demo pre-trains no model, so everyone
+    is held out from pre-training:
+
+    >>> people = people.sample(frac=1, random_state=7)
+    >>> split = pd.DataFrame({
+    ...     "participant_id": people["participant_id"],
+    ...     "pretrain_set": "pretrain_held_out",
+    ...     "task_fold": people.groupby("group").cumcount() % 5,
+    ... })
+    >>> split["task_set"] = split["task_fold"].map({0: "task_evaluate", 1: "task_select"}).fillna("task_fit")
+    >>> pd.crosstab(people["group"], split["task_fold"])
+    task_fold  0  1  2  3  4
+    group
+    case       2  2  2  2  2
+    control    2  2  2  2  2
+
+    The provenance says how the split was drawn, so that it can be drawn
+    again, and ``subsets_from`` which folds became which set:
+
+    >>> how = {
+    ...     "strategy": "supplied",
+    ...     "source": "a seeded shuffle in pandas, each group dealt to the folds in turn",
+    ...     "seed": 7,
+    ...     "n_folds": 5,
+    ...     "balanced_on": [{"column": "group"}],
+    ... }
+    >>> made = {"from": "folds", "mapping": {"task_fit": [2, 3, 4], "task_select": [1], "task_evaluate": [0]}}
+    >>> record = freeze_split(folder, "by_hand", split, provenance=how, subsets_from=made)
+    >>> list(record)
+    ['split', 'file', 'assignment_hash', 'fold_assignment_hash', 'provenance', 'frozen', 'frozen_by', 'subset_assignment_hash', 'subsets']
+    >>> record["file"], record["frozen"], record["frozen_by"]
+    ('splits/by_hand.parquet', '…+00:00', 'riseup…freeze_split')
+
+    It reads back, checked against its record:
+
+    >>> read_frozen_split(folder, "by_hand").subsets_frozen
+    True
+
+    The same split again writes nothing, and a split with other folds is
+    refused under the same name:
+
+    >>> report = {}
+    >>> again = freeze_split(folder, "by_hand", split, provenance=how, subsets_from=made, report=report)
+    >>> report
+    {'written': False, 'unchanged': True}
+    >>> other = split.assign(task_fold=(split["task_fold"] + 1) % 5)
+    >>> freeze_split(folder, "by_hand", other, provenance=how, subsets_from=made)
+    Traceback (most recent call last):
+        ...
+    ValueError: split 'by_hand' is frozen (splits/by_hand.frozen.json) with another assignment, other outer folds or other matched sets. …
     """
     import datetime as dt
     import io as _io
 
+    root = paths.location(root, filesystem)
     if not schema.ID_PATTERN.fullmatch(name):
         raise ValueError(f"{name!r} is not a split name: it becomes a file name ({schema.ID_PATTERN.pattern})")
     try:
@@ -876,6 +1499,8 @@ def freeze_split(
             if not frozen_by_package(previous, previous_name):
                 cause = ("its record is the legacy " + FROZEN_RECORD_FILENAME
                          if previous_name == FROZEN_RECORD_FILENAME
+                         else f"its record says it was frozen by {previous[FROZEN_BY_KEY]!r}"
+                         if FROZEN_BY_KEY in previous
                          else f"its record carries {MATCHING_RECORD_KEY!r} (frozen matched sets) and no "
                               f"{FROZEN_BY_KEY!r}")
                 raise ValueError(
@@ -934,7 +1559,7 @@ def freeze_split(
         record_name = frozen_record_file(name)
     if dry_run:
         return record
-    stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
+    stamp = now.strftime(_STAMP_FORMAT)
     if previous is not None:
         kept = (f"_FROZEN.{stamp}.json" if carried is not None and previous_name == FROZEN_RECORD_FILENAME
                 else f"{name}.frozen.{stamp}.json")
@@ -1004,7 +1629,7 @@ def subsets_from_frozen_folds(
             f"{SPLITS_DIRNAME}/{frozen.name}.parquet already carries task sets its freeze record does not "
             "fingerprint (a study's own, perhaps), and these made from the folds differ: they are not replaced "
             "silently. Freeze them as they are (split_files.freeze_split with the file as it stands), or ask for "
-            "them to be replaced (overwrite=True; riseup.run.split --data-root <root> --add-subsets --overwrite)")
+            "them to be replaced (overwrite=True)")
     return frame, used
 
 
@@ -1015,6 +1640,7 @@ def add_subsets(
     *,
     filesystem=None,
     byte_budget: int | None = None,
+    force_full_read: bool = False,
     overwrite: bool = False,
     dry_run: bool = False,
 ) -> dict:
@@ -1037,9 +1663,10 @@ def add_subsets(
     Raises
     ------
     ValueError
-        What :func:`subsets_from_frozen_folds` or :func:`freeze_split` refuses.
+        What :func:`read_frozen_split`, :func:`subsets_from_frozen_folds` or :func:`freeze_split` refuses.
     """
-    frozen = read_frozen_split(root, name, filesystem=filesystem, byte_budget=byte_budget)
+    frozen = read_frozen_split(root, name, filesystem=filesystem, byte_budget=byte_budget,
+                               force_full_read=force_full_read)
     frame, used = subsets_from_frozen_folds(frozen, mapping, replace=overwrite)
     return freeze_split(root, name, frame, provenance=frozen.record.get("provenance") or {}, filesystem=filesystem,
                         overwrite=overwrite, subsets_from={"from": SUBSETS_FROM_FOLDS, "mapping": used},
@@ -1047,7 +1674,11 @@ def add_subsets(
 
 
 def record_file_in_force(root: paths.StorePath, name: str, *, filesystem=None) -> str | None:
-    """The file name of split ``name``'s freeze record in force (its own, or the legacy one naming it), or ``None``."""
+    """The file name of split ``name``'s freeze record in force (its own, or the legacy one naming it), or ``None``.
+
+    A cloud ``root`` without ``filesystem`` raises ``ValueError``.
+    """
+    root = paths.location(root, filesystem)
     record, record_name = _read_record(root, name, filesystem)
     return None if record is None else record_name
 
@@ -1134,6 +1765,7 @@ def read_matched_sets(
     filesystem=None,
     allow_unfrozen: bool = False,
     byte_budget: int | None = None,
+    force_full_read: bool = False,
 ) -> pd.DataFrame:
     """Read the matched sets of a frozen split, checked against the split and its record.
 
@@ -1148,6 +1780,8 @@ def read_matched_sets(
         Off by default: sets nobody froze may still change.
     byte_budget : int, optional
         ``io/budget.BYTE_BUDGET_WARN`` when ``None``.
+    force_full_read : bool
+        Read the file whatever its size (``--force-full-read``).
 
     Returns
     -------
@@ -1159,21 +1793,22 @@ def read_matched_sets(
     ------
     FileNotFoundError
         No matched-sets file.
+    MatchedSetsNotFrozen
+        The record holds no fingerprint of them (without ``allow_unfrozen``).
     ValueError
         Missing or malformed columns; a member outside ``pretrain_held_out``; a set across
         outer folds or task sets, or without exactly one case; a window ending before it
-        starts; a fingerprint other than the record's, or none (without
-        ``allow_unfrozen``); over the byte budget.
+        starts; a fingerprint other than the record's; over the byte budget
+        (``io.budget.OverBudget``), unless ``force_full_read``; a cloud
+        ``root`` without ``filesystem``.
     """
+    root = paths.location(root, filesystem)
     directory = paths.join(root, SPLITS_DIRNAME)
     where = f"{SPLITS_DIRNAME}/{matching_file(frozen.name)}"
     path = paths.join(directory, matching_file(frozen.name))
     if not paths.exists(path, filesystem):
         raise FileNotFoundError(f"split {frozen.name!r} has no matched sets: {where} does not exist")
-    limit = budget.BYTE_BUDGET_WARN if byte_budget is None else byte_budget
-    size = paths.size(path, filesystem)
-    if size > limit:
-        raise ValueError(f"{where} is {budget.human(size)}, above the byte budget of {budget.human(limit)}")
+    _price(path, where, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
     frame = check_matched_sets(
         _read_parquet(path, filesystem), task_folds=frozen.task_folds,
         task_sets=frozen.task_sets if splits.TASK_SET_COLUMN in frozen.frame.columns else None, where=where)
@@ -1183,7 +1818,7 @@ def read_matched_sets(
         if not allow_unfrozen:
             held = (f"{frozen.record_file} records no {MATCHING_RECORD_KEY}" if frozen.record is not None
                     else f"split {frozen.name!r} was read with no freeze record")
-            raise ValueError(f"{where} is not frozen: {held}; pass allow_unfrozen=True to read it anyway")
+            raise MatchedSetsNotFrozen(f"{where} is not frozen: {held}; pass allow_unfrozen=True to read it anyway")
     elif computed != recorded:
         raise ValueError(f"{where} holds matched sets {computed}, and {frozen.record_file} froze {recorded}: "
                          "the file changed after it was frozen")
@@ -1296,6 +1931,53 @@ def check_label_versions(frozen: FrozenSplit, versions: t.Mapping[str, str]) -> 
                          "freeze needs a new split (a new name), drawn on it.")
 
 
+def recorded_cut_points(frozen: FrozenSplit, column: str, *, groups: int) -> tuple[float, ...]:
+    """The cut points a split's freeze record holds for a participants column: the bands its study drew it with.
+
+    Read from the record's provenance under ``<column>_cut_points`` (:data:`CUT_POINTS_SUFFIX`). A value's band
+    among them is ``tables.bands.band_of``'s. A record without them, or with others than ``groups`` bands need, is
+    refused: nothing is cut in their place.
+
+    Parameters
+    ----------
+    frozen : FrozenSplit
+        The split, as :func:`read_frozen_split` returns it.
+    column : str
+        The participants column the study banded.
+    groups : int
+        The number of bands the reader asks for, at least 2: one more than the cut points.
+
+    Returns
+    -------
+    tuple of float
+        ``groups − 1`` cut points, ascending. Equal ones are possible: they leave a band empty.
+
+    Raises
+    ------
+    ValueError
+        The split has no freeze record; its provenance holds no cut points of ``column``; they are not ascending
+        finite numbers; or they are not ``groups − 1``.
+    """
+    key = f"{column}{CUT_POINTS_SUFFIX}"
+    if frozen.record is None:
+        raise ValueError(f"split {frozen.name!r} has no freeze record, so nothing records the cut points of "
+                         f"{column!r} it was drawn with ({key})")
+    provenance = frozen.record.get("provenance") or {}
+    if key not in provenance:
+        raise ValueError(f"the freeze record of split {frozen.name!r} ({SPLITS_DIRNAME}/{frozen.record_file}) holds "
+                         f"no {key} in its provenance: it does not say where {column!r} was cut into bands")
+    held = provenance[key]
+    numbers = isinstance(held, (list, tuple)) and all(
+        isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in held)
+    if not numbers or any(b < a for a, b in zip(held, held[1:])):
+        raise ValueError(f"the freeze record of split {frozen.name!r} holds {key} {held!r}, not a list of ascending "
+                         "finite numbers")
+    if len(held) != int(groups) - 1:
+        raise ValueError(f"the freeze record of split {frozen.name!r} holds {len(held)} cut point(s) of {column!r} "
+                         f"({key}), which make {len(held) + 1} band(s), not the {groups} asked for")
+    return tuple(float(c) for c in held)
+
+
 def frozen_label_versions(root: paths.StorePath, *, filesystem=None) -> dict[str, dict[str, str]]:
     """What every frozen split on a root was drawn on: ``{split: {labelling: label_source_version}}``.
 
@@ -1314,7 +1996,13 @@ def frozen_label_versions(root: paths.StorePath, *, filesystem=None) -> dict[str
     -------
     dict
         Sorted by split; a split whose record names no labelling is left out.
+
+    Raises
+    ------
+    ValueError
+        A cloud ``root`` without ``filesystem``.
     """
+    root = paths.location(root, filesystem)
     directory = paths.join(root, SPLITS_DIRNAME)
     if not paths.exists(directory, filesystem):
         return {}
@@ -1364,5 +2052,5 @@ def refuse_named_labels(frozen: t.Mapping[str, t.Mapping[str, str]], names: t.It
     if clashes:
         raise ValueError("; ".join(
             f"split {split} was frozen on {labellings}, which this run writes: move that split's files out of the "
-            f"root's labels/ and splits/ (for example under cohort/archive/{split}/) first"
+            f"root's labels/ and splits/ (for example under novelty/archive/{split}/) first"
             for split, labellings in clashes.items()))

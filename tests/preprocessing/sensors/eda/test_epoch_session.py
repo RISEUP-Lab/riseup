@@ -239,10 +239,12 @@ def test_a_participant_whose_sessions_disagree_on_temperature():
             "n_samples": n_eda,
         }
         sessions.append(session)
-    with pytest.warns(UserWarning, match="sessions disagree on the 'temperature' channel"):
-        raw, _ = adapt.adapt_subject(sessions)
+    raw, _ = adapt.adapt_subject(sessions)
     frame = raw["eda"]
     assert frame["temperature"].isna().any() and frame["temperature"].notna().any()
+    # The accelerometer frame keeps it the same way, so temp_avg is empty for that session alone.
+    accelerometer = raw["accelerometer"].set_index("session_id")["temperature"]
+    assert accelerometer.loc["1000002"].isna().all() and accelerometer.drop("1000002").notna().all()
 
     reports = {
         session_id: eda.epoch_session(chunk, epoch_length_s=60, fs=FS)["qc"]
@@ -267,3 +269,26 @@ def test_a_length_that_does_not_tile_a_day_is_refused_before_any_processing(monk
     monkeypatch.setattr(quality, "despike", _unreachable)
     with pytest.raises(ValueError, match="divide 86400"):
         eda.epoch_session(_chunk(np.full(400, 2.0)), epoch_length_s=7, fs=FS)
+
+
+@pytest.mark.parametrize("fs", [FS, None], ids=["given", "inferred"])
+def test_a_tolerance_below_one_sampling_interval_is_refused_before_the_filter(monkeypatch, fs):
+    """At 4 Hz a tolerance of 0.2 s made each of a session's intervals a hole, so
+    no stretch was filtered and every response count was empty. It is refused
+    once the rate is known, given or read from the times, before the filter."""
+    from riseup.preprocessing.sensors.eda import quality
+
+    def _unreachable(*args, **kwargs):  # pragma: no cover - the point is it is never called
+        raise AssertionError("the filter ran before the tolerance was checked")
+
+    monkeypatch.setattr(quality, "despike", _unreachable)
+    with pytest.raises(ValueError, match="less than one sampling interval"):
+        eda.epoch_session(_chunk(np.full(400, 2.0)), epoch_length_s=60, fs=fs, max_gap_s=0.2)
+
+
+def test_a_tolerance_of_one_sampling_interval_changes_nothing_on_a_session_without_a_hole():
+    chunk = _chunk(_simulated())
+    baseline = eda.epoch_session(chunk, epoch_length_s=60, fs=FS)
+    tight = eda.epoch_session(chunk, epoch_length_s=60, fs=FS, max_gap_s=1 / FS)
+    pd.testing.assert_frame_equal(baseline["epochs"], tight["epochs"])
+    assert tight["qc"]["n_breaks"] == 0

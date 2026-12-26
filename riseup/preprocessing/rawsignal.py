@@ -140,6 +140,42 @@ EDA_COLUMN: str = "eda"
 BVP_COLUMN: str = "bvp"
 
 # ---------------------------------------------------------------------------
+# A session without a sensor's samples
+# ---------------------------------------------------------------------------
+#
+# A session may hold no sample of a sensor the run asked for while the
+# participant's other sessions do, or none of them does. The participant is
+# built from what there is: the pipeline gives that session no frame of the
+# sensor, and its channels stay empty. Only the adapter knows why there is no
+# sample -- the session's file is missing, the file or stream held no sample, or
+# every block was too short to keep -- so it says so in the metadata it hands the
+# pipeline, under the key below, in the words below, and the pipeline writes the
+# reason into the session's quality record. A session the adapter says nothing
+# about held no sample (NO_SAMPLES).
+
+#: Metadata key: why a session holds no sample of a sensor the run asked for, as
+#: ``{session_id: {modality: reason}}``, each reason one of :data:`NO_FILE`,
+#: :data:`NO_SAMPLES` and :data:`NO_LONG_BLOCK`. Only sessions without a
+#: sensor's samples are named; an adapter whose streams cannot be missing gives
+#: none.
+NO_SAMPLE_REASONS_KEY: str = "no_sample_reasons"
+
+#: The session has no file of the sensor's stream (an E4 session without
+#: ``EDA.csv``).
+NO_FILE: str = "no file"
+
+#: The session's file or stream holds no sample (an E4 file with its header
+#: alone, or of no bytes; an EmbracePlus stream with no sample in any file).
+NO_SAMPLES: str = "no samples"
+
+#: The session's stream holds samples, but in no block long enough to keep (an
+#: EmbracePlus stream whose every block is shorter than ``min_block_s``).
+NO_LONG_BLOCK: str = "no block long enough"
+
+#: Every reason, in the order above.
+NO_SAMPLE_REASONS: tuple[str, ...] = (NO_FILE, NO_SAMPLES, NO_LONG_BLOCK)
+
+# ---------------------------------------------------------------------------
 # The accelerometer's rails
 # ---------------------------------------------------------------------------
 #

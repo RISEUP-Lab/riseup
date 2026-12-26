@@ -23,23 +23,33 @@ carrying a second modality gets ``ses-YYY/<modality>/`` for each without the
 session id being repeated per modality. A subject uses one layout or the
 other, never both.
 
+One device per person at a time: a subject two of whose sessions overlap in
+time, or meet inside one minute, is refused (``ParticipantRefused``) before any
+signal is read, from each file's first and last blocks
+(:func:`refuse_sessions_sharing_a_minute`). The folder check reports the same
+pairs as a warning, by the same rule.
+
 Reading itself is delegated to
 ``sensors/accelerometer/readers.read_raw_signal``, which owns every
 raw-accelerometer format and the reasoning behind each backend choice. Nothing
-about ``.cwa`` parsing lives here.
+about ``.cwa`` parsing lives here: a session's span comes from
+``cwa_reader.read_span``.
 """
 
 import json
 from pathlib import Path
 
+import pandas as pd
 from tqdm.auto import tqdm
 
 from riseup.preprocessing import timebase
 from riseup.preprocessing.datasets import layout
 from riseup.preprocessing.io import canonical
+from riseup.preprocessing.provenance import ParticipantRefused
+from riseup.preprocessing.sensors.accelerometer import cwa_reader
 from riseup.preprocessing.sensors.accelerometer import readers
 
-#: Extension of an Axivity device's raw files.
+#: Extension of an Axivity device's raw files, matched in any case.
 RAW_SUFFIX: str = ".cwa"
 
 #: Per-session metadata file inside ``sourcedata/``. **Required**: see
@@ -130,7 +140,8 @@ def find_sessions(data_root, subject_id: str) -> list[dict]:
         directory has none. Raised rather than skipped: a session folder with
         no modality folder is a malformed dataset, not an empty one.
     ValueError
-        If a session does not contain exactly one ``.cwa`` file -- ambiguity
+        If a session does not contain exactly one ``.cwa`` file (the
+        extension in any case) -- ambiguity
         here would mean silently picking one recording over another -- or if
         the subject holds both layouts, whose flat recording would otherwise
         never be read.
@@ -159,7 +170,11 @@ def find_sessions(data_root, subject_id: str) -> list[dict]:
 
     sessions = []
     for session_id, session_dir in pairs:
-        raw_files = sorted(session_dir.glob(f"*{RAW_SUFFIX}"))
+        # The extension in any case (`.cwa`, `.CWA`): a glob pattern is matched
+        # by case on macOS and Linux, and both cases occur.
+        raw_files = sorted(
+            p for p in session_dir.iterdir() if p.is_file() and p.suffix.lower() == RAW_SUFFIX
+        )
         if len(raw_files) != 1:
             raise ValueError(
                 f"expected exactly one {RAW_SUFFIX} file in {session_dir}, "
@@ -173,6 +188,131 @@ def find_sessions(data_root, subject_id: str) -> list[dict]:
             }
         )
     return sessions
+
+
+#: How a study keeps one of two sessions that overlap in time, in the words of the folder check and of the
+#: participant's refusal.
+KEEP_ONE: str = (
+    "RISE UP holds one device per person at a time and does not choose between two recordings: "
+    "keep one of the two (move the other's folder out of sourcedata/), or correct the session "
+    "folders if a recording was filed under the wrong participant."
+)
+
+#: The columns of :func:`session_spans`' frame.
+SPAN_COLUMNS: tuple[str, ...] = ("participant_id", "session_id", "start", "end")
+
+
+def session_spans(subject_id: str, sessions: list[dict]) -> tuple[pd.DataFrame, int]:
+    """When each of a participant's sessions starts and ends, from its ``.cwa`` file's first and last blocks.
+
+    Each span is the file's own, by the device's clock
+    (``cwa_reader.read_span``: the header and the first and last readable
+    data blocks, never the samples), so the cost does not grow with the
+    recording. A file the reader cannot place (not a CWA file, or one with no
+    readable block) is counted rather than placed: reading its signal is what
+    reports it.
+
+    Parameters
+    ----------
+    subject_id : str
+        The participant, e.g. ``"sub-001"``.
+    sessions : list of dict
+        The participant's sessions, as :func:`find_sessions` gives them.
+
+    Returns
+    -------
+    tuple of (pandas.DataFrame, int)
+        The spans, one row per placed session (:data:`SPAN_COLUMNS`, naive
+        times), and how many sessions could not be placed.
+    """
+    rows, unplaced = [], 0
+    for session in sessions:
+        try:
+            span = cwa_reader.read_span(session["raw_path"])
+        except (OSError, ValueError):
+            span = None
+        if span is None:
+            unplaced += 1
+        else:
+            rows.append((subject_id, session["session_id"], *span))
+    spans = pd.DataFrame(rows, columns=list(SPAN_COLUMNS)).astype(
+        {"start": "datetime64[ns]", "end": "datetime64[ns]"})
+    return spans, unplaced
+
+
+def sessions_sharing_a_minute(spans: pd.DataFrame) -> list[tuple[str, str]]:
+    """The pairs of a participant's sessions that overlap in time or meet inside one minute. **Pure.**
+
+    Each span is widened to whole minutes, its start rounded down and its end
+    up, and two spans of one participant clash when one starts before the
+    other ends (``timebase.overlapping_spans``); spans that only touch do not.
+    Two sessions that overlap, or that meet inside one minute, would each give
+    a row for the same epoch at the default (and longest) epoch length, 60
+    seconds, which the canonical tables refuse only once every session has
+    been processed. An epoch of fewer seconds lies inside one minute, so
+    sessions that pass at 60 seconds pass at every epoch length.
+
+    Parameters
+    ----------
+    spans : pandas.DataFrame
+        :data:`SPAN_COLUMNS`, as :func:`session_spans` gives them, for one
+        participant or several.
+
+    Returns
+    -------
+    list of tuple of (str, str)
+        ``(participant_id, words)`` for each pair, ordered by participant and
+        start, ``words`` naming both sessions with their first and last times
+        and whether they overlap or meet inside one minute. Empty when none
+        clash.
+    """
+    widened = spans.assign(from_minute=spans["start"].dt.floor("min"), to_minute=spans["end"].dt.ceil("min"))
+    pairs = timebase.overlapping_spans(widened, group="participant_id", start="from_minute", end="to_minute")
+
+    def told(label) -> str:
+        row = widened.loc[label]
+        return f"{row['session_id']} ({row['start']:%Y-%m-%d %H:%M:%S} to {row['end']:%Y-%m-%d %H:%M:%S})"
+
+    found = []
+    for subject, earlier, later in pairs.itertuples(index=False):
+        how = ("overlap" if widened.loc[later, "start"] < widened.loc[earlier, "end"]
+               else "meet inside one minute")
+        found.append((str(subject), f"{told(earlier)} and {told(later)} {how}"))
+    return found
+
+
+def refuse_sessions_sharing_a_minute(subject_id: str, sessions: list[dict]) -> None:
+    """Refuse a participant two of whose sessions overlap in time or meet inside one minute, reading no signal.
+
+    One device per person at a time: the two would give two rows for one
+    epoch, and RISE UP does not choose between two recordings. The spans are
+    read from each file's first and last blocks (:func:`session_spans`) and
+    compared by :func:`sessions_sharing_a_minute`. A participant with one
+    session has nothing to compare, and a file that cannot be placed is left
+    to the read, which reports it.
+
+    Parameters
+    ----------
+    subject_id : str
+        The participant, e.g. ``"sub-001"``.
+    sessions : list of dict
+        The participant's sessions, as :func:`find_sessions` gives them.
+
+    Raises
+    ------
+    riseup.preprocessing.provenance.ParticipantRefused
+        Two sessions clash; the message names each pair with its times, and
+        how to keep one.
+    """
+    if len(sessions) < 2:
+        return
+    spans, _ = session_spans(subject_id, sessions)
+    clashes = sessions_sharing_a_minute(spans)
+    if clashes:
+        raise ParticipantRefused(
+            f"{'; '.join(f'sessions {words}' for _, words in clashes)}, and two such sessions would "
+            f"both give a row for the same minute. {KEEP_ONE} Then build the tables again with --overwrite."
+        )
 
 
 #: The study acronym declared in the root's ``dataset_description.json`` -- the
@@ -219,7 +359,7 @@ def read_sidecar(sidecar_path) -> dict:
     if not sidecar_path.is_file():
         raise FileNotFoundError(
             f"no {SIDECAR_NAME} at {sidecar_path}: every session needs one, declaring at "
-            f"least {list(REQUIRED_SIDECAR_KEYS)}"
+            f"least {', '.join(REQUIRED_SIDECAR_KEYS)}"
         )
     try:
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
@@ -229,7 +369,7 @@ def read_sidecar(sidecar_path) -> dict:
         raise ValueError(f"{sidecar_path} must hold a JSON object")
     missing = [k for k in REQUIRED_SIDECAR_KEYS if not sidecar.get(k)]
     if missing:
-        raise ValueError(f"{sidecar_path} lacks {missing}, which every session must declare")
+        raise ValueError(f"{sidecar_path} lacks {', '.join(missing)}, which every session must declare")
     try:
         timebase.validate_timezone(sidecar["RecordingTimezone"])
     except Exception as exc:  # ZoneInfoNotFoundError, or a non-string value
@@ -307,8 +447,18 @@ def fetch_subject(data_root, subject_id: str, *, progress: bool = True) -> list[
         than of a session, but it rides on each session dict because that dict
         is the whole of ``adapt()``'s input: anything not on it is something
         the pure half would have to go to disk for.
+
+    Raises
+    ------
+    riseup.preprocessing.provenance.ParticipantRefused
+        Two of the subject's sessions overlap in time or meet inside one
+        minute (:func:`refuse_sessions_sharing_a_minute`), found from each
+        file's first and last blocks before any signal is read.
     """
     sessions = find_sessions(data_root, subject_id)
+    # One device per person at a time, before any signal is read: two sessions that would fill one minute refuse
+    # the participant, whom a build records and leaves out; the epochs gate's uniqueness stays the backstop.
+    refuse_sessions_sharing_a_minute(subject_id, sessions)
     acronym = read_dataset_acronym(data_root)
     fetched = []
     for s in tqdm(

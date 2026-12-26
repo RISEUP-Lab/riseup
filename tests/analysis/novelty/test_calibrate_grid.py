@@ -26,31 +26,31 @@ def _labels(grid) -> list[str]:
 
 def test_the_blocks_expand_in_order_each_m_outer():
     grid = calibrate.parse_grid("g", BUDGET, [{"top_m": [1, 2], "alarm_policies": BASE},
-                                              {"top_m": [1], "alarm_policies": DOMAIN}], refractory=90)
+                                              {"top_m": [1], "alarm_policies": DOMAIN}], quiet_period=90)
     assert _labels(grid) == ["M1:threshold", "M1:k_of_n(2,3)", "M1:cusum(0.5)", "M2:threshold", "M2:k_of_n(2,3)",
                              "M2:cusum(0.5)", "M1:domain_cusum(0.1,r1)", "M1:domain_ewma(0.05,r2)"]
     assert grid.top_m == (1, 2)
     assert [p.label() for p in grid.policies] == ["threshold", "k_of_n(2,3)", "cusum(0.5)", "domain_cusum(0.1,r1)",
                                                  "domain_ewma(0.05,r2)"]
-    assert grid.budgets == BUDGET and grid.refractory == 90
+    assert grid.budgets == BUDGET and grid.quiet_period == 90
 
 
 def test_parse_downstream_is_one_block_of_parse_grid():
-    one = calibrate.parse_downstream(BUDGET, [1, 2], BASE, refractory=7)
-    assert one == calibrate.parse_grid("anything", BUDGET, [{"top_m": [1, 2], "alarm_policies": BASE}], refractory=7)
+    one = calibrate.parse_downstream(BUDGET, [1, 2], BASE, quiet_period=7)
+    assert one == calibrate.parse_grid("anything", BUDGET, [{"top_m": [1, 2], "alarm_policies": BASE}], quiet_period=7)
 
 
 def test_the_record_is_the_ordered_configurations_whatever_the_blocks_or_the_name():
-    one = calibrate.parse_grid("a", BUDGET, [{"top_m": [1, 2], "alarm_policies": BASE[:1]}], refractory=7)
+    one = calibrate.parse_grid("a", BUDGET, [{"top_m": [1, 2], "alarm_policies": BASE[:1]}], quiet_period=7)
     two = calibrate.parse_grid("b", BUDGET, [{"top_m": [1], "alarm_policies": BASE[:1]},
-                                             {"top_m": [2], "alarm_policies": BASE[:1]}], refractory=7)
+                                             {"top_m": [2], "alarm_policies": BASE[:1]}], quiet_period=7)
     assert one.record() == two.record()
     assert one.record()["configurations"] == [{"top_m": 1, "alarm_policy": {"policy": "threshold"}},
                                               {"top_m": 2, "alarm_policy": {"policy": "threshold"}}]
-    assert set(one.record()) == {"budget", "configurations", "refractory_days", "population", "candidates",
-                                 "threshold_rule"}
+    assert set(one.record()) == {"budget", "configurations", "quiet_period_days", "population", "candidates",
+                                 "threshold_rule", "choice"}
     # Another order is another grid: an exact tie is drawn over the tied labels in the grid's order.
-    other = calibrate.parse_grid("a", BUDGET, [{"top_m": [2, 1], "alarm_policies": BASE[:1]}], refractory=7)
+    other = calibrate.parse_grid("a", BUDGET, [{"top_m": [2, 1], "alarm_policies": BASE[:1]}], quiet_period=7)
     assert runs.h16(other.record()) != runs.h16(one.record())
 
 
@@ -58,7 +58,7 @@ def test_the_values_of_m_have_one_definition():
     assert scorer.TOP_M is models_schema.TOP_M == (1, 2)
     with pytest.raises(ValueError, match=r"alarm_grids\.g\[0\]: top_m is a non-empty list of distinct values among "
                                          r"\[1, 2\]"):
-        calibrate.parse_grid("g", BUDGET, [{"top_m": [3], "alarm_policies": BASE}], refractory=7)
+        calibrate.parse_grid("g", BUDGET, [{"top_m": [3], "alarm_policies": BASE}], quiet_period=7)
 
 
 @pytest.mark.parametrize("grid, message", [
@@ -71,11 +71,11 @@ def test_the_values_of_m_have_one_definition():
 ])
 def test_a_grid_off_its_form_is_refused_naming_where(grid, message):
     with pytest.raises(ValueError, match=message):
-        calibrate.parse_grid("g", BUDGET, grid, refractory=7)
+        calibrate.parse_grid("g", BUDGET, grid, quiet_period=7)
 
 
 def test_the_budget_and_the_quiet_period_are_checked_for_every_grid():
     with pytest.raises(ValueError, match="budget is"):
-        calibrate.parse_grid("g", {"strict": 0}, [{"top_m": [1], "alarm_policies": BASE}], refractory=7)
+        calibrate.parse_grid("g", {"strict": 0}, [{"top_m": [1], "alarm_policies": BASE}], quiet_period=7)
     with pytest.raises(ValueError, match="at least one day"):
-        calibrate.parse_grid("g", BUDGET, [{"top_m": [1], "alarm_policies": BASE}], refractory=0)
+        calibrate.parse_grid("g", BUDGET, [{"top_m": [1], "alarm_policies": BASE}], quiet_period=0)

@@ -134,7 +134,7 @@ def test_the_package_docstring_describes_every_metric_module_as_built():
 
     here = Path(metrics.__file__).parent
     modules = sorted(p.stem for p in here.glob("*.py") if p.stem not in {"__init__", "registry"})
-    assert modules == ["classification", "clustering", "episodes", "regression", "values"]
+    assert modules == ["classification", "clustering", "draws", "episodes", "regression", "values"]
     for name in modules:
         assert f"``{name}`` --" in metrics.__doc__, name
     assert "not written yet" not in metrics.__doc__

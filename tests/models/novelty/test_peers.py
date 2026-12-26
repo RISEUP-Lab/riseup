@@ -12,6 +12,7 @@ import pytest
 
 from riseup.models.novelty import peers
 from riseup.preprocessing import schema
+from riseup.preprocessing.outcomes import split_files
 
 
 # --- the sets and the bands ----------------------------------------------------------------------------------------
@@ -39,6 +40,64 @@ def test_a_band_is_the_quantile_band_a_cut_point_going_to_the_upper_one_and_nan_
         peers.cut_points(values, 1)
     with pytest.raises(ValueError, match="no value"):
         peers.cut_points(np.array([np.nan]), 3)
+
+
+# --- where the cut points come from --------------------------------------------------------------------------------
+
+OWN = {"column": "height", "groups": 3}
+SPLITS = {**OWN, "cuts": "split"}
+
+
+def _split(root, name="mine", **provenance):
+    frame = pd.DataFrame({"participant_id": pd.array(["a", "b", "c"], dtype="string"),
+                          "pretrain_set": pd.array(["pretrain_fit", "pretrain_select", "pretrain_held_out"],
+                                                   dtype="string")})
+    split_files.freeze_split(root, name, frame, provenance=provenance)
+
+
+def test_the_cut_points_are_the_peers_own_without_the_key_and_the_splits_with_it(tmp_path):
+    _split(tmp_path, height_cut_points=[1.5, 1.7], born_cut_points=[1960])
+    assert peers.cuts_from(OWN) == peers.CUTS_FROM_PEERS and peers.cuts_from(SPLITS) == peers.CUTS_FROM_SPLIT
+    # Nothing is read where no column asks for them: no such split is on the root.
+    assert peers.split_cut_points(tmp_path, split="no_such_split", banded=[OWN]) is None
+    recorded = peers.split_cut_points(tmp_path, split="mine", banded=[SPLITS, {"column": "born", "groups": 2}])
+    assert recorded == {"height": [1.5, 1.7]}
+    values = np.array([1.0, 1.1, 1.2, 1.3, 1.6, 1.9, np.nan])
+    assert peers.cuts_in_force(OWN, values, None) == pytest.approx(peers.cut_points(values, 3))
+    # The split's, whatever the values' own quantiles are.
+    got = peers.cuts_in_force(SPLITS, values, recorded)
+    assert got.tolist() == [1.5, 1.7]
+    assert peers.band_of(values, got).tolist() == [0, 0, 0, 0, 1, 2, -1]
+
+
+def test_the_splits_cut_points_are_refused_where_they_are_missing_and_never_cut_in_their_place(tmp_path):
+    _split(tmp_path, "without")
+    _split(tmp_path, "two_bands", height_cut_points=[1.6])
+    with pytest.raises(ValueError, match="holds no height_cut_points"):
+        peers.split_cut_points(tmp_path, split="without", banded=[SPLITS])
+    with pytest.raises(ValueError, match="not the 3 asked for"):
+        peers.split_cut_points(tmp_path, split="two_bands", banded=[SPLITS])
+    (tmp_path / "splits" / "without.frozen.json").unlink()
+    with pytest.raises(ValueError, match="without"):
+        peers.split_cut_points(tmp_path, split="without", banded=[SPLITS])
+    values = np.array([1.0, 2.0, 3.0])
+    for given in (None, {}, {"born": [1960.0, 1970.0]}):
+        with pytest.raises(ValueError, match="were not given"):
+            peers.cuts_in_force(SPLITS, values, given)
+    with pytest.raises(ValueError, match="every value is missing"):
+        peers.cuts_in_force(SPLITS, np.array([np.nan, np.nan]), {"height": [1.5, 1.7]})
+    for other in ("peers", None, True, [1.5, 1.7]):
+        with pytest.raises(ValueError, match="the_field is 'split'"):
+            peers.check_cuts(other, field="the_field")
+
+
+def test_an_identity_holds_the_splits_cut_points_exactly_where_a_column_asks_for_them():
+    assert peers.hashed_cut_points([OWN], None) == peers.hashed_cut_points([], None) == {}
+    assert peers.hashed_cut_points([SPLITS, {"column": "born", "groups": 2}], {"height": (1, 2)}) == {
+        "split_cut_points": {"height": [1.0, 2.0]}}
+    for banded, given in (([SPLITS], None), ([OWN], {"height": [1.0, 2.0]}), ([SPLITS], {"born": [1.0, 2.0]})):
+        with pytest.raises(ValueError, match="the split's cut points of the columns banded by them"):
+            peers.hashed_cut_points(banded, given)
 
 
 # --- the covariates ------------------------------------------------------------------------------------------------

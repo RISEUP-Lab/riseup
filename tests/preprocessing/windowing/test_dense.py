@@ -157,6 +157,50 @@ def test_a_partial_first_day_is_padded_not_discarded():
     assert mask[14:48, 0].all()
 
 
+def _local_hours(day: str, *, tz: str = "Europe/London") -> pd.DataFrame:
+    """Every real hour whose local date is the day before ``day``, ``day`` or the day after, stamped as a device on
+    local time stamps it: its wall-clock time, naive (the canonical timestamps' convention). ``steps`` counts the
+    real hours, so each row's value says which hour it was."""
+    first = pd.Timestamp(day) - pd.Timedelta(days=1)
+    instants = pd.date_range(first.tz_localize(tz), (first + pd.Timedelta(days=3)).tz_localize(tz),
+                             freq="1h", inclusive="left")
+    naive = instants.tz_convert(tz).tz_localize(None)
+    return pd.DataFrame({
+        "participant_id": pd.array(["sub-001"] * len(naive), dtype="string"),
+        "session_id": pd.array(["ses-001"] * len(naive), dtype="string"),
+        "timestamp": naive,
+        "steps": np.arange(len(naive), dtype=float),
+    })
+
+
+def test_a_spring_forward_day_keeps_its_24_slots_and_masks_the_hour_that_never_happened():
+    """Europe/London, 29 March 2026: 01:00 never happens, so the local day has 23 rows. It still gets
+    ``epochs_per_day`` slots (the tensor stays rectangular), and the hour with no row is masked, never filled."""
+    epochs = _local_hours("2026-03-29")
+    assert len(epochs) == 24 + 23 + 24
+    values, mask = dense.hydrate_epochs(epochs, _layout(epochs), channels=["steps"], epoch_length_s=3600)
+    assert values.shape == (72, 1) and mask.sum() == 71
+    (missing,) = np.flatnonzero(~mask[:, 0])
+    assert missing == 24 + 1  # the change day's 01:00 slot
+    assert np.isnan(values[missing, 0])
+
+
+def test_a_fall_back_day_keeps_its_24_slots_and_its_repeated_hour_overwrites_the_first_unmasked():
+    """Europe/London, 25 October 2026: 01:00 happens twice, so the local day has 25 rows and 24 distinct naive
+    times. Hydration has one slot for both: the later row's value overwrites the earlier one, and the mask, which
+    records which slots were written, looks like a complete day. The day shows nowhere in the dense array; what
+    keeps the repeated time out is the canonical epochs gate, whose key ``(participant_id, timestamp)`` refuses a
+    duplicate, and ``dst_affected`` in the window quality tables, where the recording declares a timezone, is
+    what flags such a window."""
+    epochs = _local_hours("2026-10-25")
+    assert len(epochs) == 24 + 25 + 24 and epochs["timestamp"].nunique() == 72
+    values, mask = dense.hydrate_epochs(epochs, _layout(epochs), channels=["steps"], epoch_length_s=3600)
+    assert values.shape == (72, 1) and mask.sum() == 72  # 73 rows, 72 slots written, none masked
+    repeated = 24 + 1  # the change day's 01:00 slot
+    assert values[repeated, 0] == 26.0  # the second 01:00 (the 27th real hour), not the first (26th, value 25)
+    assert values[repeated + 1, 0] == 27.0  # 02:00 follows it
+
+
 def test_hydration_can_be_streamed_in_batches():
     """Allocate once against the whole layout, fill per participant batch --
     what makes a cohort-scale hydration possible at all."""

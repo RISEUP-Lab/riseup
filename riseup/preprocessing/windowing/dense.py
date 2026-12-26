@@ -52,10 +52,16 @@ from riseup.preprocessing.timebase import NS_PER_S
 from riseup.preprocessing.windowing import segments
 
 #: Seconds in a calendar day, absent a DST transition. A local day that is 23
-#: or 25 hours long still gets exactly ``epochs_per_day`` slots: the missing or
-#: duplicated hour shows up in the mask, and ``WINDOW_QC_*``'s ``dst_affected``
-#: is what says to keep such a window out of primary analysis. Keeping the
-#: slot count fixed is what makes the tensor rectangular at all.
+#: or 25 hours long still gets exactly ``epochs_per_day`` slots; keeping the
+#: slot count fixed is what makes the tensor rectangular at all. The two
+#: changes do not look alike here. A spring day's missing hour has no row, so
+#: its slot is masked. An autumn day's repeated hour has one naive local time
+#: for two hours, so both would land in one slot, the later overwriting the
+#: earlier, and the mask would show a complete day: what keeps the second row
+#: out is the canonical epochs gate, whose ``(participant_id, timestamp)`` key
+#: refuses a duplicate. Either way, where the recording declares a timezone,
+#: ``WINDOW_QC_*``'s ``dst_affected`` is what says to keep such a window out of
+#: primary analysis; with none declared the check cannot run, and it is False.
 SECONDS_PER_DAY: int = 86_400
 
 #: Nanoseconds in a calendar day: a ``datetime64[ns]`` difference divided by it

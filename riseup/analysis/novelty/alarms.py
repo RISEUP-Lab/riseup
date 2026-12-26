@@ -27,15 +27,23 @@ and run at *M* = 1 only: ``daily.m1`` marks their scored days (a window the dete
 domain present), and ``r`` is how many domains they combine (``calibrate.Downstream.configurations``).
 
 Every statistic **restarts at zero after an alarm** (each per-domain one, for the domain policies), and
-at a **scorer reset** (a burn-in window: the detector learns the person afresh), and **carries over a
-day with no score** (a domain policy's per-domain statistic, a day with no value for its domain).
-After an alarm on day *t* the **quiet period** *R* (the spec's ``quiet_period_days``, the code's
-``refractory``: part of the detector, never the labelling's hot window) holds every other alarm off
+at each **burn-in** (a burn-in window: the detector started, or restarted after being dormant), and **carries
+over a day with no score** (a domain policy's per-domain statistic, a day with no value for its domain).
+
+**A dormant day has no score** for any policy. A detector can raise an alarm only when it is ready
+(``models.novelty.scorer.window_states``), and a stream round still stores, for diagnostics, the scores of the
+dormant windows after a record of the condition, marked ``frozen`` 1. :func:`day_series`, which every reader of a
+round's scores goes through (the calibration, the measures, the curve, the development readings, a kept detector),
+is the one place that withholds them: on a day marked ``frozen`` every score it lays out is missing, so no policy
+accumulates it, counts it among *k* of *n*, or fires on it, and no reading counts it as a scored day. It refuses
+rows that do not say which days are dormant.
+After an alarm on day *t* the **quiet period** *R* (the spec's ``quiet_period_days``:
+part of the detector, never the labelling's hot window) holds every other alarm off
 until day *t* + *R*, so consecutive alarms are at least *R* days apart and one illness does not draw a
 string of alarms.
 
 Every policy **fires only on a scored day**: a day with no score has nothing to judge, so no alarm
-falls on it, even when the refractory period ends there with *k* of ``k_of_n``'s last *n* days over
+falls on it, even when the quiet period ends there with *k* of ``k_of_n``'s last *n* days over
 the threshold, or a domain policy's carried statistics over ``h``. The readings' chance floors and the
 time-shift surrogate (``analysis.novelty.readings``) draw their alarms from the scored windows
 (:meth:`AlarmPolicy.statistic`'s output present), so an alarm on any other day is one neither floor
@@ -68,7 +76,9 @@ __all__ = [
     "BLOCK_PEOPLE",
     "DOMAIN_POLICIES",
     "DOMAIN_R",
+    "DORMANT_OUTPUT",
     "POLICIES",
+    "STATE_OUTPUTS",
     "AlarmPolicy",
     "DaySeries",
     "MAX_CELLS",
@@ -90,6 +100,11 @@ POLICIES: tuple[str, ...] = ("threshold", "k_of_n", "cusum", "ewma", "domain_cus
 DOMAIN_POLICIES: tuple[str, ...] = ("domain_cusum", "domain_ewma")
 #: The values a domain policy's ``r`` takes: how many of the per-domain statistics it sums (as ``top_m``'s *M*).
 DOMAIN_R: tuple[int, ...] = (1, 2)
+
+#: The output marking a dormant window (1) on every eligible window a stream round writes (module docstring).
+DORMANT_OUTPUT: str = "frozen"
+#: The outputs that are a window's flags, not its scores: laid out as stored, on a dormant day too.
+STATE_OUTPUTS: tuple[str, ...] = ("joined", DORMANT_OUTPUT, models_schema.BURN_IN_OUTPUT)
 
 #: Each policy's fields beside ``policy``, all required.
 _FIELDS: dict[str, tuple[str, ...]] = {"threshold": (), "k_of_n": ("k", "n"), "cusum": ("reference",),
@@ -224,15 +239,18 @@ class DaySeries:
     first_day : numpy.ndarray
         ``(P,)`` int64: each person's first day, as a day number (days since 1970-01-01).
     values : dict
-        Output name -> ``(P, T)`` float64, NaN where the day has no score. A domain policy reads every key
-        starting ``domain.`` (:func:`domain_outputs`).
+        Output name -> ``(P, T)`` float64, NaN where the day has no score, a dormant day included (module
+        docstring). A domain policy reads every key starting ``domain.`` (:func:`domain_outputs`).
     restart : numpy.ndarray
-        ``(P, T)`` bool: a scorer reset on that day (a burn-in window), where every statistic restarts.
+        ``(P, T)`` bool: a burn-in window on that day, where every statistic restarts.
     valid : numpy.ndarray or None
         ``(P, T)`` bool: the person's **noon valid days**, the days holding a ``burn_in`` row (0 or 1), which a stream
         round writes on every eligible window and only on those (``models.schema.BURN_IN_OUTPUT``), so they are the
         same for every detector of one task, whatever it scores; ``None`` when the rows read carry no ``burn_in``
         (a series built by hand), so nothing here can say which days were valid.
+    dormant : numpy.ndarray or None
+        ``(P, T)`` bool: the days marked ``frozen`` 1, whose scores :func:`day_series` withheld; ``None`` when the
+        rows read carry neither ``burn_in`` nor ``frozen`` (a series built by hand).
     """
 
     people: pd.Index
@@ -240,6 +258,7 @@ class DaySeries:
     values: dict[str, np.ndarray]
     restart: np.ndarray
     valid: np.ndarray | None = None
+    dormant: np.ndarray | None = None
 
     @property
     def n_days(self) -> int:
@@ -273,7 +292,8 @@ def day_series(scores: pd.DataFrame, outputs: t.Sequence[str], *, people: t.Sequ
                keep: np.ndarray | None = None) -> DaySeries:
     """People's daily outputs on their own calendar grid, from a round's ``scores`` rows (``participant_id``,
     ``date``, ``output``, ``value``), with the ``burn_in`` output as the restart days (its 1s) and the valid days (its
-    rows, 0 or 1: :attr:`DaySeries.valid`).
+    rows, 0 or 1: :attr:`DaySeries.valid`), and the ``frozen`` output as the dormant days (its 1s), on which every
+    score laid out is withheld (module docstring; the flags, :data:`STATE_OUTPUTS`, are laid out as stored).
 
     Each person's grid runs from the first to the last day any of their rows read holds. The rows are read through
     integer codes of ``participant_id`` and ``output`` (a categorical's own, as ``models.io.runs.read_round_scores``
@@ -282,8 +302,8 @@ def day_series(scores: pd.DataFrame, outputs: t.Sequence[str], *, people: t.Sequ
     Parameters
     ----------
     scores : pandas.DataFrame
-        The round's ``scores`` rows (``models.io.runs.read_round_scores``), every output wanted and ``burn_in``;
-        with a domain policy, its ``domain.<d>`` rows of ``feature_scores`` beside them
+        The round's ``scores`` rows (``models.io.runs.read_round_scores``), every output wanted, ``burn_in`` and
+        ``frozen``; with a domain policy, its ``domain.<d>`` rows of ``feature_scores`` beside them
         (``analysis.novelty.layout.read_rows``).
     outputs : sequence of str
         The outputs to lay out.
@@ -292,6 +312,12 @@ def day_series(scores: pd.DataFrame, outputs: t.Sequence[str], *, people: t.Sequ
     keep : numpy.ndarray, optional
         ``(len(scores),)`` bool: the rows read (``analysis.novelty.layout.from_rows``'s narrowing, with no copy of the
         frame); every row when ``None``.
+
+    Raises
+    ------
+    ValueError
+        Rows with a ``burn_in`` row on a day with no ``frozen`` row: a stream round writes both on every eligible
+        window, so the rows were read without ``frozen`` and the dormant days' scores could not be withheld.
     """
     pid = schema.PARTICIPANT_ID_COLUMN
     p_codes, p_names = _codes(scores[pid])
@@ -338,7 +364,25 @@ def day_series(scores: pd.DataFrame, outputs: t.Sequence[str], *, people: t.Sequ
     if burn.any():
         valid = np.zeros((len(ids), n_days), dtype=bool)
         valid[row[burn], col[burn]] = True
-    return DaySeries(people=ids, first_day=first, values=values, restart=restart, valid=valid)
+    flag = rows_of(DORMANT_OUTPUT)
+    dormant = None
+    if burn.any() or flag.any():
+        told = np.zeros((len(ids), n_days), dtype=bool)
+        told[row[flag], col[flag]] = True
+        if valid is not None and (valid & ~told).any():
+            untold = valid & ~told
+            raise ValueError(
+                f"{int(untold.sum())} day(s) of {int(untold.any(axis=1).sum())} person(s) hold a "
+                f"{models_schema.BURN_IN_OUTPUT} row and no {DORMANT_OUTPUT} row: a stream round writes both on every "
+                f"eligible window, so these rows were read without {DORMANT_OUTPUT}, and a dormant day's score could "
+                "not be withheld from the alarm policies (analysis.novelty.layout.read_rows reads it)")
+        dormant = np.zeros((len(ids), n_days), dtype=bool)
+        here = flag & (value == 1.0)
+        dormant[row[here], col[here]] = True
+        for name, grid in values.items():
+            if name not in STATE_OUTPUTS:
+                grid[dormant] = np.nan
+    return DaySeries(people=ids, first_day=first, values=values, restart=restart, valid=valid, dormant=dormant)
 
 
 def domain_outputs(series: DaySeries) -> list[str]:
@@ -558,15 +602,15 @@ def _block(series: DaySeries, x: np.ndarray, names: list[str], rows: np.ndarray,
 
 
 def _steps(x: np.ndarray, restart: np.ndarray, n_active: np.ndarray, policy: AlarmPolicy,
-           thresholds: np.ndarray, *, refractory: int,
+           thresholds: np.ndarray, *, quiet_period: int,
            domains: t.Sequence[np.ndarray] = ()) -> t.Iterator[tuple[int, int, np.ndarray]]:
     """The one stepping of every policy (module docstring): ``(day column, n, fire)`` per day, ``fire`` ``(n, K)``
     for the first ``n`` rows (the people still inside their record, rows ordered longest record first).
 
     The state is one number per person and threshold (CUSUM's ``C``, EWMA's ``E``; for ``k_of_n`` the last
     *n* days' flags as bits; for a domain policy one per domain, ``domains`` their ``Φ⁻¹`` grids), restarted at a
-    scorer reset and after an alarm, carried over a day with no score (a day with no value for its domain); an
-    alarm fires only on a scored day, and is held off for the refractory period after one.
+    burn-in window and after an alarm, carried over a day with no score (a day with no value for its domain); an
+    alarm fires only on a scored day, and is held off for the quiet period after one.
     """
     n_people, n_days = x.shape
     thr = np.asarray(thresholds, dtype="float64")[None, :]
@@ -621,7 +665,7 @@ def _steps(x: np.ndarray, restart: np.ndarray, n_active: np.ndarray, policy: Ala
             bits[:n][fire] = 0
             for s in per_domain:
                 s[:n][fire] = 0.0
-            allowed[:n][fire] = d + int(refractory)
+            allowed[:n][fire] = d + int(quiet_period)
         yield d, n, fire
 
 
@@ -690,7 +734,7 @@ def run_policy(
     m: int,
     thresholds: np.ndarray,
     *,
-    refractory: int,
+    quiet_period: int,
     count_mask: np.ndarray | None = None,
     windows: t.Sequence[tuple] = (),
     people: np.ndarray | None = None,
@@ -710,7 +754,7 @@ def run_policy(
         The *M* of the daily score the policy reads (1 for a domain policy).
     thresholds : numpy.ndarray
         ``(K,)``: the thresholds (``threshold``, ``k_of_n``) or levels ``h`` (the accumulators).
-    refractory : int
+    quiet_period : int
         *R*, in days.
     count_mask : numpy.ndarray, optional
         ``(P, T)`` bool: the days whose false alarms are counted (``PolicyRun.counted``); none when ``None``.
@@ -774,7 +818,7 @@ def run_policy(
                              by_block.get(a // p_block, {}), window_rows, first, n_in)
         for lo_k in range(0, n_thr, k_block):
             ks = slice(lo_k, min(lo_k + k_block, n_thr))
-            counting.run(_steps(xs, rs, n_active, policy, thresholds[ks], refractory=refractory, domains=zs), ks)
+            counting.run(_steps(xs, rs, n_active, policy, thresholds[ks], quiet_period=quiet_period, domains=zs), ks)
         if totals:
             counted[0] += counting.counted.sum(axis=0)
             n_alarms[0] += counting.n_alarms.sum(axis=0)
@@ -784,8 +828,10 @@ def run_policy(
     return PolicyRun(counted=counted, first=first, n_in=n_in, n_alarms=n_alarms)
 
 
-def alarm_days(series: DaySeries, policy: AlarmPolicy, m: int, threshold: float, *, refractory: int) -> np.ndarray:
-    """``(P, T)`` bool: the days an alarm fires at one threshold (the stepping :func:`run_policy` runs).
+def alarm_days(series: DaySeries, policy: AlarmPolicy, m: int, threshold: float, *, quiet_period: int,
+               people: np.ndarray | None = None) -> np.ndarray:
+    """``(P, T)`` bool: the days an alarm fires at one threshold (the stepping :func:`run_policy` runs), on the people
+    ``people`` marks (``(P,)`` bool; everyone when ``None``), a person not run having none.
 
     Raises
     ------
@@ -794,7 +840,7 @@ def alarm_days(series: DaySeries, policy: AlarmPolicy, m: int, threshold: float,
     """
     names = _domains_of(series, policy, m)
     x = series.values[policy.statistic(m)]
-    order, last = _active(series, x)
+    order, last = _active(series, x, people)
     p_block, _ = _blocks(1, len(names))
     out = np.zeros(series.restart.shape, dtype=bool)
     for a in range(0, len(order), p_block):
@@ -802,7 +848,7 @@ def alarm_days(series: DaySeries, policy: AlarmPolicy, m: int, threshold: float,
         if last[rows[0]] == 0:
             break
         xs, rs, n_active, zs = _block(series, x, names, rows, last)
-        for d, n, fire in _steps(xs, rs, n_active, policy, np.array([float(threshold)]), refractory=refractory,
+        for d, n, fire in _steps(xs, rs, n_active, policy, np.array([float(threshold)]), quiet_period=quiet_period,
                                  domains=zs):
             out[rows[:n], d] = fire[:, 0]
     return out

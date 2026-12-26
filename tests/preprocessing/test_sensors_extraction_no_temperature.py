@@ -20,6 +20,7 @@ import pytest
 
 from riseup.preprocessing import sensors_extraction
 from riseup.preprocessing.datasets.axivity import adapt, synthetic
+from riseup.preprocessing.provenance import ParticipantRefused
 
 # Three days at 25 Hz: enough for the day-windowing and sleep stages to run
 # on something other than a degenerate fixture, small enough to stay quick.
@@ -94,8 +95,9 @@ def test_epoch_table_is_identical_with_and_without_temperature(run_subject):
 
 
 def test_detach_without_temperature_fails_at_the_boundary(run_subject):
-    """Named subject, at the boundary -- not a bare error several stages in."""
-    with pytest.raises(ValueError, match="wear_method='detach' needs a temperature"):
+    """At the boundary -- not a bare error several stages in. A refusal: every session is set aside, and the same
+    recording gives the same answer next time. The message does not name the subject: the run prints it before."""
+    with pytest.raises(ParticipantRefused, match="^--wear-method detach needs a temperature"):
         run_subject(with_temperature=False, wear_method="detach")
 
 

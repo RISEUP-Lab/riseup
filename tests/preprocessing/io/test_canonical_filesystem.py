@@ -343,7 +343,8 @@ def test_overwrite_guard_holds_over_a_remote_filesystem(memory_fs):
         k: v.assign(source=pd.array(["changed"] * len(v), dtype="string"))
         for k, v in first.items()
     }
-    canonical.write_canonical_tables(second, root, filesystem=memory_fs)
+    with pytest.raises(FileExistsError, match="already holds epochs .*, intervals .*, daily "):
+        canonical.write_canonical_tables(second, root, filesystem=memory_fs)
     back = canonical.read_canonical_tables(root, epoch_length_s=60, filesystem=memory_fs)
     assert back["epochs"]["source"].iloc[0] != "changed"
 

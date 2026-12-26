@@ -3,7 +3,7 @@ name = "riseup"
 # Static for the alpha. A change of version moves every canonical store's build fingerprint
 # (`riseup.preprocessing.build_settings.FINGERPRINTED_PACKAGES` names this package), so a store
 # built under one version is not resumed under another: bump it only when no build is in flight.
-version = "0.1.0a2"
+version = "0.1.0a3"
 authors = [
     { name="Filippo Corponi" },
     { name="Bryan M. Li" },
@@ -66,7 +66,8 @@ dependencies = [
     # against the new release.
     # scikit-digital-health is the tighter case: Webster's sleep rescoring reaches into
     # skdh's internals, which no release promises to keep (during each `Sleep.predict` it
-    # replaces the function `skdh.sleep.sleep` calls to score sleep minute by minute). The
+    # replaces the function `skdh.sleep.sleep` calls to score sleep minute by minute), and the
+    # autocalibration runs skdh's private fit inside its own loop (`calibration.calibrate`). The
     # build record (`wearables/_BUILD.json`) holds the versions that built each store.
     "scikit-digital-health>=0.17.15,<0.17.16",
     # Static figures for papers and notebooks, and the base of the `riseup[viz]` stack.
@@ -145,8 +146,10 @@ models = [
     "safetensors",
     "schedulefree",
     # 1.6: `HistGradientBoosting*.fit` takes `X_val`, the selection data early stopping reads
-    # (riseup/models/tabular/models.py), so it never holds out fit rows of its own.
-    "scikit-learn>=1.6",
+    # (riseup/models/tabular/models.py), so it never holds out fit rows of its own. 1.7:
+    # `partial_dependence` takes `custom_values`, the grid the ICE lines are read on
+    # (riseup/models/explain/effects.py).
+    "scikit-learn>=1.7",
     # TensorBoard reads the local scalar record; `torch.utils.tensorboard` needs the
     # package at runtime and torch does not declare it.
     "tensorboard",
@@ -164,7 +167,8 @@ xgboost = [
 # checkpoint but PAT's (CC-BY-4.0, which asks for attribution only; PAT runs on
 # `riseup[models]`, and its weights download through the `huggingface_hub` this extra
 # declares, which every checkpoint's download uses). Pulls `riseup[models]` (torch).
-# Chronos-2 adds `transformers` 5.x.
+# `transformers` 5.x runs TimesFM 2.5 itself (and comes with chronos-forecasting too); it
+# is declared because RISE UP imports it directly.
 #
 # MOMENT's library, `momentfm`, is not here: every PyPI release of it pins
 # `transformers==4.33.3`, which Chronos-2's `transformers>=4.41` excludes, so this extra
@@ -174,8 +178,9 @@ xgboost = [
 foundation = [
     "riseup[models]",
     "huggingface-hub>=1.33.0,<2",
-    "chronos-forecasting>=2.3.2,<3",
+    "chronos-forecasting>=3.0.0,<4",
     "mantis-tsfm>=1.1.0,<2",
+    "transformers>=5.19.0,<6",
 ]
 # Hyperparameter search (riseup/models/search.py): Optuna's TPE sampler for the
 # `bayes` method, MIT. `grid` and `random` need only scikit-learn (`riseup[models]`), so a
@@ -211,6 +216,7 @@ dev = [
     "nbclient",  # the notebook smoke tests run a notebook
     "ipympl",
     "pytest>=9.1.1",
+    "effector==0.6.0",  # the reference ALE the feature-effect tests compare ours with
     { include-group = "docs" },
     { include-group = "foundation-git" },
 ]
@@ -330,6 +336,7 @@ py_version = "all"
 
 [project.urls]
 "Homepage" = "https://github.com/RISEUP-Lab/riseup"
+"Documentation" = "https://riseup-lab.github.io/riseup/"
 "Source" = "https://github.com/RISEUP-Lab/riseup"
 "Bug Tracker" = "https://github.com/RISEUP-Lab/riseup/issues"
 "Changelog" = "https://github.com/RISEUP-Lab/riseup/blob/main/CHANGELOG.md"

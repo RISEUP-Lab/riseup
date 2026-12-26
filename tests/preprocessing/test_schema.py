@@ -237,7 +237,7 @@ def test_gate_rejects_wrong_dtype(gate, build, required):
 def test_gate_rejects_unpopulated_source(gate, build, required):
     df = build()
     df.loc[df.index[0], "source"] = None
-    with pytest.raises(schema.SchemaError, match="must be populated"):
+    with pytest.raises(schema.SchemaError, match="'source' is missing on 1 row"):
         gate(df)
 
 
@@ -245,7 +245,7 @@ def test_gate_rejects_unpopulated_source(gate, build, required):
 def test_gate_rejects_empty_string_source(gate, build, required):
     df = build()
     df.loc[df.index[0], "source"] = ""
-    with pytest.raises(schema.SchemaError, match="must be populated"):
+    with pytest.raises(schema.SchemaError, match="'source' is empty on 1 row"):
         gate(df)
 
 
@@ -383,8 +383,59 @@ def test_daily_rejects_date_with_time_component():
     # Calendar date is the universal join key; a time component breaks it.
     df = _daily(n=1)
     df.loc[df.index[0], "date"] = pd.Timestamp("2026-01-01 13:45")
-    with pytest.raises(schema.SchemaError, match="normalised to midnight"):
+    with pytest.raises(schema.SchemaError, match="'date' must be a calendar date at midnight; found 1 row") as refused:
         schema.assert_canonical_daily(df)
+    # The count, and the first value with a time of day, as this gate has always shown it.
+    assert "13:45" in str(refused.value)
+
+
+# --- a missing key is named as missing, and night_date is checked as date is ------------------------------------
+
+
+@pytest.mark.parametrize("gate,build,column", [
+    pytest.param(schema.assert_canonical_epochs, _epochs, "timestamp", id="epochs"),
+    pytest.param(schema.assert_canonical_daily, _daily, "date", id="daily"),
+    pytest.param(schema.assert_canonical_intervals, _intervals, "night_date", id="intervals"),
+])
+@pytest.mark.parametrize("n_missing", [1, 2])
+def test_a_missing_key_is_named_as_missing(gate, build, column, n_missing):
+    """One missing time used to read as rows out of order, two as a duplicated row; either is now named as
+    missing, with the count. The intervals gate let a missing night_date through altogether."""
+    df = build(n=3)
+    df.loc[df.index[:n_missing], column] = pd.NaT
+    with pytest.raises(schema.SchemaError, match=f"'{column}' is missing on {n_missing} row"):
+        gate(df)
+
+
+def test_intervals_refuse_a_night_date_with_a_time_of_day():
+    """night_date is checked as daily's date is: a calendar date at midnight, the first offender shown."""
+    df = _intervals(n=2)
+    df["night_date"] = df["night_date"] + pd.to_timedelta([0, 13 * 60 + 45], unit="min")
+    with pytest.raises(schema.SchemaError, match="'night_date' must be a calendar date at midnight; found 1 row") \
+            as refused:
+        schema.assert_canonical_intervals(df)
+    assert "13:45" in str(refused.value)
+
+
+def test_intervals_still_allow_a_missing_onset_or_wake_time():
+    df = _intervals(n=2)
+    df.loc[df.index[0], "sleep_onset"] = pd.NaT
+    df.loc[df.index[1], "wake_time"] = pd.NaT
+    schema.assert_canonical_intervals(df)
+
+
+def test_the_epoch_keys_are_checked_alone_with_the_gate_s_rules():
+    """assert_epoch_keys: the rules the three key columns decide, for a frame holding only them."""
+    keys = _epochs(n=3)[["participant_id", "session_id", "timestamp"]]
+    schema.assert_epoch_keys(keys, epoch_length_s=60)
+    off = keys.assign(timestamp=keys["timestamp"] + pd.to_timedelta([0, 30, 0], unit="s"))
+    with pytest.raises(schema.SchemaError, match="on the 60 s epoch grid"):
+        schema.assert_epoch_keys(off, epoch_length_s=60)
+    schema.assert_epoch_keys(off)  # no epoch length, no grid
+    with pytest.raises(schema.SchemaError, match="key .* must be unique, found 1 duplicate"):
+        schema.assert_epoch_keys(pd.concat([keys, keys.iloc[[0]]], ignore_index=True))
+    with pytest.raises(schema.SchemaError, match="wrong dtype"):
+        schema.assert_epoch_keys(keys.assign(timestamp=keys["timestamp"].dt.tz_localize("UTC")))
 
 
 # --- resolution allow-lists -------------------------------------------------
@@ -493,7 +544,7 @@ def test_a_missing_session_id_column_is_rejected(gate, build):
 def test_a_null_participant_id_is_rejected():
     df = _epochs()
     df.loc[df.index[0], "participant_id"] = pd.NA
-    with pytest.raises(schema.SchemaError, match="must be populated"):
+    with pytest.raises(schema.SchemaError, match="'participant_id' is missing on 1 row"):
         schema.assert_canonical_epochs(df)
 
 
@@ -875,3 +926,73 @@ def test_a_supplied_session_id_is_still_dtype_checked():
     df["session_id"] = ["ses-001"] * len(df)  # object, not string
     with pytest.raises(schema.SchemaError, match="wrong dtype"):
         schema.assert_canonical_participants(df)
+
+
+# --- the words of a message -------------------------------------------------
+
+
+def _refusal(gate, frame) -> str:
+    with pytest.raises(schema.SchemaError) as caught:
+        gate(frame)
+    return str(caught.value)
+
+
+def test_names_are_listed_with_commas_and_values_quoted():
+    """``listed`` and ``named_key``: the one way a message names several things, and a key."""
+    assert schema.listed(["participant_id", "date"]) == "participant_id, date"
+    assert schema.listed(("NA", "a, b"), quote=True) == "'NA', 'a, b'"
+    assert schema.listed([30, 60]) == "30, 60"
+    assert schema.listed([]) == "none"
+    assert schema.named_key(["participant_id"]) == "participant_id"
+    assert schema.named_key(("participant_id", "night_date")) == "(participant_id, night_date)"
+
+
+@pytest.mark.parametrize("gate,build,required", _GATES)
+def test_a_missing_column_is_named_in_words_not_as_a_python_list(gate, build, required):
+    table = gate.__name__.removeprefix("assert_canonical_")
+    message = _refusal(gate, build().drop(columns=[required]))
+    assert message.startswith(f"{table}: missing required column(s) {required}. Required: ")
+    assert "[" not in message and "'" not in message
+
+
+def test_the_epochs_gate_names_its_missing_column_and_what_the_table_holds():
+    message = _refusal(schema.assert_canonical_epochs, _epochs()[["participant_id", "timestamp"]])
+    assert message.startswith("epochs: missing required column(s) session_id, epoch_length_s, enmo, ")
+    assert ". Required: participant_id, session_id, timestamp, epoch_length_s, " in message
+    assert message.endswith(". Got: participant_id, timestamp")
+
+
+def test_a_key_of_one_column_is_its_name_and_of_several_is_bracketed():
+    """As the pages write a key; the pandas call after it stays code, which the reader may run."""
+    people = _participants(n=2).drop(columns=["timestamp"])
+    message = _refusal(schema.assert_canonical_participants, people)
+    assert message.startswith("participants: key participant_id must be unique, found 1 duplicate row(s). ")
+    assert message.endswith("inspect the frame with .duplicated(subset=['participant_id'], keep=False).")
+    days = _daily(n=2)
+    message = _refusal(schema.assert_canonical_daily, pd.concat([days, days.iloc[[0]]], ignore_index=True))
+    assert message.startswith("daily: key (participant_id, date) must be unique, found 1 duplicate row(s). ")
+    assert "[" not in message.split("inspect the frame")[0]
+
+
+def test_the_label_span_refusals_name_their_columns_in_words():
+    people = _participants(n=1)
+    half = people.assign(label_start=pd.Series([pd.NaT], dtype="datetime64[ns]"))
+    assert _refusal(schema.assert_canonical_participants, half).startswith(
+        "participants: label span half-declared -- found label_start, missing label_end. ")
+    span = half.assign(label_end=pd.Series([pd.NaT], dtype="datetime64[ns]"))
+    assert _refusal(schema.assert_canonical_participants, span).startswith(
+        "participants: the span (label_start, label_end) supplied without 'label_state'. ")
+    state = people.assign(label_state=pd.array(["low"], dtype="string"))
+    assert _refusal(schema.assert_canonical_participants, state).startswith(
+        "participants: 'label_state' supplied with neither the span (label_start, label_end) nor 'session_id', ")
+
+
+def test_the_epoch_lengths_a_table_holds_are_named_in_words():
+    mixed = _epochs(n=2)
+    mixed.loc[mixed.index[1], "epoch_length_s"] = 3600
+    mixed["timestamp"] = pd.to_datetime(["2026-01-01 00:00", "2026-01-01 01:00"])
+    assert _refusal(schema.assert_canonical_epochs, mixed).startswith(
+        "epochs: exactly one epoch_length_s per table; got 60, 3600. ")
+    message = _refusal(schema.assert_canonical_epochs, _epochs(epoch_length_s=7))
+    assert message.startswith("epochs: epoch_length_s=7 is not one of 1, 5, 10, 15, 30, 60, ")
+    assert "(" not in message

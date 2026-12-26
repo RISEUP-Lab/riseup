@@ -36,6 +36,11 @@ the All of Us vendor cache (hours; run deliberately).
 ``status`` is not a runner: it reports what is running on a dataset (its run
 marker, then this machine's processes), for the dashboard to show.
 
+The raw-sensor builds can also be run from Python, each command's options
+given as keyword arguments: ``axivity.build``, ``e4.build``, ``eplus.build``
+and ``eplus_materialize.build`` (``_entry.call``). A run that does not
+finish raises :class:`CommandError`.
+
 Every module exposes the same four names: ``build_parser()`` (the one
 definition of its command line, which the dashboard composes commands from),
 ``get_args(argv)``, ``run(args) -> int`` and ``main(argv) -> int``. Exit codes:
@@ -45,3 +50,12 @@ A cohort's optional dependencies are imported inside the functions that need
 them, never at module level, so importing a runner never requires an extra it
 does not use.
 """
+
+
+def __getattr__(name: str):
+    # Imported when asked for, so ``import riseup.run`` stays as light as it was.
+    if name == "CommandError":
+        from riseup.run._entry import CommandError
+
+        return CommandError
+    raise AttributeError(f"module 'riseup.run' has no attribute {name!r}")

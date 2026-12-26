@@ -1,0 +1,35 @@
+{
+  "description": "group-single-split",
+  "task": {
+    "task": "trait_supervised",
+    "labelling": "group",
+    "labelling_mode": "session",
+    "level": "participant",
+    "classes": {"case": ["case"], "control": ["control"]},
+    "positive_class": "case",
+    "target_rule": "whole_unit_in_one_state",
+    "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 1, "max_gap_days": 1},
+    "split": "by_group_5folds",
+    "representative": "all"
+  },
+  "protocol": "single_split",
+  "weighting": "per_person",
+  "level_aggregation": {"units": "mean_probability", "blocks": "length_weighted"},
+  "rungs": {
+    "baseline": {"model": "dummy_prior", "sources": []},
+    "logreg_steps": {
+      "model": "logreg",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"]
+    },
+    "logreg_steps_shuffled": {
+      "model": "logreg",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"],
+      "permute_targets": "persons",
+      "seeds": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    }
+  },
+  "selection": {"metric": "auroc", "level": "person"},
+  "metrics": {"report": ["auroc", "brier"], "threshold_policy": null},
+  "bootstrap": {"n": 1000, "seed": 0},
+  "seed": 0
+}

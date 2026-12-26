@@ -457,7 +457,12 @@ def search_refusal(key: str, registry: "Registry | None" = None) -> str | None:
     model with hyperparameters to set, table and array alike; a model with
     no parameter, or none whose domain holds more than one value
     (``domains.fixed``: the ``dummy`` floors, ``dummy_random``'s draw rule),
-    has nothing to search.
+    has nothing to search. A chance floor (:data:`NO_INPUT_MODELS`) is never
+    searched either, whatever its domain: it reads no input, so its settings
+    differ only in which random draw they make, and a search would keep the
+    draw that happened to score best on the selection data, a floor no longer
+    at chance. Its setting is written in ``params`` (``dummy_cluster``'s
+    ``n_clusters``, as many clusters as the models it is the floor of).
     """
     entry = (MODELS if registry is None else registry).get(key)
     if entry.spec is None or not entry.spec.task_kinds:
@@ -469,6 +474,10 @@ def search_refusal(key: str, registry: "Registry | None" = None) -> str | None:
                   if declared is None or name not in declared.model_fields or not domains.fixed(declared, name)]
     if not searchable:
         return f"model {key!r} has nothing to search"
+    if key in NO_INPUT_MODELS:
+        return (f"model {key!r} is a chance floor, which reads no input: its settings differ only in the random draw "
+                "they make, so a search would keep the draw that scored best on the selection data by chance. Write "
+                "its settings in params")
     return None
 
 
@@ -1072,13 +1081,26 @@ MODELS.register(
         key="population_reference",
         builder="riseup.models.novelty.models:population_reference",
         summary="Population comparator: each day's features, domain and daily scores standardised against "
-                "the peers' same date in the person's cell (median and MAD); no personal baseline, no burn-in.",
+                "the peers' same date in the person's cell (median and MAD), one day at a time or the last days "
+                "averaged; no personal baseline, no burn-in.",
         # Fits nothing on a pretrain_held_out person: its table is fitted on the split's pretrain_fit and
         # pretrain_select people, never scored in a state task, as the common-mode term is, so the
         # selection data stay task_fit and task_select.
         spec=_stream_spec(domains.PopulationReference),
         requires=("scipy",),
-        params=("direction",),
+        params=("recent_days", "min_recent", "direction"),
+    )
+)
+
+MODELS.register(
+    Entry(
+        key="recent_change",
+        builder="riseup.models.novelty.models:recent_change",
+        summary="Per-person detector: one feature's last few days, or weeks, taken together and compared with the "
+                "person's usual days, a stretch that ended some time ago.",
+        spec=_stream_spec(domains.RecentChange),
+        requires=("scipy",),
+        params=("recent_days", "usual_ends", "usual_days", "min_recent", "min_usual", "compare", "direction"),
     )
 )
 

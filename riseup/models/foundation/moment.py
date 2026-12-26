@@ -69,6 +69,8 @@ class MomentEmbedder(base.Embedder):
     #: ``MOMENTPipeline.embed`` -> ``self.normalizer(x, mask=input_mask, mode="norm")`` (momentfm 0.1.5,
     #: ``momentfm/models/moment.py:254``; ``RevIN`` without affine, ``momentfm/models/layers/revin.py:53``).
     RESCALES_INPUT = True
+    #: Each series by the mean and spread of its observed slots, the padding left out (the mask says which).
+    RESCALES_BY = "series"
     #: Nothing fitted on people before it reads a window; any measure.
     FITTED_INPUT = None
     READS = None

@@ -1,0 +1,24 @@
+{
+  "description": "lifestyle-clusters",
+  "task": {
+    "task": "trait_unsupervised",
+    "labelling": null,
+    "level": "participant",
+    "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 1, "max_gap_days": 1},
+    "split": "by_group_5folds"
+  },
+  "protocol": "descriptive",
+  "weighting": "none",
+  "level_aggregation": {"units": "key_value", "blocks": "mean"},
+  "rungs": {
+    "random": {"model": "dummy_cluster", "params": {"n_clusters": 2}},
+    "kmeans_steps": {
+      "model": "kmeans",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"],
+      "params": {"n_clusters": 2}
+    }
+  },
+  "metrics": {"report": ["silhouette"], "threshold_policy": null},
+  "bootstrap": {"n": 1000, "seed": 0},
+  "seed": 0
+}

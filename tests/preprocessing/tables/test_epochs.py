@@ -5,6 +5,8 @@ except the last two tests, which run against real Axivity pipeline output on the
 """
 
 import warnings
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -83,6 +85,18 @@ def _epochs(
 # --- wear_from_coverage -----------------------------------------------------
 
 
+def test_an_aggregate_to_value_is_read_in_whole_seconds_and_anything_else_is_refused():
+    """As a runner takes it (text) or a build record holds it: ``"off"`` is none, never a number truncated."""
+    assert epoch_table.aggregate_seconds(epoch_table.NO_AGGREGATE) is None
+    assert epoch_table.aggregate_seconds(None) is None
+    assert epoch_table.aggregate_seconds("3600") == 3600
+    assert epoch_table.aggregate_seconds(3600) == 3600 and epoch_table.aggregate_seconds(3600.0) == 3600
+    assert epoch_table.aggregate_seconds(np.int64(300)) == 300
+    for refused in (3600.5, float("nan"), float("inf"), "3600.5", "an hour", True, [3600]):
+        with pytest.raises(ValueError):
+            epoch_table.aggregate_seconds(refused)
+
+
 def test_coverage_at_or_above_the_threshold_is_worn():
     # The coverage threshold, resolution-generally: 20 of 60 minutes.
     flags = epoch_table.wear_from_coverage([0, 19, 20, 60], epoch_length_s=3600)
@@ -116,6 +130,79 @@ def test_rejects_two_thresholds_at_once():
         epoch_table.wear_from_coverage(
             [30], epoch_length_s=3600, min_valid_minutes=20, min_valid_fraction=0.5
         )
+
+
+@pytest.mark.parametrize("minutes", [-1, 61, float("nan")])
+def test_a_threshold_in_minutes_outside_the_epoch_is_refused(minutes):
+    """The bound a fraction has, 0 to 1, in minutes: above the epoch's length no epoch could be worn."""
+    with pytest.raises(ValueError, match=r"min_valid_minutes must lie in \[0, 60\] for a 3600 s epoch"):
+        epoch_table.wear_from_coverage([30], epoch_length_s=3600, min_valid_minutes=minutes)
+    with pytest.raises(ValueError, match=r"min_valid_minutes must lie in \[0, 60\]"):
+        epoch_table.resolve_wear_threshold_minutes(epoch_length_s=3600, min_valid_minutes=minutes)
+
+
+@pytest.mark.parametrize(("minutes", "epoch_length_s"), [(0, 3600), (60, 3600), (1, 60), (0.5, 30)])
+def test_a_threshold_in_minutes_from_0_to_the_epoch_is_accepted(minutes, epoch_length_s):
+    assert epoch_table.resolve_wear_threshold_minutes(
+        epoch_length_s=epoch_length_s, min_valid_minutes=minutes
+    ) == minutes
+
+
+def test_the_threshold_is_checked_before_the_coverage_is_read():
+    with pytest.raises(ValueError, match="min_valid_minutes must lie in"):
+        epoch_table.wear_from_coverage([1000], epoch_length_s=3600, min_valid_minutes=90)
+
+
+@pytest.mark.parametrize("fraction", [-0.1, 1.5, float("nan")])
+def test_the_share_rule_names_its_setting(fraction):
+    with pytest.raises(ValueError, match="min_wear_fraction_per_hour must be a share from 0 to 1"):
+        epoch_table.check_min_valid_fraction(fraction, name="min_wear_fraction_per_hour")
+    with pytest.raises(ValueError, match="min_valid_fraction must be a share from 0 to 1"):
+        epoch_table.resolve_wear_threshold_minutes(epoch_length_s=3600, min_valid_fraction=fraction)
+
+
+@pytest.mark.parametrize("fraction", [None, "0.5", b"0.5", bytearray(b"0.5"), np.array("0.5"), True, np.False_,
+                                      np.array(True), np.array(True, dtype=object)])
+def test_a_share_that_is_not_a_number_or_is_a_flag_is_refused_by_the_one_share_rule(fraction):
+    with pytest.raises(TypeError, match=r"min_valid_fraction must be a share, got .*: give a number from 0 to 1"):
+        epoch_table.check_min_valid_fraction(fraction)
+    if fraction is not None:  # None there is the default share
+        with pytest.raises(TypeError, match="min_valid_fraction must be a share"):
+            epoch_table.resolve_wear_threshold_minutes(epoch_length_s=3600, min_valid_fraction=fraction)
+
+
+@pytest.mark.parametrize("fraction", [None, "0.5", b"0.5", True, np.array(True, dtype=object)])
+def test_a_sensor_share_and_a_wear_share_refuse_the_same_values(fraction):
+    from riseup.preprocessing.sensors import checks
+
+    with pytest.raises(TypeError) as wear:
+        epoch_table.check_min_valid_fraction(fraction, name="x")
+    with pytest.raises(TypeError) as sensor:
+        checks.check_share("x", fraction)
+    assert str(wear.value) == str(sensor.value)
+
+
+@pytest.mark.parametrize("fraction", [0.5, np.float32(0.5), np.array(0.5), Decimal("0.5"), Fraction(1, 2)])
+def test_a_sensor_share_and_a_wear_share_accept_the_same_numbers(fraction):
+    from riseup.preprocessing.sensors import checks
+
+    assert epoch_table.check_min_valid_fraction(fraction) == checks.check_share("x", fraction) == 0.5
+
+
+def test_a_coarser_length_names_the_setting_the_caller_takes():
+    with pytest.raises(ValueError, match=r"^target_epoch_length_s must be one of"):
+        epoch_table.validate_aggregation_lengths(60, 30)
+    for target, says in ((30, "aggregate_to must be one of"), (60, "aggregate_to equals the source resolution"),
+                         (900, "aggregate_to=900 is not a whole multiple")):
+        with pytest.raises(ValueError, match=f"^{says}"):
+            epoch_table.validate_aggregation_lengths(600 if target == 900 else 60, target, name="aggregate_to")
+
+
+def test_wear_from_coverage_is_annotated_with_what_it_returns():
+    import typing
+
+    returned = epoch_table.wear_from_coverage([0, 30], epoch_length_s=3600)
+    assert isinstance(returned, typing.get_type_hints(epoch_table.wear_from_coverage)["return"])
 
 
 def test_missing_coverage_raises_rather_than_assuming_wear():
@@ -293,6 +380,38 @@ def test_the_worn_only_channels_and_the_threshold_are_required():
         )
 
 
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("thresholds", "refusal"),
+    [
+        ({"min_valid_fraction": 0.5, "min_valid_minutes": 30}, "at most one"),
+        ({"min_valid_fraction": 1.5}, "min_valid_fraction must be a share from 0 to 1"),
+        ({"min_valid_fraction": -0.5}, "min_valid_fraction must be a share from 0 to 1"),
+        ({"min_valid_minutes": 61}, r"min_valid_minutes must lie in \[0, 60\] for a 3600 s epoch"),
+        ({"min_valid_minutes": -1}, r"min_valid_minutes must lie in \[0, 60\]"),
+    ],
+)
+def test_the_threshold_is_checked_before_the_aggregation_and_on_an_empty_table(thresholds, refusal, empty, monkeypatch):
+    """Refused before a target epoch is summed (the aggregation's first step never runs), and on an empty table,
+    which is returned before the rest of the work."""
+    frame = _epochs(120).iloc[0:0] if empty else _epochs(120)
+
+    def _never(*args, **kwargs):
+        raise AssertionError("the aggregation ran")
+
+    monkeypatch.setattr(epoch_table, "_resolve_coverage", _never)
+    with pytest.raises(ValueError, match=refusal):
+        epoch_table.aggregate_epochs(frame, target_epoch_length_s=3600, worn_only_means=(), **thresholds)
+
+
+def test_minutes_are_bounded_by_the_target_epoch_not_the_source():
+    """15 of a 15-minute epoch is the whole of it; 16 is more than it can hold."""
+    out = _aggregate(_epochs(120), target_epoch_length_s=900, min_valid_minutes=15)
+    assert out["wear_flag"].all()
+    with pytest.raises(ValueError, match=r"\[0, 15\] for a 900 s epoch"):
+        _aggregate(_epochs(120), target_epoch_length_s=900, min_valid_minutes=16)
+
+
 def test_worn_only_means_names_only_mean_channels():
     with pytest.raises(ValueError, match="not mean channels"):
         _aggregate(_epochs(120), target_epoch_length_s=3600, worn_only_means=("steps",))
@@ -453,6 +572,89 @@ def test_a_partly_populated_coverage_column_is_refused():
     frame = _epochs(120, source="aou_fitbit_vendor")
     frame["n_valid_minutes"] = pd.array([1] * 60 + [None] * 60, dtype="Int64")
     with pytest.raises(ValueError, match="populated on 60 of 120 rows"):
+        _aggregate(frame, target_epoch_length_s=3600)
+
+
+# --- unknown wear stays unknown -------------------------------------------------
+
+
+def _minutes_with_unknown_wear():
+    """Three hours of minute epochs as a raw-sensor table has them (no ``n_valid_minutes``): the first hour
+    worn, the second's first half of unknown wear and its second half worn, the third of unknown wear
+    throughout. ``enmo`` differs from minute to minute."""
+    frame = _epochs(180, temp_avg=30.0)
+    frame["enmo"] = np.arange(180, dtype=float) / 1000.0
+    frame["wear_flag"] = pd.array([True] * 60 + [None] * 30 + [True] * 30 + [None] * 60, dtype="boolean")
+    return frame
+
+
+def test_an_epoch_whose_every_source_epoch_has_unknown_wear_keeps_unknown_wear():
+    """Missing is not zero: an hour whose every minute has ``<NA>`` wear is undetermined, not "0 minutes, not
+    worn". Its worn-only means are missing (no minute was worn), its other means are as before."""
+    out = _aggregate(_minutes_with_unknown_wear(), target_epoch_length_s=3600,
+                     worn_only_means=("enmo",), min_valid_fraction=0.5)
+    schema.assert_canonical_epochs(out)
+    last = out.iloc[2]
+    assert pd.isna(last["wear_flag"]) and pd.isna(last["n_valid_minutes"])
+    assert np.isnan(last["enmo"])
+    assert last["temp_avg"] == pytest.approx(30.0)
+    assert out["wear_flag"].tolist()[:2] == [True, True]
+
+
+def test_where_some_source_wear_is_known_the_minutes_worn_decide_as_before():
+    """Source epochs of unknown wear add no worn minutes, and the threshold decides: the second hour has 30
+    known worn minutes, worn at half the hour and not at two thirds, and is never ``<NA>``."""
+    frame = _minutes_with_unknown_wear()
+    half = _aggregate(frame, target_epoch_length_s=3600, min_valid_fraction=0.5)
+    assert half["n_valid_minutes"].tolist()[:2] == [60, 30] and half["wear_flag"].tolist()[:2] == [True, True]
+    strict = _aggregate(frame, target_epoch_length_s=3600, min_valid_fraction=2 / 3)
+    assert strict["wear_flag"].tolist()[:2] == [True, False]
+    one_known = _epochs(60)
+    one_known["wear_flag"] = pd.array([False] + [None] * 59, dtype="boolean")
+    out = _aggregate(one_known, target_epoch_length_s=3600)
+    assert out["n_valid_minutes"].tolist() == [0] and out["wear_flag"].tolist() == [False]
+
+
+def test_a_table_with_measured_coverage_aggregates_as_before():
+    """Where the input fills ``n_valid_minutes``, nothing changes, an undetermined ``wear_flag`` beside a measured
+    coverage included: these are the values the rule gave before unknown wear was kept unknown."""
+    frame = _epochs(8, epoch_length_s=900, source="aou_fitbit_vendor", steps=100.0, temp_avg=20.0)
+    frame["n_valid_minutes"] = pd.array([15, 15, 0, 5, 15, 10, 15, 15], dtype="Int64")
+    frame["hr_avg"] = [60.0, 70.0, np.nan, 90.0, 60.0, 80.0, 70.0, 50.0]
+    frame["wear_flag"] = pd.array([True, True, False, None, True, None, True, True], dtype="boolean")
+    out = _aggregate(frame, target_epoch_length_s=3600, worn_only_means=("hr_avg",))
+    assert out["n_valid_minutes"].tolist() == [35, 55]
+    assert out["wear_flag"].tolist() == [True, True]
+    assert out["hr_avg"].tolist() == pytest.approx([65.0, 60.0])
+    assert out["temp_avg"].tolist() == pytest.approx([20.0, 20.0])
+    assert out["steps"].tolist() == [400.0, 400.0]
+
+
+def test_a_table_this_function_wrote_can_be_aggregated_again():
+    """Minutes to 15 minutes to hours across stretches of unknown wear. The 15-minute table holds ``<NA>``
+    coverage and wear on its unknown quarters and whole minutes elsewhere; a second aggregation reads those
+    rows as coverage unknown rather than refusing a partly filled column, and gives the hours that
+    aggregating the minutes at once gives."""
+    minutes = _minutes_with_unknown_wear()
+    settings = dict(worn_only_means=("enmo",), min_valid_fraction=0.5)
+    quarters = _aggregate(minutes, target_epoch_length_s=900, **settings)
+    unknown = [False] * 4 + [True] * 2 + [False] * 2 + [True] * 4
+    assert quarters["n_valid_minutes"].isna().tolist() == unknown
+    assert quarters["wear_flag"].isna().tolist() == unknown
+    twice = _aggregate(quarters, target_epoch_length_s=3600, **settings)
+    once = _aggregate(minutes, target_epoch_length_s=3600, **settings)
+    for column in ("timestamp", "n_valid_minutes", "wear_flag", "enmo"):
+        pd.testing.assert_series_equal(twice[column], once[column])
+    assert twice["n_valid_minutes"].tolist()[:2] == [60, 30] and pd.isna(twice["wear_flag"].iloc[2])
+
+
+def test_a_missing_coverage_beside_a_known_wear_is_still_refused():
+    """Only a row missing both is read as coverage unknown; a missing coverage on a row whose wear is set is
+    still a partly filled column."""
+    frame = _epochs(120, source="aou_fitbit_vendor")
+    frame["n_valid_minutes"] = pd.array([1] * 60 + [None] * 60, dtype="Int64")
+    frame.loc[frame.index[90:], "wear_flag"] = pd.NA
+    with pytest.raises(ValueError, match="populated on 60 of 120 rows, and missing on 30 whose wear_flag is set"):
         _aggregate(frame, target_epoch_length_s=3600)
 
 

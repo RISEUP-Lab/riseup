@@ -63,7 +63,7 @@ OTHER_COHORT: str = ("the model was developed on cohort {kept} and is applied to
 #: Said for a kept record written before domains were recorded.
 NO_DOMAIN: str = "this kept model records no domain; nothing was compared"
 #: Said when a model reading wearable input could not have its device models compared: a root holds no daily table.
-DEVICES_NOT_COMPARED: str = "device models were not compared: there is no complete daily table to read them from on {roots}"
+DEVICES_NOT_COMPARED: str = "device models were not compared: there is no complete daily table to read them from in {roots}"
 
 #: The table-source kinds (``data/tabular.SOURCE_KINDS``) whose columns come from the wearable record.
 WEARABLE_SOURCE_KINDS: tuple[str, ...] = ("features", "window_qc", "nights", "embeddings")
@@ -124,7 +124,7 @@ def read_domain(root: paths.StorePath, participant_ids: t.Iterable[str], *, read
     Raises
     ------
     runs.NoCohort
-        A root declaring no ``Acronym``.
+        A root declaring no ``Acronym``, or a blank one.
     ValueError
         The read over the byte budget.
     """
@@ -188,8 +188,8 @@ def compare_domains(kept: t.Mapping[str, t.Any] | None, target: t.Mapping[str, t
         if new:
             warnings.append(DEVICES_WARNING.format(new=new, seen=sorted(seen)))
     elif kept.get("reads_wearables") or target.get("reads_wearables"):
-        roots = [name for name, devices in (("the root the model was developed on", seen), ("the target root", here))
-                 if devices is None]
+        roots = [name for name, devices in (("the dataset folder the model was developed on", seen),
+                                            ("the dataset folder it is applied to", here)) if devices is None]
         notices.append(DEVICES_NOT_COMPARED.format(roots=" and ".join(roots)))
     regimes = kept.get("deployment_regime"), target.get("deployment_regime")
     if all(r is not None for r in regimes) and regimes[0] != regimes[1]:

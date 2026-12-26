@@ -261,6 +261,18 @@ def test_the_record_says_the_kept_model_has_no_untouched_data_of_its_own(holdout
     assert said, "no record says the final model has no untouched data, its estimate the rounds' pooled result"
 
 
+def test_under_inner_holdout_the_statement_says_what_the_rounds_measure_and_claims_no_direction():
+    """The rounds chose on one select part each, the kept model on all of them: the statement says the rounds
+    measure a choice made on fewer people, and makes no absolute claim about the estimate's direction."""
+    from riseup.models import experiment as ex
+
+    holdout_text, cv_text = ex._final_statement("holdout"), ex._final_statement("cv")
+    assert holdout_text.endswith("so the rounds' pooled estimate measures a choice made on fewer people than this "
+                                 "model's.")
+    assert "never optimistic" not in holdout_text and "conservative" not in holdout_text
+    assert "select parts at once" not in cv_text
+
+
 # --- a network's final round ---------------------------------------------------------------------------
 
 
@@ -299,3 +311,64 @@ def test_a_tuned_threshold_under_inner_holdout_is_refused_at_planning(tmp_path):
         ex.load_experiment(raw)
     message = str(refused.value)
     assert "tuned" in message and re.search(r"inner\W{1,6}cv\b", message), message
+
+
+# --- a replay keeps the final setting already fitted ---------------------------------------------------------------
+
+
+def test_a_tied_setting_whose_final_round_is_recorded_is_kept_over_the_draw():
+    """Settings tied at the best mean are drawn among with the seed; on a replay, where the draw falls on a setting
+    with no final round and another tied setting has one, that one is kept (a rule that widens a tie never moves a
+    final setting already fitted). Asked only when settings tie."""
+    from riseup.models import fit
+    from riseup.models import search as search_mod
+
+    low, high = 0.5833333333333333, 0.5833333333333334
+
+    def outcome(scores):
+        return dataclasses.make_dataclass("Outcome", ["settings"])(settings={
+            h: {"status": "ok", "score": v, "candidate": {"max_iter": i}, "iterations": [None], "rounds": [f"r-{h}"]}
+            for i, (h, v) in enumerate(scores.items())})
+
+    outcomes = [outcome({"a": 0.4, "b": high, "c": low})] * 3
+    seed = next(s for s in range(50) if search_mod.choose([0.4, high, low], greater_is_better=True, seed=s)[0] == 2)
+    drawn = fit.choose_final(outcomes, greater_is_better=True, seed=seed, searched=True)
+    assert drawn["setting"] == "c" and drawn["tied"] == ["b", "c"]
+    kept = fit.choose_final(outcomes, greater_is_better=True, seed=seed, searched=True,
+                            recorded=lambda h: h == "b")
+    assert kept["setting"] == "b" and kept["tied"] == ["b", "c"] and kept["rounds"] == ["r-b"] * 3
+    asked = []
+    fit.choose_final([outcome({"a": 0.4, "b": 0.6})] * 3, greater_is_better=True, seed=seed, searched=True,
+                     recorded=lambda h: asked.append(h) or False)
+    assert asked == []
+
+
+def test_a_rescore_finds_the_final_round_of_the_setting_it_fitted_and_a_run_asks_nothing(tmp_path, monkeypatch):
+    """On a rescore, what ``fit_final`` asks ``choose_final`` names the final round the run fitted, by the same
+    identity: true for the kept setting, false for every other one. A run that may fit (a first run, a rerun) asks
+    nothing, so its draw never depends on rounds another experiment left on the root."""
+    from riseup.models import fit
+
+    root = kr.write_root(tmp_path / "root")
+    kr.build_features(root)
+    path = kr.spec(tmp_path / "specs", "nested_cv", "holdout", rungs={"grid": _searched(GRID)}, selection=BRIER)
+    ran = Ran(root, experiments.run(root, path, progress=False))
+    kept = ran.kept("grid").setting_hash
+    asked = []
+    original = fit.choose_final
+
+    def spy(outcomes, **kwargs):
+        asked.append((outcomes, kwargs["recorded"]))
+        return original(outcomes, **kwargs)
+
+    monkeypatch.setattr(fit, "choose_final", spy)
+    experiments.run(root, path, progress=False, rescore=True)
+    (outcomes, recorded), = asked
+    assert recorded is not None and recorded(kept)
+    assert not [h for h in outcomes[0].settings if h != kept and recorded(h)]
+    asked.clear()
+    from riseup.experiments import pipeline
+
+    with pytest.raises(pipeline.AlreadyRecorded):  # it fits what it would, then finds the record
+        experiments.run(root, path, progress=False)
+    assert [recorded for _, recorded in asked] == [None]

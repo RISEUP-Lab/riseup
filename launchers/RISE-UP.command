@@ -18,11 +18,11 @@
 # records of its runs).
 #
 # For testing a build that is not on PyPI yet, set RISEUP_SPEC to the requirement to install,
-# for example: RISEUP_SPEC="riseup[dashboard] @ file:///path/to/riseup-0.1.0a2-py3-none-any.whl"
+# for example: RISEUP_SPEC="riseup[dashboard] @ file:///path/to/riseup-0.1.0a3-py3-none-any.whl"
 
 set -u
 
-RISEUP_VERSION="0.1.0a2"
+RISEUP_VERSION="0.1.0a3"
 RISEUP_EXTRAS="dashboard,e4,eplus,models,xgboost,search,explain,foundation"
 RISEUP_UV_VERSION="0.12.5"
 RISEUP_PYTHON_VERSION="3.14"
@@ -109,7 +109,7 @@ avro==1.12.2
 captum==0.9.0
 certifi==2026.7.22
 charset-normalizer==3.5.1
-chronos-forecasting==2.3.2
+chronos-forecasting==3.0.0
 click==8.4.2
 cloudpickle==3.1.2
 colorcet==3.2.1

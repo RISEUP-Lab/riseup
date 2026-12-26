@@ -1,0 +1,67 @@
+# The documentation site, https://riseup-lab.github.io/riseup/, built from docs/ and properdocs.yml.
+#
+#   build    on every pull request and every push to main: the site builds strictly, so a broken
+#            link or a page missing from the navigation fails here.
+#   publish  only when the workflow is started by hand, from main: the site just built replaces the
+#            published one. It is started once the release is on PyPI, so the site never describes a
+#            version that cannot be installed yet.
+#
+# To publish: Actions, then "docs", then "Run workflow", with the branch left at main. The repository's
+# Settings, Pages, "Source" must be "GitHub Actions" (set once).
+#
+# Actions are pinned by commit; the comment beside each names its release.
+name: docs
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push stops the build of the one before it, and never a run started by hand.
+concurrency:
+  group: docs-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.12.5"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      # The site reads riseup/ as source and never imports it, so the package is not installed.
+      - name: Install the documentation tools from the lock
+        run: uv sync --frozen --only-group docs
+      - name: Build the site
+        run: uv run --frozen --no-sync properdocs build --strict --site-dir site
+      - name: Hand the site to the publishing job
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish the site
+        id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

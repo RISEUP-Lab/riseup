@@ -96,6 +96,8 @@ nothing but a scikit-learn estimator class (``_estimator_class``).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import importlib
 import typing as t
@@ -115,15 +117,19 @@ __all__ = [
     "kmeans",
     "ward",
     "DRAWS",
+    "CALIBRATION_FOLDS",
     "FOLDS_THAT_FIT",
+    "CHOICES_ON_FIT_DATA",
     "INTERNAL_CHOICE_ARGUMENTS",
     "TableModel",
+    "as_recorded",
     "XGBOOST_ESTIMATORS",
     "dummy_mean",
     "dummy_median",
     "dummy_prior",
     "dummy_random",
     "fixed_iteration_params",
+    "grouped_calibration_folds",
     "hgb",
     "hgb_regressor",
     "logreg",
@@ -214,6 +220,7 @@ class TableModel:
         seed: int,
         context: t.Any = None,
         people: t.Mapping[str, int] | None = None,
+        groups: np.ndarray | None = None,
     ) -> "TableModel":
         """Fit on ``X``/``y``; choose on the tuning fold when early stopping is on.
 
@@ -238,12 +245,19 @@ class TableModel:
         people : mapping, optional
             ``{"fit": n, "select": n}``: how many people the fit rows and the
             tuning fold hold, what each reported loss is a statistic of.
+        groups : numpy.ndarray, optional
+            Each fit row's person. Read only by an estimator whose own folds
+            fit part of the model (:data:`FOLDS_THAT_FIT`), whose folds are
+            grouped by it (:func:`grouped_calibration_folds`); every other
+            model ignores it.
 
         Raises
         ------
         ValueError
             A class absent from ``y``; weights given to a model that takes none;
-            early stopping asked for with no tuning fold.
+            early stopping asked for with no tuning fold; an estimator of
+            :data:`FOLDS_THAT_FIT` fitted without ``groups``, or on people its
+            grouped folds cannot divide.
         """
         regression = self.output_kind == "regression"
         if y is not None and regression:
@@ -269,6 +283,14 @@ class TableModel:
         if self._make is None:  # the random-scores floor: nothing to fit
             return self
         estimator = self._make(int(seed))
+        folded = _folds_that_fit(estimator)
+        given_cv = None if folded is None else folded.get_params()["cv"]
+        if folded is not None:
+            if groups is None:
+                raise ValueError(f"model {self.key!r}: {type(folded).__name__} fits part of the model on folds of "
+                                 "the fit rows, which RISE UP groups by person, and this fit was given no person for "
+                                 "each row (groups=)")
+            folded.set_params(cv=grouped_calibration_folds(y, groups, _fold_count(folded)))
         kwargs: dict[str, t.Any] = {}
         if sample_weight is not None:
             kwargs[f"{_STEP}__sample_weight" if _is_pipeline(estimator) else "sample_weight"] = np.asarray(
@@ -281,10 +303,15 @@ class TableModel:
                           verbose=False)
             if w_tune is not None:
                 kwargs["sample_weight_eval_set"] = [np.asarray(w_tune, dtype="float64")]
-        if y is None:  # a fit without labels: no target reaches the estimator
-            estimator.fit(X, **kwargs)
-        else:
-            estimator.fit(X, y, **kwargs)
+        try:
+            if y is None:  # a fit without labels: no target reaches the estimator
+                estimator.fit(X, **kwargs)
+            else:
+                estimator.fit(X, y, **kwargs)
+        finally:
+            if folded is not None:
+                # The folds are row positions of this fit, not a setting: the estimator keeps the cv it was built with.
+                folded.set_params(cv=given_cv)
         self._estimator = estimator
         if self._tuning == "hgb":
             self._chosen = {"n_iter": int(estimator.n_iter_)}
@@ -293,6 +320,20 @@ class TableModel:
         if self.key in BOOSTING:
             self._report_curve(context, people or {})
         return self
+
+    def calibration_folds(self) -> int | None:
+        """How many folds, grouped by person, the model's estimator fits part of itself on; ``None`` for a model whose
+        estimator has no such folds.
+
+        An estimator of :data:`FOLDS_THAT_FIT` is given its ``cv`` folds (:data:`CALIBRATION_FOLDS` when left out),
+        made by :func:`grouped_calibration_folds` from each fit's rows, the count :meth:`fit` reads too. Read when an
+        experiment is planned (``models.experiment.check_calibration_folds``), so a fit whose people those folds
+        cannot divide is refused before any model is trained. Builds the estimator, and fits nothing.
+        """
+        if self._make is None:
+            return None
+        folded = _folds_that_fit(self._make(0))
+        return None if folded is None else _fold_count(folded)
 
     def curve(self) -> list[tuple[str, int, float]]:
         """The per-iteration losses the library recorded while fitting, as ``(set, iteration, loss)``.
@@ -371,7 +412,8 @@ class TableModel:
         from riseup.models import registry
 
         self.__dict__.update(state)
-        self._make = registry.MODELS.build(self.key, **self.params)._make
+        with as_recorded():
+            self._make = registry.MODELS.build(self.key, **self.params)._make
 
     def fitted_state(self) -> dict[str, t.Any]:
         """What a fit decided beside the estimator: the class count, the seed, what it chose. Plain data.
@@ -525,7 +567,8 @@ def _is_pipeline(estimator: t.Any) -> bool:
 def _impute(estimator: t.Any, *, scale: bool) -> t.Any:
     """``estimator`` behind median imputation (and scaling): one pipeline, weights routed to the estimator.
 
-    ``keep_empty_features=True`` keeps a column that is wholly missing in a fit
+    The median, not ``SimpleImputer``'s default mean: wearable features are often skewed, and a median is not
+    pulled by extreme values. ``keep_empty_features=True`` keeps a column that is wholly missing in a fit
     (imputed as 0) rather than dropping it, so the columns a model is fitted on
     are the columns it predicts from. The scaler is unweighted.
     """
@@ -538,6 +581,75 @@ def _impute(estimator: t.Any, *, scale: bool) -> t.Any:
         steps.append(("scale", StandardScaler()))
     steps.append((_STEP, estimator))
     return Pipeline(steps)
+
+
+def _folds_that_fit(estimator: t.Any) -> t.Any:
+    """The estimator (inside its pipeline) whose own folds fit part of the model (:data:`FOLDS_THAT_FIT`); ``None``
+    for every other."""
+    final = estimator.named_steps[_STEP] if _is_pipeline(estimator) else estimator
+    return final if type(final).__name__ in FOLDS_THAT_FIT else None
+
+
+#: How many folds an estimator of :data:`FOLDS_THAT_FIT` is given when its ``cv`` is left out: scikit-learn's
+#: default, 5.
+CALIBRATION_FOLDS: int = 5
+
+
+def _fold_count(folded: t.Any) -> int:
+    """How many folds an estimator of :data:`FOLDS_THAT_FIT` is given: its ``cv``, else :data:`CALIBRATION_FOLDS`.
+    The one rule, read by :meth:`TableModel.fit` and :meth:`TableModel.calibration_folds`."""
+    return folded.get_params()["cv"] or CALIBRATION_FOLDS
+
+
+def grouped_calibration_folds(y: np.ndarray, groups: np.ndarray, n_splits: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The folds an estimator of :data:`FOLDS_THAT_FIT` fits on: stratified by class and grouped by person.
+
+    ``CalibratedClassifierCV`` fits its base estimator on part of the fit rows and its calibration map on the rest.
+    Its own folds for a classifier, ``StratifiedKFold``, split rows, so with several windows per person the map is
+    fitted on windows of people the base estimator saw, and is calibrated to them, not to new people. Here every
+    person's rows fall in one part: ``StratifiedGroupKFold`` (scikit-learn's grouped form of the same folds, unshuffled
+    as they are), passed as the precomputed iterable of splits scikit-learn's ``cv`` documents.
+
+    Parameters
+    ----------
+    y : numpy.ndarray
+        Each fit row's class index.
+    groups : numpy.ndarray
+        Each fit row's person.
+    n_splits : int
+        How many folds: the estimator's ``cv``, else :data:`CALIBRATION_FOLDS`.
+
+    Returns
+    -------
+    list of tuple
+        ``(training rows, held-out rows)`` per fold, as row positions.
+
+    Raises
+    ------
+    ValueError
+        ``groups`` not one per row; fewer people than folds; or a fold whose training or held-out part holds no
+        row of a class, which scikit-learn refuses in its own folds for the same reason (fewer rows of a class
+        than folds): a calibration map fitted without a class says nothing about it.
+    """
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    y, groups = np.asarray(y), np.asarray(groups)
+    if len(groups) != len(y):
+        raise ValueError(f"groups holds {len(groups)} value(s) for {len(y)} fit row(s): one person per row")
+    n_people = len(np.unique(groups))
+    if n_people < n_splits:
+        raise ValueError(f"CalibratedClassifierCV's folds are grouped by person, and the fit holds {n_people} "
+                         f"people for {n_splits} folds: give a smaller cv, 2 at least, or fit on more people")
+    folds = list(StratifiedGroupKFold(n_splits=n_splits).split(np.zeros((len(y), 1)), y, groups))
+    classes = np.unique(y)
+    for k, (train, held_out) in enumerate(folds):
+        for part, rows in (("training", train), ("held-out", held_out)):
+            lacking = np.setdiff1d(classes, y[rows])
+            if lacking.size:
+                raise ValueError(f"CalibratedClassifierCV's folds are grouped by person, and fold {k}'s {part} part "
+                                 f"holds no person of class index(es) {lacking.tolist()}: give a smaller cv, 2 at "
+                                 "least, or fit on more people of each class")
+    return [(np.asarray(train), np.asarray(held_out)) for train, held_out in folds]
 
 
 # --- the builders (registry.MODELS, input_kind "table") -----------------------
@@ -661,8 +773,9 @@ def logreg(*, C: float = 1.0, max_iter: int = 1000) -> TableModel:
     C : float
         Inverse regularisation strength (scikit-learn's default, 1.0).
     max_iter : int
-        Solver iterations; 1000 rather than scikit-learn's 100, which often
-        stops before convergence on standardised features.
+        Solver iterations; 1000 rather than scikit-learn's 100, so that the
+        solver is not cut short at 100, where scikit-learn warns it has not
+        converged. A fit that converges sooner stops sooner.
     """
     params = {"C": float(C), "max_iter": int(max_iter)}
 
@@ -964,13 +1077,70 @@ def _estimator_class(estimator: str) -> type:
 INTERNAL_CHOICE_ARGUMENTS: tuple[str, ...] = ("early_stopping", "n_iter_no_change")
 #: The ``*CV`` estimators that choose nothing, so a generic rung builds them: their folds fit part of the model
 #: (``CalibratedClassifierCV``: a calibration map, fitted on folds of the fit data it holds out from its base
-#: estimator), where every other ``*CV`` estimator chooses a setting by cross-validation and is refused.
+#: estimator), where every other ``*CV`` estimator chooses a setting by cross-validation and is refused. Their folds
+#: are grouped by person (:func:`grouped_calibration_folds`), so their ``cv`` is a count of folds only.
 FOLDS_THAT_FIT: tuple[str, ...] = ("CalibratedClassifierCV",)
+#: The estimators that choose a setting on the very rows they are fitted on, by a criterion computed on those rows
+#: (an information criterion, or the marginal likelihood: empirical Bayes), refused on a generic rung as a ``*CV``
+#: estimator is, since only ``task_select`` chooses. Each maps to what it chooses, the argument and value that turn
+#: the choice off (``None`` where nothing does, and the class is refused), what to give instead, and the argument
+#: without which it chooses nothing (``None``: it chooses with its defaults).
+#:
+#: ``GaussianProcessClassifier`` is refused only when given a kernel: its default kernel's two hyperparameters are
+#: fixed (``1.0 * RBF(1.0)`` with fixed bounds), so its optimiser has nothing to choose, and a spec file cannot name
+#: a kernel (an object, no JSON value); a spec given as a Python mapping can. The regressor's default kernel has
+#: free bounds, so it is refused with its defaults.
+#:
+#: Not on the list either, since none compares candidates: an optimiser's convergence test (``tol`` with
+#: ``n_iter_no_change`` on the training loss while ``early_stopping`` is off, as in ``SGD*``, ``Perceptron``,
+#: ``PassiveAggressive*`` and ``MLP*``; a convex solver's ``tol``), which says when the optimiser has converged and
+#: on a loss that cannot measure how a model does on new people; ``LinearDiscriminantAnalysis(shrinkage="auto")``,
+#: the Ledoit-Wolf formula, an estimate in closed form; and fixed rules (``RANSACRegressor``'s residual threshold,
+#: the median absolute deviation of the target; ``OrthogonalMatchingPursuit``'s tenth of the features).
+_MARGINAL_LIKELIHOOD = "by maximising the marginal likelihood of the data it is fitted on"
+CHOICES_ON_FIT_DATA: dict[str, tuple[str, tuple[str, t.Any] | None, str, str | None]] = {
+    "LassoLarsIC": ("its penalty (alpha) by AIC or BIC computed on the data it is fitted on", None,
+                    "name sklearn.linear_model.LassoLars, with a search over alpha", None),
+    "BayesianRidge": (f"its regularisation (the precisions alpha and lambda) {_MARGINAL_LIKELIHOOD}", None,
+                      "name sklearn.linear_model.Ridge, with a search over alpha", None),
+    "ARDRegression": (f"a regularisation for each coefficient (the precisions alpha and lambda) "
+                      f"{_MARGINAL_LIKELIHOOD}", None, "name sklearn.linear_model.Ridge, with a search over alpha",
+                      None),
+    "GaussianProcessRegressor": (f"its default kernel's hyperparameters (1.0 * RBF(1.0), the scale and the length "
+                                 f"scale) {_MARGINAL_LIKELIHOOD}", ("optimizer", None),
+                                 "give optimizer=None (null in the spec), which keeps them at 1.0", None),
+    "GaussianProcessClassifier": (f"the hyperparameters of the kernel it is given {_MARGINAL_LIKELIHOOD}",
+                                  ("optimizer", None), "give optimizer=None, which keeps them as given, or no kernel "
+                                  "(its default kernel's are fixed)", "kernel"),
+}
+
+#: Set inside :func:`as_recorded`.
+_AS_RECORDED: contextvars.ContextVar[bool] = contextvars.ContextVar("as_recorded", default=False)
+
+
+@contextlib.contextmanager
+def as_recorded() -> t.Iterator[None]:
+    """Read what was recorded as it was recorded: inside it, :data:`CHOICES_ON_FIT_DATA` refuses nothing.
+
+    Two readers use it, around a rebuild that fits nothing: a kept model's builder rebuilt on load
+    (:meth:`TableModel.__setstate__`), and a recorded experiment's spec loaded again to read its rows back
+    (``experiments.readers``). Each estimator passed the refusals in force when it was fitted, so the list, which
+    grew after some were, strands none of them. Nothing new is fitted inside it: a run, a rescore included, loads
+    its spec outside it and is refused.
+    """
+    token = _AS_RECORDED.set(True)
+    try:
+        yield
+    finally:
+        _AS_RECORDED.reset(token)
 
 
 def _no_internal_choice(estimator: str, cls: type, given: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
     """A generic rung's arguments with no choice left inside the estimator's fit (:data:`INTERNAL_CHOICE_ARGUMENTS`),
-    or a refusal: an estimator named ``*CV`` (it chooses by its own cross-validation; but :data:`FOLDS_THAT_FIT`),
+    or a refusal: an estimator named ``*CV`` (it chooses by its own cross-validation; but :data:`FOLDS_THAT_FIT`,
+    whose ``cv`` is refused unless a count of folds of 2 or more, since its folds are grouped by person),
+    one choosing on its own fit data by a criterion (:data:`CHOICES_ON_FIT_DATA`, unless the argument that turns its
+    choice off is given),
     ``early_stopping`` given on,
     ``n_iter_no_change`` given where it alone turns stopping on. ``early_stopping`` is added as ``False`` where the
     estimator takes it and it is not given, so the arguments recorded are the ones the model is built with."""
@@ -979,6 +1149,17 @@ def _no_internal_choice(estimator: str, cls: type, given: t.Mapping[str, t.Any])
     if cls.__name__.endswith("CV") and cls.__name__ not in FOLDS_THAT_FIT:
         raise ValueError(f"{estimator} chooses a setting by its own cross-validation on the fit data, and only "
                          "task_select chooses: name the estimator it tunes, and give the rung a search")
+    cv = given.get("cv")
+    if cls.__name__ in FOLDS_THAT_FIT and cv is not None and (isinstance(cv, bool) or not isinstance(cv, int)
+                                                             or cv < 2):
+        raise ValueError(f"{estimator}: cv={cv!r}, and RISE UP gives it folds grouped by person, so that no person's "
+                         "rows are split between the part fitting its classifier and the part fitting its "
+                         "calibration: cv is how many folds, a whole number of 2 or more, or left out for 5")
+    if cls.__name__ in CHOICES_ON_FIT_DATA and not _AS_RECORDED.get():
+        chooses, off, instead, given_only = CHOICES_ON_FIT_DATA[cls.__name__]
+        if (given_only is None or given_only in given) and (
+                off is None or off[0] not in given or given[off[0]] is not off[1]):
+            raise ValueError(f"{estimator} chooses {chooses}, and only task_select chooses: {instead}")
     takes = set(inspect.signature(cls).parameters)
     given = dict(given)
     if "early_stopping" in given and given["early_stopping"] is not False:
@@ -1048,7 +1229,8 @@ def sklearn_estimator(
         Not a scikit-learn path, not a classifier, or neither ``predict_proba``
         nor ``decision_function``; a choice inside its own fit
         (:data:`INTERNAL_CHOICE_ARGUMENTS`: ``*CV``, ``early_stopping`` on,
-        ``n_iter_no_change`` alone).
+        ``n_iter_no_change`` alone; :data:`CHOICES_ON_FIT_DATA`: a kernel
+        given without ``optimizer=None``).
     """
     from sklearn.base import is_classifier
 
@@ -1088,7 +1270,11 @@ def sklearn_regressor_estimator(
     Raises
     ------
     ValueError
-        Not a scikit-learn path, or not a regressor (``sklearn.base.is_regressor``).
+        Not a scikit-learn path, or not a regressor (``sklearn.base.is_regressor``);
+        a choice inside its own fit, as :func:`sklearn_estimator` refuses it
+        (``LassoLarsIC``, ``BayesianRidge``, ``ARDRegression``, and
+        ``GaussianProcessRegressor`` unless ``optimizer=None``:
+        :data:`CHOICES_ON_FIT_DATA`).
     """
     from sklearn.base import is_regressor
 
@@ -1383,7 +1569,8 @@ def gaussian_mixture(*, n_clusters: int, covariance_type: str = "full", n_init: 
     n_clusters : int
         Components (scikit-learn's ``n_components``); no default.
     covariance_type : {"full", "diag"}
-        scikit-learn's default, ``"full"``.
+        scikit-learn's default, ``"full"``. scikit-learn's two others are not offered: ``"spherical"`` is close to
+        k-means, which ``kmeans`` offers already, and ``"tied"`` forces one shape on every cluster.
     n_init, max_iter : int
         scikit-learn's defaults, 1 and 100.
     """

@@ -166,15 +166,17 @@ def test_some_signals_are_estimated_with_every_signal_s_rates(memory):
     assert be.memory_configuration({}) == be.MEMORY_MOVEMENT  # a movement-only pathway names no sensors
 
 
-def test_only_the_people_chosen_are_sized_and_an_unmeasured_format_is_not(memory):
+def test_only_the_people_chosen_are_sized_and_an_unmeasured_format_is_not(memory, monkeypatch):
     one = be.memory_by_participant(_sizes(), "e4", {"sensors": ["accelerometer"], "participants": ["sub-001"]})
     assert list(one.index) == ["sub-001"]
+    monkeypatch.delitem(be.MEMORY_RATES, "axivity")  # every raw-sensor format is measured: unmeasure one
     assert be.memory_by_participant(_sizes(), "axivity", {}) is None
 
 
 def test_recordings_without_a_person_each_count_as_one(memory):
-    vendor = _sizes().assign(participant_id=None)
-    assert len(be.memory_by_participant(vendor, "e4", {"sensors": ["accelerometer"]})) == 3
+    # As on an E4 vendor export whose participants file names none of its recordings.
+    unnamed = _sizes().assign(participant_id=None)
+    assert len(be.memory_by_participant(unnamed, "e4", {"sensors": ["accelerometer"]})) == 3
 
 
 def test_embraceplus_memory_follows_its_whole_files():

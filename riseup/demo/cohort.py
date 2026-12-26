@@ -50,10 +50,24 @@ Stratified traits
 -----------------
 Every ``(group, subtype)`` cell holds the same number of people, and each
 latent trait takes **the same values in every cell**: the ``m`` quantiles
-``ndtri((k + 0.5) / m)`` of a standard normal, shuffled within the cell (and
-``steps_base``'s paired with age the same way in every cell, since it depends
-on age). So a realised group difference in a baseline is exactly zero on any
-seed, and a measured group difference comes from the planted effects alone.
+``ndtri((k + 0.5) / m)`` of a standard normal, shuffled within the cell. So a
+realised group difference in a latent baseline is exactly zero on any seed,
+and a measured group difference comes from the planted effects alone.
+
+Age is dealt rather than repeated, so that every person has an age of their
+own where the cohort's size allows it: the cohort's ``n`` ages are evenly
+spaced (:func:`ages`, distinct while ``n`` is at most :data:`AGE_SPAN`), and
+each block of four consecutive ages gives one to each cell
+(:data:`AGE_DEAL`). The controls take a block's youngest and oldest ages and
+the cases its middle two, so the two groups' mean ages are exactly equal on any
+seed, the controls' ages spread a little wider (a standard deviation of 18.9
+years against 15.4 among eight people, 15.14 against 15.12 among 120).
+``steps_base`` depends on age, so its quantile is paired with the age's block
+the same way in every cell: before the age slope it takes the same values in
+every cell of a subtype, and after it the groups' mean ``steps_base`` within a
+subtype differs only through the slope across one block's ages: by under
+0.05 % among 80 or 120 people, 0.15 % among 60, 0.35 % among 20, 2.4 % among
+eight and 7.8 % among four (seed 0; the planted case effect is about −23 %).
 
 Seeds and byte identity
 -----------------------
@@ -97,9 +111,19 @@ SEXES: tuple[str, ...] = ("female", "male")
 #: The share of each cell drawn ``female``.
 FEMALE_SHARE: float = 0.55
 
-#: The age range drawn, in years: ``AGE_MIN + AGE_SPAN * (k + 0.5) / m``, rounded.
+#: The age range drawn, in years: a cohort of ``n`` takes the ``n`` ages ``AGE_MIN + AGE_SPAN * (j + 0.5) / n``,
+#: rounded half up (:func:`ages`).
 AGE_MIN: int = 18
 AGE_SPAN: int = 52
+
+#: How each block of four consecutive ages is dealt over the cells, for even and for odd blocks: for each cell, in
+#: the order cells are laid out (``(control, less_active)``, ``(control, more_active)``, ``(case, less_active)``,
+#: ``(case, more_active)``), its age's position in the block, 0 the youngest. The controls take the outer two ages and
+#: the cases the inner two, so the two groups' mean ages are equal over the cohort (rounding to whole years can tip one
+#: block's sums by a year either way, but not the cohort's, for every multiple of four up to 2,000 people); each
+#: subtype's turn alternates between even and odd blocks, so the subtypes' mean ages are equal when the number of
+#: blocks is even, and differ by at most 1.33 years when it is odd and above one (13 years among four people).
+AGE_DEAL: tuple[tuple[int, ...], tuple[int, ...]] = ((0, 3, 2, 1), (3, 0, 1, 2))
 
 #: Each function's stream constant, mixed into its seeds so that no two functions (and no two modules) draw
 #: from one stream. ``minutes``, the roots and the E4 fixture generator hold their own.
@@ -285,6 +309,19 @@ def quantiles(m: int) -> np.ndarray:
     return on_grid(special.ndtri((np.arange(m, dtype="float64") + 0.5) / m))
 
 
+def ages(n: int) -> np.ndarray:
+    """The ``n`` ages a cohort of ``n`` people takes, youngest first, as ``int64``.
+
+    ``AGE_MIN + AGE_SPAN * (j + 0.5) / n`` for ``j`` in ``0 .. n - 1``, on the
+    1e-9 grid, rounded half up: two ages a year or more apart never round to
+    one, so the ages are distinct while ``n`` is at most :data:`AGE_SPAN`, and a
+    larger cohort takes every whole age from ``AGE_MIN`` to
+    ``AGE_MIN + AGE_SPAN``.
+    """
+    grid = on_grid(AGE_MIN + AGE_SPAN * (np.arange(n, dtype="float64") + 0.5) / n)
+    return np.floor(grid + 0.5).astype("int64")
+
+
 def _trait_values(trait: Trait, z: np.ndarray, shift: float = 0.0) -> np.ndarray:
     if trait.kind == "lognormal":
         values = np.exp(on_grid(np.log(trait.mu) + shift) + trait.sigma * z)
@@ -294,7 +331,8 @@ def _trait_values(trait: Trait, z: np.ndarray, shift: float = 0.0) -> np.ndarray
 
 
 def draw_people(n: int, *, seed: int, id_format: str) -> pd.DataFrame:
-    """Invent ``n`` people, ``n / 4`` in each ``(group, subtype)`` cell, their traits stratified across the cells.
+    """Invent ``n`` people, ``n / 4`` in each ``(group, subtype)`` cell, their traits stratified across the cells and
+    their ages dealt over them (module docstring).
 
     Parameters
     ----------
@@ -329,21 +367,24 @@ def draw_people(n: int, *, seed: int, id_format: str) -> pd.DataFrame:
     cells = [(group, subtype) for group in GROUPS for subtype in SUBTYPES]
     order = rng.permutation(n)  # the shuffled order: person `order[j]` of the cell layout is the j-th id
     z = quantiles(m)
-    ages = np.round(AGE_MIN + AGE_SPAN * (np.arange(m, dtype="float64") + 0.5) / m).astype("int64")
-    # `steps_base` depends on age, so its quantile is paired with age the same way in every cell: the
-    # k-th age always meets the steps_pairing[k]-th quantile, and steps_base takes the same values in every
-    # cell of a subtype.
+    # Cell c's k-th age is block k's, the block of four consecutive ages dealt by AGE_DEAL.
+    blocks = ages(n).reshape(m, 4)
+    cell_ages = np.array([[blocks[k, AGE_DEAL[k % 2][c]] for k in range(m)] for c in range(len(cells))],
+                         dtype="int64")
+    # `steps_base` depends on age, so its quantile is paired with the age's block the same way in every cell:
+    # block k's age always meets the steps_pairing[k]-th quantile, and steps_base takes the same values in every
+    # cell of a subtype before the age slope.
     steps_pairing = rng.permutation(m)
     n_female = int(round(FEMALE_SHARE * m))
     sexes = np.array([SEXES[0]] * n_female + [SEXES[1]] * (m - n_female), dtype=object)
 
     columns: dict[str, list] = {name: [] for name in PEOPLE_COLUMNS if name != "participant_id"}
-    for group, subtype in cells:
+    for c, (group, subtype) in enumerate(cells):
         columns["group"] += [group] * m
         columns[SUBTYPE_COLUMN] += [subtype] * m
         columns["sex"] += list(sexes[rng.permutation(m)])
         age_order = rng.permutation(m)
-        age = ages[age_order]
+        age = cell_ages[c][age_order]
         columns["age"] += list(age)
         for name, trait in TRAITS.items():
             cell_z = z[steps_pairing[age_order]] if name == "steps_base" else z[rng.permutation(m)]
@@ -550,6 +591,7 @@ def symptom_score(people: pd.DataFrame, severity: np.ndarray, *, seed: int, effe
 
 
 __all__ = [
+    "AGE_DEAL",
     "AGE_MIN",
     "AGE_SPAN",
     "DAY_COLUMNS",
@@ -573,6 +615,7 @@ __all__ = [
     "SUBTYPE_WORDS",
     "TRAITS",
     "Trait",
+    "ages",
     "draw_people",
     "episode_severity",
     "is_case",

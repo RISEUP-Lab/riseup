@@ -117,6 +117,21 @@ def test_the_floors_draw_rule_is_recorded_so_its_rounds_are_its_own():
     assert registry.search_refusal("dummy_random") == "model 'dummy_random' has nothing to search"
 
 
+def test_no_chance_floor_is_searched_even_with_a_setting_to_vary():
+    """A floor reads no input, so its settings differ only in the random draw they make: a search would keep the draw
+    that scored best on the selection data by chance. The clustering floor's number of clusters has a domain of many
+    values, and is still written in ``params``, never searched; the learners list says ``no``."""
+    from riseup.models import domains
+
+    assert not domains.fixed(registry.MODELS.get("dummy_cluster").spec.params_model, "n_clusters")
+    for key in registry.NO_INPUT_MODELS:
+        refusal = registry.search_refusal(key)
+        assert refusal is not None and refusal.startswith(f"model {key!r}"), key
+        assert not registry.describe_models()[key]["searches"], key
+    assert "chance floor" in registry.search_refusal("dummy_cluster")
+    assert "write its settings in params" in registry.search_refusal("dummy_cluster").lower()
+
+
 def test_the_multiclass_floor_is_a_flat_dirichlet_draw_per_unit():
     """Class k scores -log(u_k), normalised: each class's share averages 1/K, and the scores sum to 1."""
     from riseup.models.tabular import models as table_models
@@ -233,6 +248,103 @@ def test_any_sklearn_classifier_by_path_with_its_output_kind_and_weights_read_fr
         knn.fit(X, y, np.ones(len(y)), n_classes=2, seed=0)
 
 
+# --- CalibratedClassifierCV: its folds grouped by person ---------------------------------------------
+
+_CALIBRATED = "sklearn.calibration.CalibratedClassifierCV"
+
+
+def _people_table(n_people=30, per_person=6, seed=0):
+    """``per_person`` rows for each of ``n_people`` invented people, each person holding one class, as a
+    participant-level task gives them."""
+    rng = np.random.default_rng(seed)
+    person_class = np.arange(n_people) % 2
+    groups = np.repeat([f"p{i:02d}" for i in range(n_people)], per_person)
+    y = np.repeat(person_class, per_person)
+    X = pd.DataFrame({"signal": y + rng.normal(0, 0.8, size=len(y)), "noise": rng.normal(size=len(y))})
+    return X, y, groups
+
+
+@pytest.mark.parametrize("cv", [None, 3])
+def test_calibrated_classifier_folds_never_split_a_person(monkeypatch, cv):
+    """Every fold the calibration map is fitted on holds each person's rows in one part, stratified by class: the
+    map never sees a window of a person its base estimator was fitted on. The folds reach scikit-learn as the
+    precomputed splits its ``cv`` documents; the estimator then keeps the ``cv`` it was built with."""
+    from sklearn.calibration import CalibratedClassifierCV
+
+    from riseup.models.tabular import models as table_models
+
+    X, y, groups = _people_table()
+    seen: list = []
+    fit = CalibratedClassifierCV.fit
+
+    def recording(self, *args, **kwargs):
+        seen.append(self.cv)
+        return fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(CalibratedClassifierCV, "fit", recording)
+    params = {} if cv is None else {"cv": cv}
+    model = registry.MODELS.build("sklearn", estimator=_CALIBRATED, estimator_params=params)
+    model.fit(X, y, n_classes=2, seed=0, groups=groups)
+    (folds,) = seen
+    assert len(folds) == (cv or table_models.CALIBRATION_FOLDS)
+    for train, held_out in folds:
+        assert not set(groups[train]) & set(groups[held_out])
+        assert sorted(np.concatenate([train, held_out]).tolist()) == list(range(len(y)))
+        assert set(y[train]) == set(y[held_out]) == {0, 1}
+    assert sorted(np.concatenate([h for _, h in folds]).tolist()) == list(range(len(y)))
+    calibrated = model._estimator.named_steps["classifier"]
+    assert calibrated.cv == cv and len(calibrated.calibrated_classifiers_) == len(folds)
+    assert _auc(y, model.predict_proba(X)[:, 1]) > 0.7
+
+
+def test_calibrated_classifier_is_refused_without_a_person_per_row():
+    X, y, _ = _people_table()
+    model = registry.MODELS.build("sklearn", estimator=_CALIBRATED)
+    with pytest.raises(ValueError, match="groups by person, and this fit was given no person for each row"):
+        model.fit(X, y, n_classes=2, seed=0)
+    # Every other model ignores groups, and needs none.
+    registry.MODELS.build("logreg").fit(X, y, n_classes=2, seed=0)
+
+
+@pytest.mark.parametrize("n_people, cv, words", [
+    (4, None, "the fit holds 4 people for 5 folds"),
+    (7, 5, "holds no person of class index"),
+])
+def test_calibrated_classifier_folds_that_cannot_divide_the_people_are_refused(n_people, cv, words):
+    """Fewer people than folds, or a fold left without a class (scikit-learn refuses its own folds for fewer rows of
+    a class than folds): refused, naming a smaller cv."""
+    X, y, groups = _people_table(n_people=n_people)
+    params = {} if cv is None else {"cv": cv}
+    model = registry.MODELS.build("sklearn", estimator=_CALIBRATED, estimator_params=params)
+    with pytest.raises(ValueError, match=words):
+        model.fit(X, y, n_classes=2, seed=0, groups=groups)
+
+
+@pytest.mark.parametrize("params, folds", [({}, 5), ({"cv": 3}, 3)])
+def test_a_calibrated_classifier_says_how_many_folds_it_fits_on_and_every_other_model_none(monkeypatch, params, folds):
+    """The count an experiment's plan checks the fits' people against is the count the fit gives its folds."""
+    model = registry.MODELS.build("sklearn", estimator=_CALIBRATED, estimator_params=params)
+    assert model.calibration_folds() == folds
+    from riseup.models.tabular import models as table_models
+
+    given: list[int] = []
+    real = table_models.grouped_calibration_folds
+    monkeypatch.setattr(table_models, "grouped_calibration_folds",
+                        lambda y, groups, n_splits: given.append(n_splits) or real(y, groups, n_splits))
+    X, y, groups = _people_table()
+    model.fit(X, y, n_classes=2, seed=0, groups=groups)
+    assert given == [folds]
+    for key, kwargs in (("logreg", {}), ("dummy_prior", {}), ("kmeans", {"n_clusters": 2}),
+                        ("sklearn", {"estimator": "sklearn.svm.SVC"})):
+        assert registry.MODELS.build(key, **kwargs).calibration_folds() is None
+
+
+@pytest.mark.parametrize("cv", [1, 0, "prefit", True, 2.5])
+def test_calibrated_classifiers_cv_is_a_count_of_folds_only(cv):
+    with pytest.raises(ValueError, match="folds grouped by person.*a whole number of 2 or more"):
+        registry.MODELS.build("sklearn", estimator=_CALIBRATED, estimator_params={"cv": cv})
+
+
 @pytest.mark.parametrize("path, message", [
     ("os.system", "scikit-learn class path"),
     ("sklearn.linear_model.LinearRegression", "not a classifier"),
@@ -241,3 +353,14 @@ def test_any_sklearn_classifier_by_path_with_its_output_kind_and_weights_read_fr
 def test_a_path_that_is_not_a_scikit_learn_classifier_is_refused(path, message):
     with pytest.raises(ValueError, match=message):
         registry.MODELS.build("sklearn", estimator=path)
+
+
+def test_logregs_max_iter_gives_the_reason_that_was_checked():
+    """1000 so that the solver is not cut short at scikit-learn's 100, where it warns of no convergence; nothing
+    measured that 100 often stops too soon on standardised features, so the docstring no longer says so."""
+    from riseup.models.tabular import models as table_models
+
+    said = " ".join(table_models.logreg.__doc__.split())
+    assert "often stops before convergence" not in said
+    assert "so that the solver is not cut short at 100, where scikit-learn warns it has not converged" in said
+    assert table_models.logreg().params["max_iter"] == 1000

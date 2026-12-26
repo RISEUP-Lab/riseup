@@ -50,6 +50,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from riseup.preprocessing import labeling, schema  # noqa: E402
 from riseup.preprocessing.io import paths  # noqa: E402
 from riseup.preprocessing.tables import participants as participants_table  # noqa: E402
+from riseup.run import _entry  # noqa: E402
 
 #: Refuse a timeline longer than this unless told otherwise. Twenty years is
 #: already generous for a wearable cohort; a mistyped century is the usual
@@ -156,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-root",
         required=True,
+        type=_entry.dataset_root,
         help="Dataset root holding participants.{tsv,csv,parquet}, e.g. data/my_study.",
     )
     parser.add_argument(

@@ -13,9 +13,12 @@ the default, is the computer's setting. One
 palette is not dimmed into the other: :data:`LIGHT` and :data:`DARK` are two
 complete looks, each with its own inks, its own page tokens and **its own
 wordmark file**. The reason is measurable rather than aesthetic -- to clear a
-3:1 contrast ratio against white *and* against a dark page, an ink's relative
-luminance has to sit between about 0.12 and 0.30, so anything rich enough to
-look deep by day is invisible at night. Two files cost 22 KB each and avoid the
+3:1 contrast ratio against white *and* against the night page
+(:data:`DARK`'s ``background``, ``#1E1C19``, relative luminance about 0.012),
+an ink's relative luminance has to sit between about 0.14 and 0.30 (WCAG's
+``(L1 + 0.05) / (L2 + 0.05)``: the upper bound against white, the lower
+against that page), so anything rich enough to look deep by day is invisible
+at night. Two files cost 22 KB each and avoid the
 compromise entirely. ``tests/dashboard/test_style.py`` measures every ink
 against the ground it is actually drawn on, so "readable at night" is a check
 rather than a claim.
@@ -781,9 +784,11 @@ def marked_table(frame: t.Any, *, best: t.Any, baseline: t.Any, mark_column: str
 #: The narrow columns of a results table (``viz.views.results.headline_table``): each one's header and width in
 #: pixels, kept small so the text columns beside them (the model, what it is, the choice) have the page's width; the
 #: table still stretches to the page. The score's header is *score*, since the heading above names the metric (its
-#: name is the column's tooltip); the interval reads *interval* … *to*.
+#: name is the column's tooltip); the interval reads *interval* … *to*, and the interval across the held-out parts
+#: beside it (``viz.views.results.ACROSS_PARTS_COLUMNS``) *across the parts* … *to*.
 RESULTS_COLUMNS: dict[str, tuple[str | None, int]] = {
-    "best": (None, 44), "interval from": ("interval", 72), "to": (None, 60), "people": (None, 64),
+    "best": (None, 44), "interval from": ("interval", 72), "to": (None, 60),
+    "across the parts from": ("across the parts", 110), "across the parts to": ("to", 60), "people": (None, 64),
 }
 RESULTS_SCORE_COLUMN: tuple[str, int] = ("score", 76)
 

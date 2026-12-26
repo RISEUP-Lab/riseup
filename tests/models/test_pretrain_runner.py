@@ -69,14 +69,15 @@ def test_a_root_declaring_no_acronym_is_refused_at_planning_before_any_read(tmp_
     assert not (root / runs.RUNS_DIRNAME).exists()
 
 
-def test_the_retired_small_cohort_flag_is_refused_before_the_root_is_resolved(monkeypatch, capsys):
-    """No cohort is refused for its size, so the waiver is retired: a command naming it fails, saying why."""
+def test_the_small_cohort_waiver_is_gone(monkeypatch, capsys):
+    """No cohort is refused for its size, so the option that waived the refusal is no option any more."""
     def refuse(*args, **kwargs):
         raise AssertionError("the root was resolved before the refusal")
 
     monkeypatch.setattr(runner, "resolve", refuse)
-    assert runner.main(_argv("gs://a-bucket/a-root", "--dry-run", "--allow-small-cohort")) == 2
-    assert "--allow-small-cohort is retired" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as stop:
+        runner.main(_argv("gs://a-bucket/a-root", "--dry-run", "--allow-small-cohort"))
+    assert stop.value.code == 2 and "unrecognized arguments: --allow-small-cohort" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("model, objective", _helpers.PAIRS)
@@ -116,6 +117,35 @@ def test_a_run_writes_its_whole_directory_under_a_content_hash(tmp_path, model, 
 
     names = {json.loads(line)["name"] for line in (directory / "scalars.jsonl").read_text(encoding="utf-8").splitlines()}
     assert {"train/loss", "train/reference_mse", "val/loss", "train/lr"} <= names
+
+
+def test_a_run_reads_registered_so_no_run_writes_the_dataset_under_it_and_none_starts_while_one_does(
+        tmp_path, monkeypatch, capsys):
+    from riseup.models import pretrain as verb
+    from riseup.preprocessing.io import run_marker
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, "--max-steps", "2")
+    with run_marker.hold(root, command="python -m riseup.run.axivity --overwrite"):
+        assert runner.main(argv) == _entry.EXIT_RUN_IN_PROGRESS
+    assert "REFUSING TO START: Another run is writing this dataset" in capsys.readouterr().err
+    assert not (root / runs.RUNS_DIRNAME).exists() and not (root / normalise.NORMALISATION_DIRNAME).exists()
+
+    seen, original = [], verb.pretrain
+
+    def watched(*args, **kwargs):
+        seen.extend(record for _, record in run_marker.read_readers(root))
+        with pytest.raises(run_marker.TablesBeingRead):
+            with run_marker.hold(root, command="python -m riseup.run.coverage --apply"):
+                pass
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(verb, "pretrain", watched)
+    assert runner.main(argv) == 0
+    (record,) = seen
+    assert record["command"].startswith("python -m riseup.run.pretrain")
+    assert record["run_directory"] == str(_only_run(root))
+    assert not (root / run_marker.READING).exists()
 
 
 def test_the_test_participants_are_never_read(tmp_path, monkeypatch):
@@ -286,6 +316,123 @@ def test_a_failed_run_with_no_checkpoint_trains_again_on_a_record_of_its_own(tmp
     assert len(list((directory / runs.TENSORBOARD_DIRNAME).iterdir())) == 1
 
 
+def test_a_run_resumed_from_its_checkpoint_logs_each_step_once(tmp_path, monkeypatch):
+    """A run that fails after its checkpoint is resumed from it and logs again the steps the failed attempt logged
+    after it: the record keeps that attempt's rows up to the checkpoint's step only, and the resumed attempt's event
+    file tells TensorBoard to drop the events after it, so each (name, step) is in the record once and TensorBoard
+    reads each step once."""
+    import collections
+    import itertools
+
+    from tensorboard.backend.event_processing import event_accumulator
+
+    from riseup.models.train import engine
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, "--max-steps", "4", "--log-every", "1", "--val-every", "100", "--checkpoint-every", "2")
+    real_step = engine.Trainer._train_step
+    # TensorBoard reads a directory's event files in name order: each attempt's named in order, whatever second
+    # it starts in.
+    seconds, real_name = itertools.count(1_700_000_000), runs.event_file_name
+    monkeypatch.setattr(runs, "event_file_name", lambda **_: real_name(seconds=next(seconds)))
+
+    def failing_step(self, batches, meter):
+        if self.step == 3:
+            raise engine.NonFiniteLoss(f"non-finite loss at step {self.step}")
+        return real_step(self, batches, meter)
+
+    monkeypatch.setattr(engine.Trainer, "_train_step", failing_step)
+    with pytest.raises(engine.NonFiniteLoss):
+        runner.main(argv)
+    directory = _only_run(root)
+    logged = [json.loads(line) for line in (directory / runs.SCALARS_NAME).read_text(encoding="utf-8").splitlines()]
+    assert {row["step"] for row in logged} == {1, 2, 3}, "the failed attempt logged a step after its checkpoint"
+
+    monkeypatch.setattr(engine.Trainer, "_train_step", real_step)
+    assert runner.main(argv) == 0
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "complete" and manifest["resumed_from_step"] == 2
+    rows = [json.loads(line) for line in (directory / runs.SCALARS_NAME).read_text(encoding="utf-8").splitlines()]
+    counts = collections.Counter((row["name"], row["step"]) for row in rows)
+    assert max(counts.values()) == 1, [key for key, n in counts.items() if n > 1]
+    assert sorted(row["step"] for row in rows if row["name"] == "train/loss") == [1, 2, 3, 4]
+    events = event_accumulator.EventAccumulator(str(directory / runs.TENSORBOARD_DIRNAME))
+    events.Reload()
+    assert [event.step for event in events.Scalars("train/loss")] == [1, 2, 3, 4]
+
+
+def test_a_run_whose_clear_was_killed_is_never_resumed_from_the_old_checkpoint(tmp_path, monkeypatch):
+    """A clear killed midway leaves the discarded run's checkpoints and no manifest. The next run starts afresh, and,
+    stopped before its own first checkpoint, still leaves nothing of that run to continue from."""
+    from riseup.models.train import checkpoint, engine
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, "--max-steps", "2")
+    assert runner.main(argv) == 0
+    directory = _only_run(root)
+    assert checkpoint.exists(directory)
+    (directory / runs.MANIFEST_NAME).unlink()  # what clear_run_dir removes first
+
+    def crash(self):
+        raise RuntimeError("simulated crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.Trainer, "fit", crash)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            runner.main(argv)
+    assert not checkpoint.exists(directory)
+    assert runner.main(argv) == 0
+    assert json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["resumed_from_step"] is None
+
+
+def test_overwrite_run_leaves_a_complete_run_whole_until_it_holds_the_marker(tmp_path, monkeypatch, capsys):
+    """An overwrite discards a complete run only once it holds the run marker, after the normalisation: a refusal
+    before then (a refused normalisation; another run taking the marker first) leaves the complete run whole."""
+    from riseup.preprocessing.io import run_marker
+
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    argv = _argv(root, "--max-steps", "2")
+    assert runner.main(argv) == 0
+    directory = _only_run(root)
+    files = sorted(p.relative_to(directory) for p in directory.rglob("*"))
+
+    def whole() -> bool:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        return manifest["status"] == "complete" and sorted(p.relative_to(directory) for p in directory.rglob("*")
+                                                           if p.name != run_marker.MARKER) == files
+
+    def refused(*args, **kwargs):
+        raise ValueError("the normalisation refuses")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(normalise, "load_or_fit", refused)
+        assert runner.main([*argv, "--overwrite-run"]) == 1
+    assert whole()
+
+    real = normalise.load_or_fit
+    taken = []
+
+    def another_run_starts(*args, **kwargs):
+        # Another run takes the marker while this one fits its normalisation.
+        held = run_marker.hold(directory, command="another run")
+        held.__enter__()
+        taken.append(held)
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(normalise, "load_or_fit", another_run_starts)
+        assert runner.main([*argv, "--overwrite-run"]) == _entry.EXIT_RUN_IN_PROGRESS
+    assert whole()
+    taken[0].__exit__(None, None, None)
+
+    # Holding the marker, it discards the run whole: nothing of the old directory survives.
+    stray = directory / "left-over-from-before.txt"
+    stray.write_text("x", encoding="utf-8", newline="\n")
+    assert runner.main([*argv, "--overwrite-run"]) == 0
+    assert not stray.exists() and not (directory / run_marker.MARKER).exists()
+    assert json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["status"] == "complete"
+
+
 def test_an_explicit_resume_reads_the_configuration_back_and_refuses_a_complete_run(tmp_path, capsys):
     root = _helpers.store(tmp_path / "store", n_participants=8)
     assert runner.main(_argv(root, "--max-steps", "4", "--checkpoint-every", "2")) == 0
@@ -322,10 +469,10 @@ def test_a_flag_the_model_ignores_does_not_change_the_run(tmp_path, capsys):
 
 def test_a_model_is_refused_under_an_objective_it_does_not_support(tmp_path, capsys):
     root = _helpers.store(tmp_path / "store", n_participants=8)
-    assert runner.main(_argv(root, model="masked_encoder", objective="next_token")) == 1
+    assert runner.main(_argv(root, model="masked_encoder", objective="next_token")) == 2
     assert "supports ['masked_reconstruction']" in capsys.readouterr().err
     assert runner.main(_argv(root, *_helpers.FORECAST_FLAGS, model="causal_transformer",
-                             objective="forecast")) == 1
+                             objective="forecast")) == 2
     assert "supports ['next_token']" in capsys.readouterr().err
 
 
@@ -351,12 +498,30 @@ def test_a_control_pretrains_end_to_end(tmp_path, model, objective):
 
 
 def test_the_forecast_objective_and_the_reader_must_agree_on_a_target(tmp_path, capsys):
+    """A configuration that does not fit together is bad arguments (exit 2), refused at planning."""
     root = _helpers.store(tmp_path / "store", n_participants=8)
-    assert runner.main(_argv(root, model="dummy", objective="forecast")) == 1
+    assert runner.main(_argv(root, model="dummy", objective="forecast")) == 2
     assert "none is configured" in capsys.readouterr().err
-    assert runner.main(_argv(root, *_helpers.FORECAST_FLAGS, model="dummy", objective="next_token")) == 1
+    assert runner.main(_argv(root, *_helpers.FORECAST_FLAGS, model="dummy", objective="next_token")) == 2
     assert "ignores" in capsys.readouterr().err
     assert not (root / runs.RUNS_DIRNAME).exists()  # a refusal leaves nothing
+
+
+@pytest.mark.parametrize("model, objective, extra, reason", [
+    ("dummy", "forecast", [], "none is configured"),
+    ("dummy", "next_token", _helpers.FORECAST_FLAGS, "ignores"),
+    ("masked_encoder", "next_token", [], "is not trained under objective"),
+], ids=["forecast-without-a-target", "a-target-nothing-reads", "model-and-objective"])
+def test_a_dry_run_refuses_what_the_run_would_refuse(tmp_path, capsys, model, objective, extra, reason):
+    """The dry run checks the configuration the run would check, so it never names a run that would be
+    refused; and the configurations that fit still plan."""
+    root = _helpers.store(tmp_path / "store", n_participants=8)
+    assert runner.main(_argv(root, *extra, "--dry-run", model=model, objective=objective)) == 2
+    err = capsys.readouterr().err
+    assert "bad configuration" in err and reason in err, err
+    assert not (root / runs.RUNS_DIRNAME).exists()
+    assert runner.main(_argv(root, *_helpers.FORECAST_FLAGS, "--dry-run", model="dummy", objective="forecast")) == 0
+    assert runner.main(_argv(root, "--dry-run", model="dummy", objective="next_token")) == 0
 
 
 def test_model_and_objective_are_required_without_resume(tmp_path):
@@ -509,8 +674,11 @@ def test_patience_without_a_pre_training_selection_set_is_refused(tmp_path, caps
     root = _helpers.store(tmp_path / "store", n_participants=8)
     argv = _argv(root, "--max-steps", "4", "--patience", "2")
     argv[argv.index("--pretrain-select-fraction") + 1] = "0"
-    assert runner.main(argv) == 1
+    assert runner.main(argv) == 2
     assert "no validation sample" in capsys.readouterr().err
+    assert runner.main([*argv, "--dry-run"]) == 2
+    assert "no validation sample" in capsys.readouterr().err
+    assert not (root / runs.RUNS_DIRNAME).exists()
 
 
 def test_the_training_menus_add_adam_and_sgd_to_pretraining_and_change_nothing_else(tmp_path):

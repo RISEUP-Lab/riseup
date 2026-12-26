@@ -33,7 +33,9 @@ step. The panel of a step still to choose ends on what it still needs. Steps, in
    clusters, a question asked with nothing chosen);
 3. **Segmentation and windowing** -- the windows every model of the study reads: a
    feature set's windows, or four settings set by hand (their words are ``viz.views.features.CONFIG_WORDS``, the one
-   map), the feature sets that have them (``compose.feature_sets``), what they give on this dataset
+   map), the feature sets that have them (``compose.feature_sets``; one a model refuses, from an earlier build of
+   the tables or over a signal the dataset declares unusable, listed marked with why and giving no answer once
+   chosen: ``compose.refused_feature_sets``), what they give on this dataset
    (``viz.views.preprocess.window_fit``, Preprocess ▸ Features' count), and a sketch of them on an example recording
    (:mod:`riseup.viz.views.windowing_example`, cut by the library's own placement);
 4. **The level of the results** -- per person, or per recording session, offered from
@@ -319,7 +321,8 @@ class _Answers:
 
     By step: ① the analyses offered and the one chosen (``choice``; ``None`` leaves every later field at its
     start); ② the label files, whose recordings a clustering takes, the file chosen, its groups and ``outcome``;
-    ③ the feature sets whose windows can be used, where the settings come from and the ``unit``; ④ the ``levels``
+    ③ the feature sets whose windows can be used (and those of them a model refuses, each with why), where the
+    settings come from and the ``unit``; ④ the ``levels``
     offered, the label file's facts, the ``level`` and whether its refusal blocks it; ⑤ the designs and splits
     offered and ``used``; ⑥ the answer and the split it reads its columns from. Then ``still``, what the study still
     needs; ``composed``, the study once nothing is; ``several`` and ``refusal``, the check of the people holding more
@@ -341,6 +344,7 @@ class _Answers:
     outcome: _Outcome | None = None
     store: t.Any = None
     feature_sets: dict = dataclasses.field(default_factory=dict)
+    refused_sets: dict = dataclasses.field(default_factory=dict)
     source: str | None = None
     slug: str | None = None
     lengths: list = dataclasses.field(default_factory=list)
@@ -673,9 +677,10 @@ def _add_slot(key: str, n_slots: int) -> None:
 
 def _answer_windows(root: str, filesystem, a: _Answers) -> None:
     """③'s answer, the task's ``unit`` once every setting is chosen: a feature set's windows, or four settings set by
-    hand (the only way where the dataset has no feature set to offer)."""
+    hand (the only way where the dataset has no feature set to offer). A set a model refuses is offered marked and
+    gives no answer once chosen, so a choice made before it was refused stays on screen, saying why."""
     a.store = pp.store_summary(root, filesystem=filesystem)
-    a.feature_sets = _usable_feature_sets(root, filesystem, a.store)
+    a.feature_sets, a.refused_sets = _offered_feature_sets(root, filesystem, a.store)
     if a.feature_sets:
         source_key = _k("unit_source", root)
         _keep_only(source_key, list(view.WINDOWS_SOURCE_WORDS), single=True)
@@ -686,7 +691,7 @@ def _answer_windows(root: str, filesystem, a: _Answers) -> None:
         set_key = _k("unit_set", root)
         _keep_only(set_key, list(a.feature_sets), single=True)
         a.slug = st.session_state.get(set_key)
-        if a.slug is not None:
+        if a.slug is not None and a.slug not in a.refused_sets:
             a.unit = view.unit_of(a.feature_sets[a.slug])
     elif a.source == view.WINDOWS_BY_HAND:
         a.unit = _answer_windows_by_hand(root, a)
@@ -709,31 +714,40 @@ def _draw_windows(root: str, filesystem, a: _Answers) -> None:
     if a.source == view.WINDOWS_FROM_SET:
         st.selectbox(view.FEATURE_SET_LABEL, list(offered), index=None, key=_k("unit_set", root),
                      placeholder=view.FEATURE_SET_PLACEHOLDER,
-                     format_func=lambda s: view.feature_set_option(s, features_view.set_label(offered[s], s)))
-        if a.slug is not None:
+                     format_func=lambda s: view.feature_set_option(s, features_view.set_label(offered[s], s),
+                                                                   refused=a.refused_sets.get(s)))
+        if a.slug in a.refused_sets:
+            st.warning(view.refused_set_words(a.refused_sets[a.slug]), icon="⚠️")
+        elif a.slug is not None:
             st.caption(view.FEATURE_SET_READ_WORDS if unit is not None else view.FEATURE_SET_INCOMPLETE_WORDS)
     elif a.source == view.WINDOWS_BY_HAND:
         _draw_windows_by_hand(root, a)
         if unit is not None:
-            st.caption(view.feature_set_match_words(cache.unit_feature_sets(
-                root, *(unit[k] for k in view.UNIT_KEYS), filesystem)))
+            windows = (root, *(unit[k] for k in view.UNIT_KEYS), filesystem)
+            st.caption(view.feature_set_match_words(cache.unit_feature_sets(*windows),
+                                                    cache.refused_unit_feature_sets(*windows)))
     if unit is not None:
         _render_windows_facts(root, filesystem, unit)
     _render_sketch(unit)
 
 
-def _usable_feature_sets(root: str, filesystem, summary: pp.StoreSummary) -> dict[str, dict]:
-    """The complete feature sets whose windows a study can use, each with its ``config.json``: those
-    ``compose.feature_sets`` lists for their own window settings, and those recording too few settings to tell (the
-    pane then says so once one is chosen)."""
-    out = {}
+def _offered_feature_sets(root: str, filesystem, summary: pp.StoreSummary) -> tuple[dict[str, dict], dict[str, str]]:
+    """The complete feature sets ③ offers, each with its ``config.json``, and those of them a model refuses, each with
+    why. Offered: those ``compose.feature_sets`` lists for their own window settings, those recording too few settings
+    to tell (the pane then says so once one is chosen), and those whose windows suit but which a model refuses
+    (``compose.refused_feature_sets``), marked."""
+    offered, refused = {}, {}
     for s in summary.feature_sets:
         if not s.complete:
             continue
         unit = view.unit_of(s.config)
-        if unit is None or s.slug in cache.unit_feature_sets(root, *(unit[k] for k in view.UNIT_KEYS), filesystem):
-            out[s.slug] = dict(s.config)
-    return out
+        windows = None if unit is None else (root, *(unit[k] for k in view.UNIT_KEYS), filesystem)
+        why = None if windows is None else cache.refused_unit_feature_sets(*windows).get(s.slug)
+        if windows is None or why is not None or s.slug in cache.unit_feature_sets(*windows):
+            offered[s.slug] = dict(s.config)
+        if why is not None:
+            refused[s.slug] = why
+    return offered, refused
 
 
 def _unit_keys(root: str) -> dict[str, str]:
@@ -1191,7 +1205,8 @@ def _summary(root: str, filesystem, choice: view.AnalysisChoice, design: Design)
 
 def _feature_set(root: str, unit: list[int], filesystem) -> str | None:
     """The feature set whose windows ③ uses, read from its choices; ``None`` where the windows were set by hand. A
-    set kept from an earlier choice is named only where it still has these windows (``compose.feature_sets``)."""
+    set kept from an earlier choice is named only where it still has these windows and a model reads it
+    (``compose.feature_sets``); one refused since gives ③ no answer, saying why, so no study is summarised."""
     if st.session_state.get(_k("unit_source", root)) != view.WINDOWS_FROM_SET:
         return None
     slug = st.session_state.get(_k("unit_set", root))

@@ -7,8 +7,11 @@ platform: reading recordings from different devices, processing them, extracting
 modelling, analysis and visualisation all happen in one place. It does not reinvent methods: it
 brings established open-source packages together behind one interface (scikit-digital-health and
 NeuroKit2 for the signals, scikit-learn and PyTorch for the models) and gives access to pre-trained
-foundation models for time series, such as Chronos-2 and MOMENT. It comes both as a **no-code
-dashboard** and as a **Python package**.
+foundation models for time series, such as Chronos-3, TimesFM 2.5 and MOMENT. It comes both as a
+**no-code dashboard** and as a **Python package**.
+
+**The documentation is at <https://riseup-lab.github.io/riseup/>**: an introduction to each step of a
+study, a page for each device, sensor and table, and a reference for the commands and functions.
 
 What holds it together is one common format. Whatever the device and whatever the cohort, a dataset
 is first brought to the **canonical tables** (one row per epoch, per night, per day), and everything
@@ -20,20 +23,19 @@ downstream is written against them. A dataset already in that format can be supp
 
 ## Status: alpha
 
-This is **0.1.0a2, an alpha release**. Commands, settings, file layouts and stored values may
+This is **0.1.0a3, an alpha release**. Commands, settings, file layouts and stored values may
 change from one alpha to the next without notice, and a dataset processed with one release may need
 processing again with the next. **Online novelty detection is included and under development**;
 **support for the All of Us Research Program's data will come in a later release**. What each
 release changed is in the
 [CHANGELOG](https://github.com/RISEUP-Lab/riseup/blob/main/CHANGELOG.md), with this release's known
-limitations: one of them, a stuck accelerometer axis spoiling a recording's calibration, is worth
-checking for in your own data.
+limitations.
 
 ## Install
 
 The dashboard opens in your browser and runs on your own computer only: your data stay on it. The
-[guide to the dashboard](https://github.com/RISEUP-Lab/riseup/blob/main/GUIDE.md) walks through its
-tabs.
+[guide to the dashboard](https://riseup-lab.github.io/riseup/user-guide/dashboard/) walks through
+its tabs.
 
 ### Download and double-click
 
@@ -102,8 +104,8 @@ In Python, `read_canonical_tables` reads a dataset folder's canonical tables as 
 here those of the first demo [below](#try-it-with-demo-data):
 
 ```python
-from riseup.preprocessing.io import canonical
-tables = canonical.read_canonical_tables("riseup-demo-longitudinal")
+from riseup.preprocessing import read_canonical_tables
+tables = read_canonical_tables("riseup-demo-longitudinal")
 print(sorted(tables))  # ['coverage', 'daily', 'epochs', 'intervals']
 ```
 
@@ -127,7 +129,7 @@ one part needs:
 | `xgboost` | XGBoost | gradient-boosted trees |
 | `search` | Optuna | Bayesian hyperparameter search |
 | `explain` | SHAP, Captum | explanations of a kept model |
-| `foundation` | Chronos-2, MantisV2, the Hugging Face client | frozen foundation models for time series, and the Pretrained Actigraphy Transformer (PAT) for movement data |
+| `foundation` | Chronos-2, Chronos-3, TimesFM 2.5, MantisV2, the Hugging Face client | frozen foundation models for time series, and the Pretrained Actigraphy Transformer (PAT) for movement data |
 | `aou` | Google Cloud clients | All of Us support, which is not in this release |
 
 Of the commands, `riseup.run.e4` and `riseup.run.eplus` need `e4` for EDA and BVP, which they
@@ -303,6 +305,13 @@ It includes code adapted from the Pretrained Actigraphy Transformer (Ruan et al.
 If you use RISE UP in your research, please cite it: the repository's
 [CITATION.cff](https://github.com/RISEUP-Lab/riseup/blob/main/CITATION.cff) gives the reference,
 and GitHub's *Cite this repository* button formats it.
+
+RISE UP builds on scikit-digital-health for the accelerometer (Adamowicz L et al. (2022) SciKit
+Digital Health: Python package for streamlined wearable inertial sensor data processing. *JMIR
+mHealth uHealth* 10:e36762) and on NeuroKit2 for skin conductance and pulse (Makowski D et al.
+(2021) NeuroKit2: a Python toolbox for neurophysiological signal processing. *Behav Res Methods*
+53:1689–1696), and on scikit-learn, XGBoost and PyTorch for the models. The documentation's sensor
+pages give the published method behind each processing step, with its reference.
 
 ## Contributing and support
 

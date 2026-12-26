@@ -41,15 +41,14 @@ their own axes at their own rates. ``HR.csv`` is read by nothing, being
 vendor-derived from the BVP this adapter already carries, and ``IBI.csv`` is
 out of scope.
 
-Two facts about the device's export that shape everything below, both measured
-rather than assumed:
+Two facts about the device's export that shape everything below:
 
 - **E4 CSVs carry no time column at all.** Row 0 is the session start (UNIX,
   UTC), row 1 the sampling rate, rows 2+ the samples. So the axis is
   *reconstructed*, and ``adapt`` declares ``time_axis="reconstructed"`` --
   the one sanctioned exception to the dataset-root contract's recorded-axis
   rule, which was written against a device that *had* an axis to throw away.
-- **``info.txt`` is byte-identical across every session**, so it carries no
+- **``info.txt`` describes the files' format**, so it carries no
   per-session information: no device id, no wear site, no timezone. Everything
   E4's ``meta.json`` equivalent would have supplied comes from the study's own
   ``participants.parquet`` instead, read in ``fetch``.

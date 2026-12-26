@@ -104,6 +104,21 @@ def test_fit_cosinor_profile_recovers_known_amplitude_and_acrophase():
     np.testing.assert_allclose(result.r2, 1.0, atol=1e-8)
 
 
+def test_a_peak_at_midnight_is_0_and_never_24(monkeypatch):
+    """The remainder of an angle a rounding error below zero is 24.0 itself, which is the hour 0."""
+    assert np.float64(-1e-17) % 24 == 24.0
+    seen = set()
+    for amplitude in np.linspace(0.5, 50, 400):
+        profile = 100 + amplitude * np.cos(2 * np.pi * cosinor.BIN_CENTRE_H / 24 + 2 * np.pi * np.arange(24) / 24)
+        for fit in (cosinor.fit_cosinor_profile(profile), cosinor.fit_cosinor_series(np.tile(profile, (3, 1)))):
+            assert 0 <= fit.acrophase < 24
+            seen.add(fit.acrophase)
+    assert 0.0 in seen
+    # The solver's own answer, set to a peak a rounding error before midnight.
+    monkeypatch.setattr(cosinor.np.linalg, "lstsq", lambda *a, **k: (np.array([1.0, 2.0, -1e-17]), None, None, None))
+    assert cosinor.fit_cosinor_profile(np.arange(24.0)).acrophase == 0.0
+
+
 def test_log1p_is_log_x_plus_one_with_no_unit_conversion():
     # The count analogue of GGIR's ENMO rule. On the same
     # values the ENMO rule is log(1000x + 1) -- log(x) + 6.9 for any non-zero

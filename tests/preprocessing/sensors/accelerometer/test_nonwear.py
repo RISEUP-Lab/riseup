@@ -10,6 +10,9 @@ data for its default 60-minute windows; DETACH's default 1-second windows
 work on a much smaller fixture).
 """
 
+import inspect
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -122,6 +125,54 @@ def test_detect_wear_detach_no_wear_bouts_all_false(monkeypatch):
     assert not wear.any()
 
 
+def _still_then_moving(still_h, moving_h):
+    """One sample a second: hours lying still, then hours of movement."""
+    rng = np.random.default_rng(0)
+    still, moving = still_h * 3600, moving_h * 3600
+    noise = np.concatenate([rng.normal(0, 0.001, (still, 3)), rng.normal(0, 0.1, (moving, 3))])
+    return pd.date_range("2026-01-01", periods=still + moving, freq="1s"), noise + [0, 0, 1]
+
+
+@pytest.mark.parametrize("still_h, moving_h, temperature_c", [(1, 0, 20.0), (1, 47, 24.0)],
+                         ids=["never-worn", "still-then-moving-in-the-cool"])
+def test_a_recording_detach_finds_never_worn_reads_as_not_worn_throughout(still_h, moving_h, temperature_c):
+    """The library ends in an IndexError here (test_library_pins.py): the mask is False throughout, as the default
+    method's is on a recording never worn."""
+    time, accel = _still_then_moving(still_h, moving_h)
+    temperature = np.full(len(time), temperature_c)
+    wear = nonwear.detect_wear(time, accel, temperature, method="detach", fs=1.0)
+    assert wear.shape == (len(time),) and wear.dtype == bool and not wear.any()
+    result = nonwear.process(time, accel, temperature, method="detach", fs=1.0)
+    assert not result["wear_flag"].any() and result["wear_fraction_recorded"] == 0.0
+
+
+def test_any_other_index_error_from_detach_is_raised(monkeypatch):
+    time, accel = _still_then_moving(1, 0)
+    temperature = np.full(len(time), 20.0)
+
+    # From inside predict, but from a function it calls.
+    def fails(*args, **kwargs):
+        raise IndexError("index -1 is out of bounds for axis 0 with size 0")
+
+    with monkeypatch.context() as patched:
+        patched.setitem(inspect.unwrap(nonwear.DETACH.predict).__globals__, "moving_max", fails)
+        with pytest.raises(IndexError, match="index -1"):
+            nonwear.detect_wear(time, accel, temperature, method="detach", fs=1.0)
+
+    # In predict itself, but with worn stretches in hand.
+    with monkeypatch.context() as patched:
+        patched.setitem(inspect.unwrap(nonwear.DETACH.predict).__globals__, "invert_indices",
+                        lambda *args: (np.array([0]), np.array([5])))
+        patched.setitem(inspect.unwrap(nonwear.DETACH.predict).__globals__, "isclose", fails)
+        with pytest.raises(IndexError, match="index -1"):
+            nonwear.detect_wear(time, accel, temperature, method="detach", fs=1.0)
+
+    # From something standing in for predict.
+    monkeypatch.setattr(nonwear.DETACH, "predict", fails)
+    with pytest.raises(IndexError, match="index -1"):
+        nonwear.detect_wear(time, accel, temperature, method="detach", fs=1.0)
+
+
 # --- bool_mask_to_bouts, round-trip against detect_wear's own convention --
 
 
@@ -164,6 +215,7 @@ def test_fill_gaps_passes_wear_as_alignable_stream_with_fill_value(monkeypatch):
             "accel": kwargs["accel"],
             "temperature": kwargs["temperature"],
             "wear": kwargs["wear"],
+            "filled": kwargs["filled"],
         }
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_predict)
@@ -195,6 +247,7 @@ def test_fill_gaps_with_fs_none_does_not_pass_fs_key(monkeypatch):
             "accel": kwargs["accel"],
             "temperature": kwargs["temperature"],
             "wear": kwargs["wear"],
+            "filled": kwargs["filled"],
         }
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_predict)
@@ -210,7 +263,8 @@ def test_fill_gaps_fill_values_override_merges_over_defaults(monkeypatch):
 
     def fake_predict(self, *, time, **kwargs):
         captured["fill_values"] = self.fill_values
-        return {"time": time, "accel": kwargs["accel"], "temperature": kwargs["temperature"], "wear": kwargs["wear"]}
+        return {"time": time, "accel": kwargs["accel"], "temperature": kwargs["temperature"], "wear": kwargs["wear"],
+                "filled": kwargs["filled"]}
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_predict)
     time = pd.date_range("2026-01-01", periods=3, freq="1s")
@@ -245,6 +299,7 @@ def test_process_chains_detect_wear_into_fill_gaps(monkeypatch):
             "accel": kwargs["accel"],
             "temperature": kwargs["temperature"],
             "wear": kwargs["wear"],
+            "filled": kwargs["filled"],
         }
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_fill_predict)
@@ -266,6 +321,7 @@ def test_process_method_detach_uses_detach_backend(monkeypatch):
             "accel": kwargs["accel"],
             "temperature": kwargs["temperature"],
             "wear": kwargs["wear"],
+            "filled": kwargs["filled"],
         }
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_fill_predict)
@@ -430,6 +486,7 @@ def test_process_reports_the_pre_fill_wear_fraction_beside_the_filled_one(monkey
             "time": np.concatenate([time, time[-1] + np.arange(1, 6)]),
             "accel": np.concatenate([kwargs["accel"], np.tile([0.0, 0.0, 1.0], (5, 1))]),
             "wear": np.concatenate([kwargs["wear"], pad]),
+            "filled": np.concatenate([kwargs["filled"], ~pad]),
         }
 
     monkeypatch.setattr(nonwear.FillGaps, "predict", fake_fill_predict)
@@ -439,3 +496,118 @@ def test_process_reports_the_pre_fill_wear_fraction_beside_the_filled_one(monkey
 
     assert result["wear_fraction_recorded"] == pytest.approx(0.6)
     assert float(np.mean(result["wear_flag"])) == pytest.approx(0.3)
+
+
+# --- the record of which samples the fill wrote --------------------------
+
+
+def test_fill_gaps_records_exactly_the_samples_it_wrote():
+    # Real FillGaps: the `filled` stream is True where, and only where, the library wrote a
+    # sample, so it agrees with the fill values it placed there and with nothing else.
+    fs = 10.0
+    time = pd.date_range("2026-01-01", periods=300, freq="100ms")
+    keep = np.r_[0:100, 160:300]
+    rng = np.random.default_rng(1)
+    accel = rng.normal(0.0, 0.2, (300, 3))[keep]
+    result = nonwear.fill_gaps(time[keep], accel, np.full(len(keep), 30.0), np.ones(len(keep), dtype=bool), fs=fs)
+
+    filled = result["filled"]
+    assert filled.dtype == np.dtype(bool) and len(filled) == 300
+    np.testing.assert_array_equal(np.flatnonzero(filled), np.arange(100, 160))
+    np.testing.assert_array_equal(result["accel"][~filled], accel)
+    assert (result["accel"][filled] == [0.0, 0.0, 1.0]).all()
+    assert not result["wear_flag"][filled].any()
+
+
+def test_fill_gaps_records_nothing_where_there_is_no_gap():
+    time = pd.date_range("2026-01-01", periods=50, freq="100ms")
+    result = nonwear.fill_gaps(time, np.zeros((50, 3)), None, np.ones(50, dtype=bool), fs=10.0)
+    assert result["filled"].shape == (50,) and not result["filled"].any()
+
+
+def test_the_filled_record_is_not_a_fill_value_a_caller_can_override(monkeypatch):
+    captured = {}
+
+    def fake_predict(self, *, time, **kwargs):
+        captured["fill_values"] = dict(self.fill_values)
+        return {"time": time, "accel": kwargs["accel"], "wear": kwargs["wear"], "filled": kwargs["filled"]}
+
+    monkeypatch.setattr(nonwear.FillGaps, "predict", fake_predict)
+    time = pd.date_range("2026-01-01", periods=3, freq="1s")
+    # Not a fill value, so a caller's own is refused rather than overridden.
+    with pytest.raises(ValueError, match="fill_values holds"):
+        nonwear.fill_gaps(time, np.ones((3, 3)), None, np.ones(3, dtype=bool), fs=1.0,
+                          fill_values={nonwear.FILLED_STREAM: False})
+    nonwear.fill_gaps(time, np.ones((3, 3)), None, np.ones(3, dtype=bool), fs=1.0,
+                      fill_values={"wear": False})
+    assert captured["fill_values"][nonwear.FILLED_STREAM] is True
+    assert nonwear.FILLED_STREAM not in nonwear.DEFAULT_FILL_VALUES
+
+
+# --- the settings, refused before any work --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "settings, error, match",
+    [
+        ({"fs": 0}, ValueError, "fs must be above 0"),
+        ({"fs": float("inf")}, ValueError, "fs must be a finite number"),
+        ({"method": "van_hees"}, ValueError, "method must be one of"),
+        ({"wear_kwargs": {"sd_threshold": 0.01}}, TypeError, r"wear_kwargs holds \['sd_threshold'\]"),
+        ({"method": "detach", "wear_kwargs": {"sd_crit": 0.01}}, TypeError, "DETACH does not take"),
+        ({"wear_kwargs": 0.013}, TypeError, "wear_kwargs must be a dict"),
+        ({"fill_values": {"temp": 0.0}}, ValueError, r"fill_values holds \['temp'\]"),
+        ({"fill_values": [0.0, 0.0, 1.0]}, TypeError, "fill_values must be a dict"),
+    ],
+)
+def test_check_settings_refuses_by_name(settings, error, match):
+    with pytest.raises(error, match=match):
+        nonwear.check_settings(**settings)
+
+
+def test_check_settings_accepts_each_method_s_own_names():
+    nonwear.check_settings(method="accel_threshold", wear_kwargs={"sd_crit": 0.01, "window_length": 30})
+    nonwear.check_settings(method="detach", wear_kwargs={"sd_thresh": 0.01},
+                           fill_values={"accel": [0.0, 0.0, 1.0], "temperature": 0.0, "wear": False})
+
+
+def test_check_settings_takes_the_step_s_own_names_and_defaults():
+    import inspect
+
+    step = inspect.signature(nonwear.process).parameters
+    for name, parameter in inspect.signature(nonwear.check_settings).parameters.items():
+        assert parameter.kind is parameter.KEYWORD_ONLY
+        assert step[name].default == parameter.default
+
+
+def test_an_unknown_wear_setting_is_refused_before_the_detector_runs(monkeypatch):
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("the detector ran before the settings were checked")
+
+    monkeypatch.setattr(nonwear.AccelThresholdWearDetection, "predict", must_not_run)
+    time = pd.date_range("2026-01-01", periods=10, freq="1s")
+    with pytest.raises(TypeError, match="wear_kwargs"):
+        nonwear.process(time, np.ones((10, 3)), wear_kwargs={"window": 30})
+
+
+def test_zone_aware_times_are_refused_rather_than_returned_in_utc():
+    """The filled times are rebuilt from the times given; a zone would bring them back in UTC."""
+    time = pd.date_range("2026-01-01", periods=10, freq="1s", tz="Europe/London")
+    with pytest.raises(ValueError, match="time zone"):
+        nonwear.process(time, np.ones((10, 3)))
+    with pytest.raises(ValueError, match="time zone"):
+        nonwear.fill_gaps(time, np.ones((10, 3)), None, np.ones(10, dtype=bool))
+
+
+def test_a_session_worn_throughout_raises_no_division_warning_from_the_wear_rules():
+    # scikit-digital-health pads a session worn throughout with two non-wear blocks of length 0 and divides by their
+    # sum; the infinite ratio compares as the library intends, so that one warning says nothing to the user.
+    fs = 12.5
+    n = int(fs * 3600 * 6)  # a worn stretch of 3 hours or less at a recording's start counts as not worn
+    time = np.datetime64("2025-01-01T00:00:00") + (np.arange(n) / fs * 1e9).astype("timedelta64[ns]")
+    accel = np.random.default_rng(0).normal(0, 0.2, (n, 3)) + np.array([0.0, 0.0, 1.0])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wear = nonwear.detect_wear(time, accel, fs=fs)
+    assert wear.all()
+    assert not [w for w in caught if "divide by zero" in str(w.message)]

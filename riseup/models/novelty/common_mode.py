@@ -32,9 +32,12 @@ and the deviation is wrapped to ± half a period, in both forms.
 **The annual form's options.** ``log_features`` (for example total steps): deviations and term on log(1 + value), so a
 season is removed as a proportion of each person's level; refused for a circular feature and for one that can be
 negative (:data:`LOG_ADMISSIBLE`). ``strata``: null (pooled), or a numeric ``participants`` column cut into
-``groups`` quantile bands at the peers' values (``peers.cut_points``, ``peers.band_of``; the cut points are recorded).
-A band's term is fitted from the band's peers, its baselines cleaned by the band's term; the **pooled** term
-(stratum ``all``) is always fitted too, from every peer, cleaned by itself. A band and date with fewer than
+``groups`` quantile bands at the peers' values (``peers.cut_points``, ``peers.band_of``). With ``"cuts": "split"``
+beside ``groups``, the bands are the split's instead: the cut points its freeze record holds for the column
+(``peers.split_cut_points``), so that a term follows the bands a study drew its split with; a split that records none,
+or another number of them, is refused. Either way the cut points, and where they came from, are recorded. A band's
+term is fitted from the band's peers, its baselines cleaned by the band's term; the **pooled** term (stratum ``all``)
+is always fitted too, from every peer, cleaned by itself. A band and date with fewer than
 ``min_people`` deviations takes the pooled term on that date; a date where the pooled term too is below subtracts
 nothing. The same fallbacks clean a peer's past days as adjust a scored person's (:class:`Adjustment`). The code names
 no column and no cohort: the spec does.
@@ -52,11 +55,12 @@ Everything after (forecasts, residuals, seeding, histories, the gate) is the sco
 **The table** -- ``<root>/normalisation/novelty_common_mode/cm-<h16>.parquet`` (:data:`TERM_COLUMNS`: ``date``,
 ``feature``, ``stratum``, ``value``, ``n_people``; ``value`` null below ``min_people``) with ``cm-<h16>.json`` beside it
 (the settings, the split's and the canonical build's ids, the shards read, the people's count and fingerprint, the
-participants columns read, the cut points and the peers per band, the counts of cells with and without a term, and the
-fit's time and peak memory), written by this module alone, fitted once and reused
+participants columns read, the cut points, where they came from and the peers per band, the counts of cells with and
+without a term, and the fit's time and peak memory), written by this module alone, fitted once and reused
 (:func:`fit_or_reuse`). The id hashes what decides the table (:func:`identity`): the settings, the features, the split,
 the canonical build, the streamed day's unit, the experiment's ``day`` block and, with strata, the participants file's
-fingerprint over the strata column. A rung's inputs carry ``{"id": "cm-<h16>", <the settings>}``
+fingerprint over the strata column, with the cut points' values where the split gives them (the split's id does not
+hash them). A rung's inputs carry ``{"id": "cm-<h16>", <the settings>}``
 (``models.novelty.experiment.stream_inputs``), so an experiment without the field keeps every id it had.
 
 **Cost** (annual form). The peers' days are read whole (``peers.read``: four bytes per peer, day and feature,
@@ -101,6 +105,7 @@ __all__ = [
     "adjust",
     "adjustment",
     "annual_term",
+    "banded_columns",
     "check_field",
     "check_log_features",
     "check_log_values",
@@ -211,15 +216,19 @@ def _check_annual(value: dict) -> dict[str, t.Any]:
                          f"hold a value), got {value['frame_days']!r}")
     strata = value["strata"]
     if strata is not None:
-        if not isinstance(strata, dict) or set(strata) != {"column", "groups"}:
+        if not isinstance(strata, dict) or set(strata) - {"cuts"} != {"column", "groups"}:
             raise ValueError(f"common_mode.strata is null or {{'column': <a participants column>, 'groups': <bands>}}, "
-                             f"got {strata!r}")
+                             f"with 'cuts': {peers_mod.CUTS_FROM_SPLIT!r} for the bands the split records, got "
+                             f"{strata!r}")
         if not isinstance(strata["column"], str) or not strata["column"]:
             raise ValueError(f"common_mode.strata.column names a participants column, got {strata['column']!r}")
         if not _whole(strata["groups"]) or strata["groups"] < 2:
             raise ValueError(f"common_mode.strata.groups is a whole number of bands, at least 2, got "
                              f"{strata['groups']!r}")
-        strata = {"column": strata["column"], "groups": int(strata["groups"])}
+        # ``cuts`` is kept only where given, so a term without it keeps its id.
+        cuts = {"cuts": peers_mod.check_cuts(strata["cuts"], field="common_mode.strata.cuts")} \
+            if "cuts" in strata else {}
+        strata = {"column": strata["column"], "groups": int(strata["groups"]), **cuts}
     logs = check_log_features(value["log_features"], field="common_mode.log_features")
     if not _whole(value["min_people"]) or value["min_people"] < 1:
         raise ValueError(f"common_mode.min_people is a positive whole number, got {value['min_people']!r}")
@@ -265,6 +274,13 @@ def settings_of(term_identity: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
     return {k: term_identity[k] for k in keys}
 
 
+def banded_columns(settings: t.Mapping[str, t.Any]) -> list[dict[str, t.Any]]:
+    """The participants columns the term bands people by, as ``peers.split_cut_points`` reads them: its ``strata``, or
+    none (pooled, or the trailing form)."""
+    strata = settings.get("strata")
+    return [] if strata is None else [dict(strata)]
+
+
 def people_statement(settings: t.Mapping[str, t.Any]) -> str:
     """Whom the term is fitted on, in words, for the records."""
     if form(settings) == "trailing":
@@ -276,20 +292,23 @@ def people_statement(settings: t.Mapping[str, t.Any]) -> str:
 
 
 def identity(settings: t.Mapping[str, t.Any], *, split_id: str, canonical_build_id: str | None,
-             unit: t.Mapping[str, int], day: t.Mapping[str, t.Any],
-             participants_fingerprint: str | None = None) -> dict[str, t.Any]:
-    """``{"id": "cm-<h16>", <the settings>}``: what a rung's learner inputs carry (module docstring).
+             unit: t.Mapping[str, int], day: t.Mapping[str, t.Any], participants_fingerprint: str | None = None,
+             split_cut_points: t.Mapping[str, t.Sequence[float]] | None = None) -> dict[str, t.Any]:
+    """``{"id": "cm-<h16>", <the settings>}``: what a rung's learner inputs carry (module docstring). A term banded at
+    the split's cut points also carries them, ``"split_cut_points": {<column>: [...]}`` (``peers.hashed_cut_points``),
+    and :func:`fit_or_reuse` bands the peers at those very values.
 
     ``unit`` is the streamed day's ``epoch_length_s``, ``day_start_hour`` and ``min_worn_hours``; ``day`` the
     experiment's ``day`` block. The hash is the run store's one rule (``runs.h16``), over the settings, the features,
     the split, the canonical build, the unit and the day block; with strata, the participants file's fingerprint over
-    the strata column (``peers.covariates_fingerprint``) joins them.
+    the strata column (``peers.covariates_fingerprint``) joins them, and so do the split's cut points
+    (``peers.split_cut_points``) where the strata ask for them.
 
     Raises
     ------
     ValueError
         Strata without a fingerprint, or a fingerprint without strata: the id would not say which file banded the
-        peers, or would hash a file nothing reads.
+        peers, or would hash a file nothing reads; the split's cut points likewise.
     """
     stratified = form(settings) == "annual" and settings.get("strata") is not None
     if stratified != (participants_fingerprint is not None):
@@ -301,7 +320,8 @@ def identity(settings: t.Mapping[str, t.Any], *, split_id: str, canonical_build_
                "day": dict(day)}
     if participants_fingerprint is not None:
         content["participants_fingerprint"] = participants_fingerprint
-    return {"id": f"cm-{runs.h16(content)}", **dict(settings)}
+    recorded = peers_mod.hashed_cut_points(banded_columns(settings), split_cut_points)
+    return {"id": f"cm-{runs.h16({**content, **recorded})}", **dict(settings), **recorded}
 
 
 def term_paths(root: paths.StorePath, cm_id: str) -> tuple[paths.StorePath, paths.StorePath]:
@@ -869,15 +889,18 @@ def fit(root, *, settings: t.Mapping[str, t.Any], read: t.Mapping[str, t.Any], u
 
 
 def fit_annual(root, *, settings: t.Mapping[str, t.Any], plan_: peers_mod.PeerPlan, unit: t.Mapping[str, int],
-               day: t.Mapping[str, t.Any], workers: int | None = None, filesystem=None,
-               progress: bool = True) -> tuple[pd.DataFrame, dict[str, t.Any]]:
+               day: t.Mapping[str, t.Any], workers: int | None = None, filesystem=None, progress: bool = True,
+               split_cut_points: t.Mapping[str, t.Sequence[float]] | None = None
+               ) -> tuple[pd.DataFrame, dict[str, t.Any]]:
     """The annual form's term over ``plan_``'s peers (module docstring): their days read (``peers.read``), their bands
-    cut (``peers.covariates``, ``peers.cut_points`` over the plan's people), each feature fitted
-    (:func:`annual_term`). Writes nothing. Returns ``(table, facts)``: the facts the record holds (cut points, peers
-    per band and without a value, rows read, seconds, peaks)."""
+    made (``peers.covariates``, ``peers.cuts_in_force``: over the plan's people, or at ``split_cut_points`` where the
+    strata ask for the split's), each feature fitted (:func:`annual_term`). Writes nothing. Returns ``(table, facts)``:
+    the facts the record holds (cut points and where they came from, peers per band and without a value, rows read,
+    seconds, peaks)."""
     strata = settings["strata"]
     facts: dict[str, t.Any] = {"participants_columns": [] if strata is None else [strata["column"]],
-                               "cut_points": None, "n_peers_by_band": None, "n_peers_without_value": None}
+                               "cut_points": None, "cut_points_from": None, "n_peers_by_band": None,
+                               "n_peers_without_value": None}
     started = time.perf_counter()
     days = peers_mod.read(root, plan_, unit=unit, day=day, features=day_features.ALL_FEATURES, workers=workers,
                           filesystem=filesystem, progress=progress)
@@ -888,9 +911,9 @@ def fit_annual(root, *, settings: t.Mapping[str, t.Any], plan_: peers_mod.PeerPl
         column, groups = strata["column"], int(strata["groups"])
         held = peers_mod.covariates(root, plan_.people, [column], numeric=[column], filesystem=filesystem)
         values = held[column].to_numpy(dtype="float64", na_value=np.nan)
-        cuts = peers_mod.cut_points(values, groups)
+        cuts = peers_mod.cuts_in_force(strata, values, split_cut_points)
         of_plan = peers_mod.band_of(values, cuts)
-        facts.update(cut_points=[float(c) for c in cuts],
+        facts.update(cut_points=[float(c) for c in cuts], cut_points_from=peers_mod.cuts_from(strata),
                      n_peers_by_band={str(g): int((of_plan == g).sum()) for g in range(groups)},
                      n_peers_without_value=int((of_plan < 0).sum()))
         by_person = dict(zip(held[_PID].astype(str), of_plan))
@@ -932,7 +955,7 @@ def fit_or_reuse(root, *, term_identity: t.Mapping[str, t.Any], split: str, spli
                  participants_fingerprint: str | None = None) -> tuple[pd.DataFrame, dict]:
     """The term ``term_identity`` names (:func:`identity`): read when the root holds it, else fitted and written, the
     table first and its record last. Returns ``(table, record)``. ``participants_fingerprint`` is the one the identity
-    hashed (strata only), recorded."""
+    hashed (strata only), recorded; the split's cut points, where the strata ask for them, are the identity's own."""
     cm_id = str(term_identity["id"])
     settings = settings_of(term_identity)
     held = read(root, cm_id, settings=settings, filesystem=filesystem)
@@ -954,7 +977,8 @@ def fit_or_reuse(root, *, term_identity: t.Mapping[str, t.Any], split: str, spli
                                                                      "n_cells_below_min_people")}
     else:
         table, facts = fit_annual(root, settings=settings, plan_=plan["plan"], unit=unit, day=day, workers=workers,
-                                  filesystem=filesystem, progress=progress)
+                                  filesystem=filesystem, progress=progress,
+                                  split_cut_points=term_identity.get("split_cut_points"))
         facts = {"form": "annual", "sets": list(settings["people"]), "participants_fingerprint":
                  participants_fingerprint, **facts}
         counts = _counts(table)

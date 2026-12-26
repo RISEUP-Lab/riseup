@@ -185,3 +185,28 @@ def test_a_column_or_a_file_is_required(tmp_path):
     root, _ = _root(tmp_path)
     assert _code(["--data-root", str(root), "--labelling", "x"]) == 2
     assert _code(["--data-root", str(root), "--labelling", "x", "--column", "zustand"]) == 2  # no --mode
+
+
+def test_a_live_run_is_seen_before_the_file_is_read_and_a_dry_run_sees_it_too(tmp_path, capsys):
+    from riseup.preprocessing.io import run_marker
+
+    root, ids = _root(tmp_path)
+    missing = tmp_path / "not-there.csv"
+    with run_marker.hold(root, command="another run"):
+        for extra in ((), ("--dry-run",)):
+            assert runner.main(_argv(root, missing, "mine", *extra)) == _entry.EXIT_RUN_IN_PROGRESS
+    assert "no such file" not in capsys.readouterr().err
+    assert runner.main(_argv(root, missing)) == 2
+
+
+def test_an_existing_file_is_refused_by_the_commands_own_option(tmp_path, capsys):
+    root, ids = _root(tmp_path)
+    path = tmp_path / "mine.csv"
+    _states(ids).to_csv(path, index=False, lineterminator="\n")
+    assert runner.main(_argv(root, path)) == 0
+    capsys.readouterr()
+    assert runner.main(_argv(root, path)) == 3
+    assert capsys.readouterr().err == "\nlabels/mine.parquet exists: pass --overwrite to replace it\n"
+    assert runner.main(_argv(root, root / "labels" / "mine.parquet")) == 3
+    assert capsys.readouterr().err == (
+        "\nlabels/mine.parquet is in the catalogue already: pass --overwrite to seal it again as supplied\n")

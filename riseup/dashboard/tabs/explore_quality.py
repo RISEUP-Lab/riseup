@@ -1,4 +1,4 @@
-"""Explore ▸ Recording ▸ Quality checks: the recording's own QC record.
+"""Explore ▸ Recording ▸ Quality checks: the participant's own quality record.
 
 **It renders; it decides nothing.** What each recorded key means, how a value
 is written, which values are verdicts and what goes in the headline are

@@ -10,11 +10,16 @@ from sklearn import metrics
 from riseup.analysis import curves
 
 
-def _rows(targets, values, *, output="case", kind="probability"):
+def _rows(targets, values, *, output="case", kind="probability", representative=True):
     n = len(values)
     return pd.DataFrame({"participant_id": [f"p{i}" for i in range(n)], "session_id": pd.NA, "occasion_id": pd.NA,
                          "target": targets, "output": [output] * n, "output_kind": [kind] * n,
-                         "value": pd.array(values, dtype="float64")})
+                         "value": pd.array(values, dtype="float64"),
+                         "representative": pd.array(np.broadcast_to(representative, n), dtype="boolean")})
+
+
+#: A task naming its representative people by a split column, as the task spec writes it.
+MARKED = {"column": "subsample", "values": ["random"]}
 
 
 def test_the_roc_curve_is_scikit_learns_and_its_area_the_auroc():
@@ -46,19 +51,43 @@ def test_the_calibration_curve_is_scikit_learns():
     rng = np.random.default_rng(2)
     values = rng.uniform(size=200)
     targets = np.where(rng.uniform(size=200) < values, "case", "control")
-    curve = curves.calibration_curve(_rows(targets, values), positive_class="case", n_bins=5, strategy="quantile")
+    curve = curves.calibration_curve(_rows(targets, values), positive_class="case", representative="all", n_bins=5,
+                                     strategy="quantile")
     observed, predicted = calibration.calibration_curve(targets == "case", values, n_bins=5, strategy="quantile")
     assert np.allclose(curve["observed"], observed) and np.allclose(curve["mean_predicted"], predicted)
     assert (curve["n"] == 200).all()
 
 
+def test_a_calibration_curve_is_drawn_on_the_people_drawn_from_the_population_only():
+    """Under a marked part, the curve is scikit-learn's on the marked rows alone, as the Brier score is read there;
+    under case-control, or where no row scored is marked, it is refused rather than drawn on a mix the study chose."""
+    from sklearn import calibration
+
+    rng = np.random.default_rng(3)
+    values = rng.uniform(size=300)
+    targets = np.where(rng.uniform(size=300) < values, "case", "control")
+    marked = rng.uniform(size=300) < 0.4
+    rows = _rows(targets, values, representative=marked)
+    curve = curves.calibration_curve(rows, positive_class="case", representative=MARKED, n_bins=5,
+                                     strategy="quantile")
+    observed, predicted = calibration.calibration_curve(targets[marked] == "case", values[marked], n_bins=5,
+                                                        strategy="quantile")
+    assert np.allclose(curve["observed"], observed) and np.allclose(curve["mean_predicted"], predicted)
+    assert (curve["n"] == int(marked.sum())).all()
+    with pytest.raises(ValueError, match="drawn from the population only, and the task names none"):
+        curves.calibration_curve(rows, positive_class="case", representative=None, n_bins=5, strategy="quantile")
+    with pytest.raises(ValueError, match="no row scored is among them"):
+        curves.calibration_curve(_rows(targets, values, representative=False), positive_class="case",
+                                 representative=MARKED, n_bins=5, strategy="quantile")
+
+
 def test_a_calibration_curve_is_refused_on_scores_that_are_not_probabilities():
     with pytest.raises(ValueError, match="probabilities"):
         curves.calibration_curve(_rows(["case", "control"], [2.0, -1.0], kind="score"), positive_class="case",
-                                 n_bins=5, strategy="quantile")
+                                 representative="all", n_bins=5, strategy="quantile")
     with pytest.raises(ValueError, match="strategy"):
-        curves.calibration_curve(_rows(["case", "control"], [0.2, 0.4]), positive_class="case", n_bins=5,
-                                 strategy="nearest")
+        curves.calibration_curve(_rows(["case", "control"], [0.2, 0.4]), positive_class="case",
+                                 representative="all", n_bins=5, strategy="nearest")
 
 
 def test_a_value_tasks_rows_become_observed_and_predicted_pairs():

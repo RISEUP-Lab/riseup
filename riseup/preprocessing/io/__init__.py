@@ -11,7 +11,7 @@ same code from here on.
   but its ``qc/`` folder.
 - ``features.py`` -- **the derived feature store**: ``<root>/features/<config>/``,
   sharded, the configuration in the path.
-- ``qc_summary.py`` -- **the per-recording QC record** every raw-sensor runner
+- ``qc_summary.py`` -- **the per-participant quality record** every raw-sensor runner
   writes into ``wearables/qc/``: one shape, one writer.
 - ``paths.py``, ``tree.py``, ``budget.py`` -- local-path/bucket algebra, store
   sizes from listings, and the byte budget on top of them.

@@ -92,6 +92,7 @@ __all__ = [
     "attach_targets",
     "fit_normalisation",
     "price_memory",
+    "price_units",
     "standardise",
 ]
 
@@ -105,7 +106,20 @@ UNIT_KEY: list[str] = list(models_schema.UNIT_KEY)
 
 class MemoryLimitExceeded(processes.MemoryCeiling):
     """The arrays would hold more than the memory ceiling (:func:`price_memory`): a refusal before anything is read,
-    naming what would fit, not the computer running out (``io.processes.MemoryCeiling``, a ``MemoryError``)."""
+    naming what would fit, not the computer running out (``io.processes.MemoryCeiling``, a ``MemoryError``).
+
+    Attributes
+    ----------
+    n_bytes, limit : int or None
+        What the arrays would hold, and the ceiling, in bytes.
+    statement : str or None
+        :func:`price_memory`'s statement of the price, for a caller that words the refusal its own way.
+    """
+
+    def __init__(self, message: str, *, n_bytes: int | None = None, limit: int | None = None,
+                 statement: str | None = None) -> None:
+        super().__init__(message)
+        self.n_bytes, self.limit, self.statement = n_bytes, limit, statement
 
 
 #: Value dtype of the arrays. float32: an hourly step count is exact in it.
@@ -235,6 +249,7 @@ def price_memory(
     n_gathered_slots: int,
     n_channels: int,
     memory_limit_bytes: int | None = None,
+    warn_near: bool = True,
 ) -> tuple[int, str]:
     """The bytes the arrays will hold, and a refusal above the limit.
 
@@ -247,6 +262,9 @@ def price_memory(
     n_channels : int
     memory_limit_bytes : int, optional
         Default :data:`MEMORY_LIMIT_BYTES`, read at call time.
+    warn_near : bool
+        Warn where the arrays are close to the memory the process may use (below); a caller pricing several sets
+        warns once itself, for the largest.
 
     Returns
     -------
@@ -277,10 +295,12 @@ def price_memory(
         raise MemoryLimitExceeded(
             f"assembling these arrays would hold {statement}, above the limit of {budget.human(limit)}. "
             "Assemble fewer units at a time (a round's units, a shard's participants), or raise "
-            "the ceiling if the machine has the room (memory_limit_bytes; --memory-limit-gib on "
-            "riseup.run.experiment)."
+            "the ceiling if the machine has the room (--memory-limit-gib on riseup.run.experiment and "
+            "riseup.run.explain; riseup.experiments.ExperimentOptions(memory_limit_gib=...) for "
+            "riseup.experiments.run).",
+            n_bytes=int(total), limit=int(limit), statement=statement,
         )
-    close = processes.memory_warning(total, what="assembling these arrays")
+    close = processes.memory_warning(total, what="assembling these arrays") if warn_near else None
     if close is not None:
         warnings.warn(close, RuntimeWarning, stacklevel=2)
     return total, statement
@@ -367,7 +387,14 @@ def _hydrate(
     root, windows: pd.DataFrame, *, channels: list[str], epoch_length_s: int, window_len: int,
     index: pd.DataFrame | None, shards: list[int], filesystem, progress: bool,
 ) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """The dense array of the windows' days, and each window's first dense row."""
+    """The dense array of the windows' days, and each window's first dense row.
+
+    Only ``timestamp`` and the channels are read where the schema declares every channel and the epochs table's
+    first file holds it; otherwise every column, so a column of the user's own in the table is a channel as any
+    other, and a channel the table lacks is refused here, naming it."""
+    present = canonical.epoch_table_columns(root, epoch_length_s, filesystem=filesystem) or []
+    columns = (["timestamp", *channels]
+               if all(c in schema.EPOCH_DTYPES and c in present for c in channels) else None)
     blocks, windows = _pseudo_blocks(windows)
     layout = dense.plan_dense_layout(blocks, epoch_length_s=epoch_length_s, day_start_hour=0)
     values = np.full((dense.dense_length(layout), len(channels)), np.nan, dtype=VALUE_DTYPE)
@@ -380,7 +407,7 @@ def _hydrate(
     for members in tqdm(batches, desc="hydrating units", unit="shard", disable=not progress):
         epochs = canonical.read_canonical_tables(
             root, tables=["epochs"], epoch_length_s=epoch_length_s, participant_ids=members,
-            require_complete=True, filesystem=filesystem, progress=False,
+            require_complete=True, filesystem=filesystem, progress=False, columns=columns,
         )["epochs"]
         if epochs.empty:
             continue
@@ -451,15 +478,18 @@ def _constant_per(frame: pd.DataFrame, by: str, column: str) -> pd.Series:
     (``tasks.units``' one-class rule) is constant per sequence. For ``target``
     it runs on the fit and tuning units only (:func:`attach_targets`): a
     predicted sequence never carries one.
+
+    Whatever the column's dtype (a class, a value task's number), a missing
+    value is skipped, and a group holding none gives a missing value.
     """
-    values = frame.groupby(by, sort=True)[column].agg(lambda s: s.dropna().unique())
-    several = values.map(len) > 1
+    grouped = frame.groupby(by, sort=True)[column]
+    several = grouped.nunique(dropna=True) > 1
     if several.any():
         raise ValueError(
             f"{int(several.sum()):,} sequence(s) hold units of several {column} values. A "
             "sequence takes one value; score this task with unit-level rungs, or draw shorter blocks "
             "(a smaller sequence_max_gap_days)")
-    return values.map(lambda v: v[0] if len(v) else pd.NA)
+    return grouped.first()
 
 
 def attach_targets(inputs: "ArrayInputs", units: pd.DataFrame, *, columns: t.Sequence[str]) -> "ArrayInputs":
@@ -501,6 +531,117 @@ def attach_targets(inputs: "ArrayInputs", units: pd.DataFrame, *, columns: t.Seq
         values = _constant_per(members, "sequence", column).reindex(range(len(index)))
         index[column] = pd.array(values.to_numpy(), dtype=units[column].dtype)
     return dataclasses.replace(inputs, index=index)
+
+
+# --- the layout, priced before anything is read -----------------------------------
+
+
+def _checked(level: str, sequence_max_gap_days: int | None, channels: t.Sequence[str]) -> list[str]:
+    """The channels, once the level, its gap budget and the channels are a request :func:`assemble` takes."""
+    if level not in LEVELS:
+        raise ValueError(f"level must be one of {LEVELS}, got {level!r}")
+    if level == "unit" and sequence_max_gap_days is not None:
+        raise ValueError("sequence_max_gap_days belongs to the sequence level")
+    channels = list(channels)
+    if not channels:
+        raise ValueError("channels must name at least one epoch column")
+    return channels
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Layout:
+    """What an assembly lays out before it reads an epoch: each distinct window (at the sequence level with its
+    sequence and position), the window of every unit row, *L*, the slots per day, the sequences' gap budget, and the
+    slots of the dense hydration and of the output arrays (what :func:`price_memory` prices)."""
+
+    windows: pd.DataFrame
+    of_row: np.ndarray
+    window_len: int
+    per_day: int
+    gap: int | None
+    n_sequences: int
+    max_units: int
+    n_dense_slots: int
+    n_gathered_slots: int
+
+
+def _layout(units: pd.DataFrame, root, *, epoch_length_s: int, level: str, sequence_max_gap_days: int | None,
+            filesystem, byte_budget, force_full_read) -> _Layout:
+    """The layout of :func:`assemble`'s arrays over ``units``: from the units alone at the unit level; at the sequence
+    level the coverage blocks are read too (priced), as the sequences are drawn from them."""
+    per_day = dense.epochs_per_day(epoch_length_s)
+    windows, of_row, window_len = _windows(units)
+    n_slots = window_len * per_day
+    pid = schema.PARTICIPANT_ID_COLUMN
+    n_sequences = max_units = 0
+    if level == "sequence":
+        gap = DEFAULT_MAX_GAP_DAYS if sequence_max_gap_days is None else int(sequence_max_gap_days)
+        if gap < 0:
+            raise ValueError(f"sequence_max_gap_days must be non-negative, got {gap}")
+        windows = _sequence_blocks(
+            root, windows, epoch_length_s=epoch_length_s, sequence_max_gap_days=gap,
+            filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
+        windows = windows.sort_values([pid, "block_id", "window_start"]).reset_index(drop=True)
+        group = windows.groupby([pid, "block_id"], sort=False)
+        windows["sequence"] = group.ngroup().astype("int64")
+        windows["position"] = group.cumcount().astype("int64")
+        n_sequences = int(windows["sequence"].max()) + 1 if len(windows) else 0
+        max_units = int(windows["position"].max()) + 1 if len(windows) else 0
+        n_gathered = n_sequences * max_units * n_slots
+    else:
+        gap = None
+        n_gathered = len(of_row) * n_slots
+    blocks, _ = _pseudo_blocks(windows[UNIT_KEY + ["window"]])
+    return _Layout(windows=windows, of_row=of_row, window_len=window_len, per_day=per_day, gap=gap,
+                   n_sequences=n_sequences, max_units=max_units,
+                   n_dense_slots=int(blocks["n_days"].sum()) * per_day, n_gathered_slots=int(n_gathered))
+
+
+def price_units(
+    units: pd.DataFrame,
+    root: paths.StorePath,
+    *,
+    channels: t.Sequence[str],
+    epoch_length_s: int,
+    level: str,
+    sequence_max_gap_days: int | None = None,
+    filesystem=None,
+    byte_budget: int | None = None,
+    force_full_read: bool = False,
+    memory_limit_bytes: int | None = None,
+    warn_near: bool = True,
+) -> tuple[int, str, int]:
+    """The memory :func:`assemble` would hold for ``units``, priced as it prices it, without reading an epoch.
+
+    The same layout and the same :func:`price_memory` as :func:`assemble`, so a planner (an explanation's, for the
+    largest round it will read) refuses before anything is computed what :func:`assemble` would refuse when it is
+    reached. The parameters are :func:`assemble`'s, and ``warn_near`` :func:`price_memory`'s.
+
+    The price is of the arrays alone, the quantity the limit bounds: what reads them can hold more. The third
+    value, the gathered arrays' bytes (values and mask), is what a copy of them would add.
+
+    Returns
+    -------
+    tuple
+        ``(bytes, statement, gathered bytes)``: the first two as :func:`price_memory` returns them.
+
+    Raises
+    ------
+    MemoryLimitExceeded
+        Above ``memory_limit_bytes`` (a ``MemoryError``).
+    ValueError
+        As :func:`assemble` refuses the units or the level; the coverage read over the byte budget (the sequence
+        level).
+    """
+    channels = _checked(level, sequence_max_gap_days, channels)
+    layout = _layout(units, root, epoch_length_s=epoch_length_s, level=level,
+                     sequence_max_gap_days=sequence_max_gap_days, filesystem=filesystem, byte_budget=byte_budget,
+                     force_full_read=force_full_read)
+    n_bytes, statement = price_memory(n_dense_slots=layout.n_dense_slots, n_gathered_slots=layout.n_gathered_slots,
+                                      n_channels=len(channels), memory_limit_bytes=memory_limit_bytes,
+                                      warn_near=warn_near)
+    return n_bytes, statement, dense.allocation_bytes(layout.n_gathered_slots, n_channels=len(channels),
+                                                      dtype=VALUE_DTYPE)
 
 
 # --- the entry point -------------------------------------------------------------
@@ -563,39 +704,17 @@ def assemble(
     MemoryLimitExceeded
         Arrays above the memory limit (a ``MemoryError``).
     """
-    if level not in LEVELS:
-        raise ValueError(f"level must be one of {LEVELS}, got {level!r}")
-    if level == "unit" and sequence_max_gap_days is not None:
-        raise ValueError("sequence_max_gap_days belongs to the sequence level")
-    channels = list(channels)
-    if not channels:
-        raise ValueError("channels must name at least one epoch column")
-    per_day = dense.epochs_per_day(epoch_length_s)
-    windows, of_row, window_len = _windows(units)
+    channels = _checked(level, sequence_max_gap_days, channels)
+    layout = _layout(units, root, epoch_length_s=epoch_length_s, level=level,
+                     sequence_max_gap_days=sequence_max_gap_days, filesystem=filesystem, byte_budget=byte_budget,
+                     force_full_read=force_full_read)
+    windows, of_row, window_len, per_day = layout.windows, layout.of_row, layout.window_len, layout.per_day
+    gap, n_sequences, max_units = layout.gap, layout.n_sequences, layout.max_units
     n_slots = window_len * per_day
     pid = schema.PARTICIPANT_ID_COLUMN
 
-    if level == "sequence":
-        gap = DEFAULT_MAX_GAP_DAYS if sequence_max_gap_days is None else int(sequence_max_gap_days)
-        if gap < 0:
-            raise ValueError(f"sequence_max_gap_days must be non-negative, got {gap}")
-        windows = _sequence_blocks(
-            root, windows, epoch_length_s=epoch_length_s, sequence_max_gap_days=gap,
-            filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
-        windows = windows.sort_values([pid, "block_id", "window_start"]).reset_index(drop=True)
-        group = windows.groupby([pid, "block_id"], sort=False)
-        windows["sequence"] = group.ngroup().astype("int64")
-        windows["position"] = group.cumcount().astype("int64")
-        n_sequences = int(windows["sequence"].max()) + 1 if len(windows) else 0
-        max_units = int(windows["position"].max()) + 1 if len(windows) else 0
-        n_gathered = n_sequences * max_units * n_slots
-    else:
-        gap = None
-        n_gathered = len(of_row) * n_slots
-
-    blocks, _ = _pseudo_blocks(windows[UNIT_KEY + ["window"]])
     _, statement = price_memory(
-        n_dense_slots=int(blocks["n_days"].sum()) * per_day, n_gathered_slots=n_gathered,
+        n_dense_slots=layout.n_dense_slots, n_gathered_slots=layout.n_gathered_slots,
         n_channels=len(channels), memory_limit_bytes=memory_limit_bytes)
     index, shards, read_statement = _price_read(
         root, sorted(set(windows[pid])), epoch_length_s=epoch_length_s, filesystem=filesystem,
@@ -726,8 +845,12 @@ def standardise(
     transform: normalise.ChannelTransform,
     *,
     fitted_on: t.Mapping[str, t.Any] | None = None,
+    in_place: bool = False,
 ) -> ArrayInputs:
     """``inputs`` with every observed slot transformed and z-scored; unobserved slots stay 0.
+
+    Each channel is standardised :data:`_GATHER_CHUNK` rows at a time, so its float64 working values are one
+    chunk's, never the whole channel's; every slot is computed on its own, so the values do not depend on the chunk.
 
     Parameters
     ----------
@@ -738,17 +861,23 @@ def standardise(
     fitted_on : mapping, optional
         What the statistics were fitted on (:func:`fit_normalisation`'s counts),
         recorded beside them.
+    in_place : bool
+        Write the standardised values over ``inputs.values`` instead of into a new array, for a caller that never
+        reads the native values again (``models.apply.array_inputs``): the arrays are then held once. Unobserved
+        slots are 0 already (:class:`ArrayInputs`).
     """
     if inputs.normalisation is not None:
         raise ValueError("these inputs are already standardised")
     if tuple(transform.channels) != tuple(inputs.channels):
         raise ValueError(f"statistics are of channels {transform.channels}, the inputs carry {inputs.channels}")
-    values = np.zeros_like(inputs.values)
+    values = inputs.values if in_place else np.zeros_like(inputs.values)
     for position, name in enumerate(transform.transforms):
-        observed = inputs.mask[..., position]
-        native = inputs.values[..., position][observed]
-        scaled = (cosinor.apply_transform(native, name) - transform.mean[position]) / transform.std[position]
-        channel = values[..., position]
-        channel[observed] = scaled.astype(VALUE_DTYPE)
+        for begin in range(0, len(inputs), _GATHER_CHUNK):
+            rows = slice(begin, begin + _GATHER_CHUNK)
+            observed = inputs.mask[rows, ..., position]
+            native = inputs.values[rows, ..., position][observed]
+            scaled = (cosinor.apply_transform(native, name) - transform.mean[position]) / transform.std[position]
+            values[rows, ..., position][observed] = scaled.astype(VALUE_DTYPE)
+            del native, scaled
     record = {"statistics": transform.state_dict(), "fitted_on": None if fitted_on is None else dict(fitted_on)}
     return dataclasses.replace(inputs, values=values, normalisation=record)

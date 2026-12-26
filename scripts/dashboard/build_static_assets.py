@@ -10,7 +10,7 @@ where its original is present.
 
 The app follows the reader's light or dark theme, and **one flat image cannot
 serve both**. To clear a 3:1 contrast ratio against white *and* against a dark
-page, an ink's relative luminance has to sit between about 0.12 and 0.30 -- a
+page, an ink's relative luminance has to sit between about 0.14 and 0.30 -- a
 narrow mid-tone band, which is another way of saying that anything rich enough
 to look deep by day is invisible at night. So the wordmark ships twice, the two
 files differing only in their inks:

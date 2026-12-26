@@ -236,7 +236,7 @@ def actigram(
                 rows.append(_gap(previous, block, n_missing, rec.deployment_regime))
         start = int(block["row_start"])
         for i in range(int(block["n_days"])):
-            date = pd.Timestamp(block["first_date"]) + pd.Timedelta(days=i)
+            date = pd.Timestamp(block["first_date"]) + pd.Timedelta(i, "D")
             sl = slice(start + i * per_day, start + (i + 1) * per_day)
             v = np.where(mask[sl, 0], values[sl, 0], np.nan)
             w = np.where(mask[sl, 1], values[sl, 1], NO_EPOCH).astype(np.int8)
@@ -267,7 +267,7 @@ def actigram(
 
 
 def _gap(previous, block, n_missing: int, regime: str | None) -> GapRow:
-    first = pd.Timestamp(previous["last_date"]) + pd.Timedelta(days=1)
+    first = pd.Timestamp(previous["last_date"]) + pd.Timedelta(1, "D")
     return gap_row(first, n_missing, regime=regime,
                    crosses_sessions=previous["session_id"] != block["session_id"])
 
@@ -350,7 +350,7 @@ class FoldedAxis:
         Before the first stretch and after the last, a day is a day.
         """
         stamps = pd.to_datetime(pd.Series(np.atleast_1d(times)))
-        day = pd.Timedelta(days=1)
+        day = pd.Timedelta(1, "D")
         calendar = np.array([(p.start - self.pieces[0].start) / day for p in self.pieces]
                             + [(self.pieces[-1].end - self.pieces[0].start) / day])
         drawn = np.array([p.x0 for p in self.pieces] + [self.pieces[-1].x1])
@@ -378,7 +378,7 @@ def folded_axis(rec: recording_view.Recording) -> FoldedAxis:
     # A day recorded in two sessions takes the first: only a change across a gap matters.
     session_of = dict(zip(dates[::-1], sessions[::-1]))
     ordered = sorted(set(dates))
-    day = pd.Timedelta(days=1)
+    day = pd.Timedelta(1, "D")
     if not ordered:
         raise ValueError(f"{rec.participant_id} has no recorded day to lay an axis over.")
 
@@ -412,7 +412,7 @@ def _sleep_marks(rec: recording_view.Recording, dates: t.Collection[pd.Timestamp
     episodes = rec.intervals
     if episodes.empty or not {"sleep_onset", "wake_time"} <= set(episodes.columns):
         return marks
-    day = pd.Timedelta(days=1)
+    day = pd.Timedelta(1, "D")
     for onset, wake in zip(episodes["sleep_onset"], episodes["wake_time"]):
         if pd.isna(onset) or pd.isna(wake):
             continue

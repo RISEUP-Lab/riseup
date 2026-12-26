@@ -82,7 +82,9 @@ What happens, in order
    - ``apply`` -- no fit: each rung names a kept model (``{"kept":
      "<analysis_id>/<rung>"}`` or a kept round's directory) that scores the
      units, built without a label file or a split (``models.apply``;
-     :func:`_plan_apply`, :func:`_run_apply`).
+     :func:`_plan_apply`, :func:`_run_apply`). On the cohort its model was
+     kept on, a rung is scored only over the people that model's experiment
+     held out for evaluation (``models.apply.whom_scored``).
 
    ``holdout``, ``cv``, ``cv_tuned`` and ``nested`` are retired and refused,
    each naming its replacement (:data:`RETIRED_PROTOCOLS`).
@@ -182,8 +184,8 @@ flagged (``search.choose``). Refused: a search on
 under ``nested_cv`` (its final round's search is built for table rungs), a
 network under ``nested_cv`` whose scheduler follows the tuning score
 (``registry.SCORE_SCHEDULERS``, fixed or drawn: its final round, fitted with no
-tuning data, would replay one outer round's rates, and which one is not
-decided), and at the spec's top level (a space is a model's).
+tuning data, would replay the median of the outer rounds' rates, a rule settled
+but not built), and at the spec's top level (a space is a model's).
 
 What early stopping watches
 ---------------------------
@@ -206,7 +208,13 @@ false), under ``nested_cv`` the final round; the first listed seed's
 replicate; no permutation control -- with ``kept.json``, its record of
 purpose (``models.kept``); a rung's ``keep_weights``
 (``"chosen"``, the default; ``"top_k"`` with ``top_k``; ``"all"``) keeps its
-select rounds' weights too. :func:`weights_estimate` estimates what the
+select rounds' weights too. With ``--keep-scoring-models``
+(:attr:`ExperimentOptions.keep_scoring_models`, in no identity) each job also
+keeps its **scoring model**, the model it scores on the people it holds out
+(:func:`keeps_scoring`: under ``nested_cv`` each outer round's refit, under
+``single_split`` a permutation control's), with no ``kept.json`` and claimed
+by a scoring record (``models.kept.write_scoring_records``); refused under
+``descriptive`` and ``apply``. :func:`weights_estimate` estimates what the
 experiment keeps at planning, refused above ``--weights-budget-gib``.
 
 Covariate sets
@@ -290,7 +298,9 @@ so no existing run id moves and a twin never shares a fit run with its
 original. The record lists the twins as **controls**, with their draws and
 originals; ``riseup.experiments`` records each control's reading (the control
 sits beside the reference rungs, never chosen), flags one off chance without
-refusing anything, and records the originals' p-values.
+refusing anything, and records the originals' p-values. A control keeps no
+model, so under ``nested_cv`` it has no final round, whose one product is the
+kept model: its jobs, its fits and its record entries are its outer rounds'.
 
 **No person on both sides.** Before each outer round is fitted,
 :func:`_check_round_people` checks that no participant is both among the units
@@ -337,6 +347,7 @@ from riseup.models.tasks import support
 from riseup.models.tasks import units as task_units
 from riseup.preprocessing import schema as pre_schema
 from riseup.preprocessing.io import budget, canonical, paths
+from riseup.preprocessing.io import features as features_io
 from riseup.preprocessing.outcomes import splits as split_rules
 from riseup.preprocessing.windowing import dense
 
@@ -374,6 +385,7 @@ __all__ = [
     "SINGLE_SPLIT_SUBSETS",
     "THRESHOLD_POLICIES",
     "apply_overrides",
+    "apply_scoring",
     "calendar_table",
     "control_originals",
     "demographics_target_columns",
@@ -389,11 +401,21 @@ __all__ = [
     "run_experiment",
     "scored_rows_for_round",
     "weights_estimate",
+    "identity_fields",
+    "keeps_scoring",
+    "scoring_jobs",
+    "scoring_rounds_to_fit",
     "several_states_record",
     "PERSON_DONORS",
     "array_bytes",
     "embed_command",
     "embedding_plans",
+    "METRICS_FIELDS",
+    "array_round_units",
+    "check_calibration_folds",
+    "check_device",
+    "fit_units",
+    "network_rungs",
 ]
 
 #: The four protocols (module docstring).
@@ -481,26 +503,57 @@ DEFAULT_SEQUENCE_MAX_GAP_DAYS: int = 7
 #: for *R* days; part of the detector, so it stays at its length under every labelling the detector is read on):
 #: required, and never the labelling's hot window.
 QUIET_PERIOD_FIELD: str = "quiet_period_days"
+#: The novelty experiment's optional field naming its **main detector**, by the name ``models.novelty.experiment.
+#: detectors`` gives it: the one whose verdict at the strict budget is the study's conclusion
+#: (``analysis.novelty.measures``, ``warns``). It chooses nothing and is in no round's id; it is in the experiment's
+#: identity when given, since it is what the experiment concludes from.
+MAIN_DETECTOR_FIELD: str = "main_detector"
+#: The novelty experiment's optional field naming the groups its main detector's results are described in, on the
+#: evaluation set (``analysis.novelty.measures.by_start_group``): each grouping one participants column, with the values
+#: that make its groups or the ages that cut its bands (:func:`_start_groups`). It chooses and concludes nothing and is
+#: in no round's id; it is in the experiment's identity when given, so the groups are fixed before the evaluation set
+#: is opened. Refused without a main detector: no other detector is described by group.
+START_GROUPS_FIELD: str = "start_groups"
+#: The keys of a grouping of :data:`START_GROUPS_FIELD`: one of these two forms.
+_START_GROUP_FORMS: tuple[frozenset[str], ...] = (frozenset({"column", "groups"}),
+                                                  frozenset({"column", "groups", "others"}),
+                                                  frozenset({"column", "ages"}))
+#: The novelty experiment's optional field naming how its main detector's controls are read apart by their care before
+#: the start they are matched to, on the evaluation set (``analysis.novelty.measures.by_control_group``):
+#: ``{<characteristic>: <rule>}``, characteristics of the split's table of its controls' care
+#: (``preprocessing.outcomes.control_care``), each by a rule of ``control_care.RULES`` (:func:`_control_groups`). As
+#: :data:`START_GROUPS_FIELD`: it chooses and concludes nothing, is in no round's id, is in the experiment's identity
+#: only when given, and is refused without a main detector.
+CONTROL_GROUPS_FIELD: str = "control_groups"
+#: The novelty experiment's optional field naming the windows of its main detector's controls the alarms are read in
+#: (``analysis.novelty.measures.by_control_windows``): a list of names of the split's table of its controls' windows
+#: (``preprocessing.outcomes.control_windows``), which says how each is read (:func:`_control_windows`). As
+#: :data:`CONTROL_GROUPS_FIELD`: it chooses and concludes nothing, is in no round's id, is in the experiment's identity
+#: only when given, and is refused without a main detector. Unlike it, it is read on every set the run reads.
+CONTROL_WINDOWS_FIELD: str = "control_windows"
 _REQUIRED = ("task", "protocol", "weighting", "level_aggregation", "rungs", "metrics", "bootstrap", "seed")
 _OPTIONAL = ("selection", "sequence_max_gap_days", "search", "description", "matched_scoring", "covariate_sets",
              "refit", "inner", "choose_among", "night_sets", "groupings", "budget", "alarm_grids",
              "direction", "readings", "day", "common_mode", "population_reference", "contrast", "embedding_sets",
-             QUIET_PERIOD_FIELD)
-#: A novelty experiment's own fields: every one but ``readings`` and
-#: ``common_mode`` required for a state task and refused for any other. ``budget`` and ``alarm_grids`` (the alarm
-#: grids, each named by the rungs that read it, :func:`_check_alarm_grids`) are the downstream grid, read off stored
-#: scores (in the experiment's identity and each rung's scoring configuration, in no round's id), and so is
+             QUIET_PERIOD_FIELD, MAIN_DETECTOR_FIELD, START_GROUPS_FIELD, CONTROL_GROUPS_FIELD, CONTROL_WINDOWS_FIELD)
+#: A novelty experiment's own fields: every one but ``readings``, ``main_detector``, ``start_groups``,
+#: ``control_groups``, ``control_windows`` and ``common_mode`` required for a state task and refused for any other.
+#: ``budget`` and ``alarm_grids`` (the alarm grids, each named by the rungs that read it, :func:`_check_alarm_grids`)
+#: are the downstream grid, read off stored scores (in the experiment's identity and each rung's scoring configuration,
+#: in no round's id), and so is
 #: ``quiet_period_days``, the detector's quiet period *R* (no other alarm for that many days
 #: after one), which ``models.novelty.experiment.plan`` reads in place of the labelling's hot window;
 #: ``direction`` and ``day`` enter every round (a scorer setting; the learner's inputs);
-#: ``readings`` choose nothing; ``common_mode`` defines the one term and enters the learner's inputs of each
-#: rung whose ``common_mode`` switch is true, and nothing when absent (``models.novelty.common_mode``,
+#: ``readings`` choose nothing, and nor do ``main_detector`` (:func:`_check_main_detector`), ``start_groups``,
+#: ``control_groups`` and ``control_windows``; ``common_mode`` defines the one term and enters the learner's inputs of
+#: each rung whose ``common_mode`` switch is true, and nothing when absent (``models.novelty.common_mode``,
 #: :func:`_check_common_mode`); ``population_reference``
 #: is required exactly when a rung's model is the population comparator, and
 #: enters that rung's inputs alone (``models.novelty.population_reference``); ``contrast`` likewise
 #: for the directional contrast, entering its rungs' inputs alone (``models.novelty.contrast``).
 NOVELTY_FIELDS: tuple[str, ...] = ("budget", "alarm_grids", "direction", "day", "readings", "common_mode",
-                                   "population_reference", "contrast", QUIET_PERIOD_FIELD)
+                                   "population_reference", "contrast", QUIET_PERIOD_FIELD, MAIN_DETECTOR_FIELD,
+                                   START_GROUPS_FIELD, CONTROL_GROUPS_FIELD, CONTROL_WINDOWS_FIELD)
 _NOVELTY_REQUIRED: tuple[str, ...] = ("budget", "alarm_grids", "direction", "day", QUIET_PERIOD_FIELD)
 #: The fields an experiment spec no longer takes, each with what replaced it: refused on any spec, naming the new form.
 RETIRED_FIELDS: dict[str, str] = {
@@ -597,8 +650,15 @@ DESCRIPTIVE_MARK: str = "descriptive: fitted and read on the same people; nothin
 DEFAULT_POOL: str = "mean"
 #: ``selection``'s fields: the target and its level, and optionally the goal (in an id only when written).
 SELECTION_FIELDS: tuple[str, ...] = ("metric", "level", "goal")
+#: ``metrics``' keys: the metrics reported and the cut-off policy. Any other is refused, as an unknown top-level
+#: field is: the recorded spec keeps these two alone, so another key would change nothing and be dropped unseen.
+METRICS_FIELDS: tuple[str, ...] = ("report", "threshold_policy")
 #: What ``selection.goal`` may say; checked against the metric registry's direction by ``riseup.experiments``.
 GOALS: tuple[str, ...] = ("maximize", "minimize")
+#: The generic rungs: any scikit-learn classifier, any regressor, by the class path its ``params`` name
+#: (``estimator``). Each rung names one, never its search, so that what the rung outputs is known before anything is
+#: fitted.
+GENERIC_MODELS: tuple[str, ...] = ("sklearn", "sklearn_regressor")
 #: The generic ``sklearn`` rung's estimator arguments that switch its output kind (``SVC(probability=...)``:
 #: ``predict_proba`` or ``decision_function``), set in ``params`` and never searched, as the early-stopping
 #: switches are (``search.SWITCHES``): the gate checks the tracked metrics against one output kind per rung.
@@ -622,6 +682,8 @@ class BudgetRefused(budget.OverBudget):
 class ExperimentOptions:
     """How an experiment runs, beside what it is: the runner's flags.
 
+    Public as ``riseup.experiments.ExperimentOptions``, the ``options`` of
+    ``riseup.experiments.run``, whose docstring lists each field for a user.
     Carried from ``riseup.run.experiment`` through ``experiments.run`` into
     :func:`plan_experiment` and :func:`run_experiment`, so a
     notebook or the dashboard calling the library meets the same checks and
@@ -644,10 +706,11 @@ class ExperimentOptions:
         ``keep_weights`` asks for) exceeds this many GiB (a
         planning estimate, never a live budget).
     memory_limit_gib : float or None
-        ``--memory-limit-gib``, as planning reads it: Ward's memory estimate
-        is refused above it (:func:`ward_bytes`),
-        ``data.memory.MEMORY_LIMIT_BYTES`` when not given. The array rungs read
-        the same flag at fitting (``run_experiment``'s ``memory_limit_bytes``).
+        ``--memory-limit-gib``, the run's one memory limit, in GiB
+        (:attr:`memory_limit_bytes` in bytes): Ward's memory estimate is
+        refused above it at planning (:func:`ward_bytes`), and an array
+        rung's hydrated arrays above it at fitting (:func:`run_experiment`);
+        ``data.memory.MEMORY_LIMIT_BYTES`` when not given.
     wandb : bool
         ``--wandb``: track each round fitted in W&B under the
         user's own login (``experiments.pipeline.recording_factory``),
@@ -680,13 +743,33 @@ class ExperimentOptions:
         never choose, so unsealing is a ``--rescore``; once unsealed, a record
         stays so. In no identity; refused at planning for an experiment that
         is not a novelty experiment.
+    keep_scoring_models : bool
+        ``--keep-scoring-models``: keep the weights of each round whose
+        predictions the experiment scores on people held out from it
+        (:func:`keeps_scoring`): under ``nested_cv`` each outer round's refit,
+        under ``single_split`` a permutation control's scoring round (an
+        ordinary rung's is its deployable model, kept already), of each
+        supervised rung's first seed listed (a control's first draw). Changes
+        no fit, choice or score, so it enters no identity; counted by
+        :func:`weights_estimate`. A clustering rung and a per-person detector
+        keep nothing more; refused at planning under ``descriptive`` and
+        ``apply``, where nothing is held out.
+    choose_after_unseal : bool
+        ``--choose-after-unseal``: let a novelty experiment make a new choice
+        on a split on which an experiment's ``task_evaluate`` is already
+        unsealed, which is refused otherwise
+        (``experiments.novelty.check_choice``); its record then says so,
+        naming the experiments unsealed. In no identity; refused at planning
+        for an experiment that is not a novelty experiment.
 
     Raises
     ------
     ValueError
         Hours or GiB that are not positive numbers; ``wandb`` without a
         project; a project or entity without ``wandb``; ``workers`` or
-        ``record_workers`` that is not a positive whole number.
+        ``record_workers`` that is not a positive whole number; a switch
+        (``wandb``, ``unseal_evaluate``, ``choose_after_unseal``,
+        ``keep_scoring_models``) that is not true or false.
     """
 
     search_hours: float | None = None
@@ -698,6 +781,14 @@ class ExperimentOptions:
     workers: int | None = None
     unseal_evaluate: bool = False
     record_workers: int | None = None
+    choose_after_unseal: bool = False
+    keep_scoring_models: bool = False
+
+    @property
+    def memory_limit_bytes(self) -> int | None:
+        """:attr:`memory_limit_gib` in bytes (GiB of 1024³ bytes, as ``--memory-limit-gib`` reads them); ``None`` when
+        not given, which every reader takes as ``data.memory.MEMORY_LIMIT_BYTES``."""
+        return None if self.memory_limit_gib is None else int(self.memory_limit_gib * 1024**3)
 
     def __post_init__(self) -> None:
         for name in ("workers", "record_workers"):
@@ -716,6 +807,10 @@ class ExperimentOptions:
             raise ValueError(f"wandb is true or false, got {self.wandb!r}")
         if not isinstance(self.unseal_evaluate, bool):
             raise ValueError(f"unseal_evaluate is true or false, got {self.unseal_evaluate!r}")
+        if not isinstance(self.choose_after_unseal, bool):
+            raise ValueError(f"choose_after_unseal is true or false, got {self.choose_after_unseal!r}")
+        if not isinstance(self.keep_scoring_models, bool):
+            raise ValueError(f"keep_scoring_models is true or false, got {self.keep_scoring_models!r}")
         for name in ("wandb_project", "wandb_entity"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -1135,9 +1230,10 @@ def _rungs(raw_rungs: t.Any, seed: int, base_dir: pathlib.Path | None = None,
                   f"(ModelSpec.task_kinds), so no experiment rung names it; known: {named}")
         if not spec.needs_labels and task_kind not in (None, schema.CLUSTERING, schema.NOVELTY):
             # A label-free rung is admitted in a clustering task and in a novelty task, whose
-            # per-person detectors read no label, and in no other.
+            # per-person detectors read no label, and in no other. The message names the clustering task only:
+            # the novelty task is held out of the public documentation, and this refusal never fires in it.
             _fail(f"rung {name!r}: model {model!r} reads no labels, and a label-free rung is admitted in a clustering "
-                  f"task (trait_unsupervised) or a novelty task (state) only, not in this {task_kind} task")
+                  f"task (trait_unsupervised), not in this {task_kind} task")
         if task_kind is not None and task_kind not in spec.task_kinds:
             # The gate: a model not declared for the task kind.
             _fail(f"rung {name!r}: model {model!r} is declared for {list(spec.task_kinds)} task(s), not for this "
@@ -1162,6 +1258,13 @@ def _rungs(raw_rungs: t.Any, seed: int, base_dir: pathlib.Path | None = None,
                 search_mod.check_domains(None, model=model, params=params)
         except ValueError as error:
             _fail(f"rung {name!r}: {error}")
+        if model in GENERIC_MODELS and "estimator" not in params:
+            # Here, before the search is read: what a model's output is (its probabilities or its scores), and so which
+            # metrics it can be chosen and read by, is asked of the estimator its params name (gate.output_kind_of).
+            _fail(f"rung {name!r}: model {model!r} names its scikit-learn estimator in params, \"estimator\": "
+                  "\"sklearn.<module>.<Class>\", and this rung's params name none. One estimator per rung: a search "
+                  "draws the estimator's own arguments (estimator_params.<argument>), never the estimator; to compare "
+                  "estimators, give each a rung of its own")
         sources = body.get("sources") or []
         channels = body.get("channels") or []
         if not isinstance(sources, list) or not isinstance(channels, list):
@@ -1222,7 +1325,7 @@ def _rungs(raw_rungs: t.Any, seed: int, base_dir: pathlib.Path | None = None,
                 search = search_mod.check_search(search, model=model, params=params)
             except ValueError as error:
                 _fail(f"rung {name!r}: search: {error}")
-        if model in ("sklearn", "sklearn_regressor"):
+        if model in GENERIC_MODELS:
             # Both generic rungs' domains are scikit-learn's own validation; the output switches are a
             # classifier's (a regressor's one prediction is its predict).
             try:
@@ -1798,7 +1901,13 @@ def load_experiment(
     metrics = raw["metrics"]
     if not isinstance(metrics, dict) or "report" not in metrics:
         _fail('metrics must be {"report": [...], "threshold_policy": ...}')
-    metrics = {"report": list(metrics["report"]), "threshold_policy": metrics.get("threshold_policy")}
+    unknown = sorted((key for key in metrics if key not in METRICS_FIELDS), key=str)
+    if unknown:
+        _fail(f"unknown key(s) {unknown} in metrics; metrics holds {list(METRICS_FIELDS)}")
+    report = metrics["report"]
+    if not isinstance(report, (list, tuple)) or not all(isinstance(name, str) for name in report):
+        _fail(f"metrics.report is a list of metric names, got {report!r}")
+    metrics = {"report": list(report), "threshold_policy": metrics.get("threshold_policy")}
     policy = metrics["threshold_policy"]
     tuned = False
     if policy is not None:
@@ -1829,6 +1938,13 @@ def load_experiment(
     bootstrap = raw["bootstrap"]
     if not isinstance(bootstrap, dict) or set(bootstrap) != {"n", "seed"}:
         _fail('bootstrap must be {"n": <resamples>, "seed": <seed>}')
+    # Checked here, as the top-level seed is, so a value the scoring cannot use is refused before anything is fitted:
+    # n draws per interval (0: scores with no interval), and the seed numpy's generator takes (a whole number, never
+    # negative).
+    if isinstance(bootstrap["n"], bool) or not isinstance(bootstrap["n"], int) or bootstrap["n"] < 0:
+        _fail(f"bootstrap.n must be a whole number >= 0 (0: scores with no interval), got {bootstrap['n']!r}")
+    if isinstance(bootstrap["seed"], bool) or not isinstance(bootstrap["seed"], int) or bootstrap["seed"] < 0:
+        _fail(f"bootstrap.seed must be a whole number >= 0, got {bootstrap['seed']!r}")
     selection = raw.get("selection")
     if protocol == "apply":
         if "selection" in raw:
@@ -1871,6 +1987,7 @@ def load_experiment(
         # On the whole spec, before --rungs narrows it, so a spec is valid or not whatever the subset keeps.
         whole = rungs if only_rungs is None else _rungs(all_rungs, seed, base_dir, task_kind=task.kind)
         declared_grids = _check_alarm_grids(whole, rungs, novelty)
+        _check_main_detector(whole, rungs, novelty)
     else:
         declared_grids = None
     fit_only = sorted({r.base for r in rungs if r.model in registry.FIT_ONLY_MODELS})
@@ -1920,9 +2037,9 @@ def load_experiment(
         # The final round's refusal (fit._fit_final_array), moved to loading so no outer round runs first.
         _fail(f"rung(s) {score_arrays} are networks whose learning-rate schedule follows each epoch's tuning score "
               f"(scheduler {list(registry.SCORE_SCHEDULERS)}, fixed or drawn by their search), and under nested_cv "
-              "the final round is fitted on every part with no tuning data: it would replay one outer round's rates, "
-              "and which outer round's is not decided. Use another scheduler under nested_cv, or single_split, "
-              "whose refit replays its one select round's rates")
+              "the final round is fitted on every part with no tuning data: it would replay the median of the outer "
+              "rounds' rates, a rule settled but not built yet. Use another scheduler under nested_cv, or "
+              "single_split, whose refit replays its one select round's rates")
     choose_among = _choose_among(raw.get("choose_among"), rungs, protocol)
     groupings = _groupings(raw.get("groupings"), task)
     if task.clustering:
@@ -1996,7 +2113,11 @@ def _novelty_fields(raw: t.Mapping[str, t.Any], task: task_spec.TaskSpec) -> dic
     keys, ``alarm_grids`` a non-empty mapping of grid names to their blocks (what is inside a grid is
     ``analysis.novelty.calibrate.parse_grid``'s, through ``riseup.experiments``' gate; which rungs name which grid,
     :func:`_check_alarm_grids`), ``quiet_period_days`` a whole number of days of at least one,
-    ``readings`` a list of ``{"labelling", "classes"?}``, ``common_mode`` absent
+    ``readings`` a list of ``{"labelling", "classes"?}``, ``main_detector`` absent or a name (whether a detector of the
+    experiment has it, :func:`_check_main_detector`), ``start_groups`` absent or its groupings
+    (:func:`_start_groups`), ``control_groups`` absent or its characteristics (:func:`_control_groups`),
+    ``control_windows`` absent or its names (:func:`_control_windows`),
+    ``common_mode`` absent
     or one of its two forms, every key of ``models.novelty.common_mode.FIELDS`` (trailing) or of ``ANNUAL_FIELDS``
     (annual; ``common_mode.check_field``; which rungs read it is each rung's switch, :func:`_check_common_mode`).
     Refused for any other task,
@@ -2074,6 +2195,31 @@ def _novelty_fields(raw: t.Mapping[str, t.Any], task: task_spec.TaskSpec) -> dic
     fields = {"budget": copy.deepcopy(raw["budget"]), "alarm_grids": copy.deepcopy(grids),
               "direction": dict(direction), "day": dict(day),
               "readings": copy.deepcopy(readings), QUIET_PERIOD_FIELD: int(quiet)}
+    if MAIN_DETECTOR_FIELD in raw:
+        # Only when given, as common_mode: an experiment naming none keeps its analysis_id.
+        main = raw[MAIN_DETECTOR_FIELD]
+        if not isinstance(main, str) or not main:
+            _fail(f"{MAIN_DETECTOR_FIELD} is the name of one of the experiment's detectors, got {main!r}; leave it out "
+                  "to name none")
+        fields[MAIN_DETECTOR_FIELD] = main
+    if START_GROUPS_FIELD in raw:
+        # Only when given, as main_detector.
+        if MAIN_DETECTOR_FIELD not in raw:
+            _fail(f"{START_GROUPS_FIELD} describes the main detector's results by group, and this experiment names no "
+                  f"{MAIN_DETECTOR_FIELD}: name it, or leave {START_GROUPS_FIELD} out")
+        fields[START_GROUPS_FIELD] = _start_groups(raw[START_GROUPS_FIELD])
+    if CONTROL_GROUPS_FIELD in raw:
+        # Only when given, as start_groups.
+        if MAIN_DETECTOR_FIELD not in raw:
+            _fail(f"{CONTROL_GROUPS_FIELD} reads the main detector's controls apart by their care, and this experiment "
+                  f"names no {MAIN_DETECTOR_FIELD}: name it, or leave {CONTROL_GROUPS_FIELD} out")
+        fields[CONTROL_GROUPS_FIELD] = _control_groups(raw[CONTROL_GROUPS_FIELD])
+    if CONTROL_WINDOWS_FIELD in raw:
+        # Only when given, as control_groups.
+        if MAIN_DETECTOR_FIELD not in raw:
+            _fail(f"{CONTROL_WINDOWS_FIELD} reads the main detector's alarms in windows of its controls, and this "
+                  f"experiment names no {MAIN_DETECTOR_FIELD}: name it, or leave {CONTROL_WINDOWS_FIELD} out")
+        fields[CONTROL_WINDOWS_FIELD] = _control_windows(raw[CONTROL_WINDOWS_FIELD])
     if "common_mode" in raw:
         # Only when given: the fields are recorded (and hashed) as returned, so an experiment without the term keeps
         # its analysis_id.
@@ -2100,6 +2246,101 @@ def _novelty_fields(raw: t.Mapping[str, t.Any], task: task_spec.TaskSpec) -> dic
     return fields
 
 
+def _start_groups(raw: t.Any) -> dict[str, dict[str, t.Any]]:
+    """The groups the main detector's results are described in (:data:`START_GROUPS_FIELD`), checked for their form.
+
+    ``{<grouping>: {"column": <participants column>, "groups": {<group>: [<value>, ...], ...}, "others"?: <group>}}``,
+    where ``others`` names the group of everyone in none of ``groups``, a missing value included; or
+    ``{<grouping>: {"column": <a year of birth>, "ages": [<age>, ...]}}``, the ages that open each band after the
+    first. For example ``{"age": {"column": "year_of_birth", "ages": [45, 65]}, "device": {"column": "own_device",
+    "groups": {"own": [true]}, "others": "provided"}}``. Whether the participants file holds the columns, and values of
+    their kind, is checked where the experiment is run (``experiments.novelty.start_groups``).
+
+    Raises
+    ------
+    ExperimentError
+        Another form; a name that is not letters, digits, ``.``, ``_`` or ``-``; two groups of one name; a value in two
+        groups of one grouping; ages that are not whole, positive and increasing.
+    """
+    form = ("{<grouping>: {\"column\": <participants column>, \"groups\": {<group>: [<value>, ...]}, \"others\"?: "
+            "<group>}} or {<grouping>: {\"column\": <a year of birth>, \"ages\": [<age>, ...]}}")
+    if not isinstance(raw, dict) or not raw:
+        _fail(f"{START_GROUPS_FIELD} is {form}, at least one grouping; got {raw!r}")
+
+    def named(value: t.Any) -> bool:
+        return isinstance(value, str) and pre_schema.ID_PATTERN.fullmatch(value) is not None
+
+    for grouping, field in raw.items():
+        where = f"{START_GROUPS_FIELD} {grouping!r}"
+        if not named(grouping) or not isinstance(field, dict) or frozenset(field) not in _START_GROUP_FORMS:
+            _fail(f"{START_GROUPS_FIELD} is {form}, a name of letters, digits, '.', '_' or '-'; got {grouping!r}: "
+                  f"{field!r}")
+        if not isinstance(field["column"], str) or not field["column"]:
+            _fail(f"{where}: column names a participants column, got {field['column']!r}")
+        if "ages" in field:
+            ages = field["ages"]
+            if not isinstance(ages, list) or not ages or any(
+                    isinstance(a, bool) or not isinstance(a, int) or a < 1 for a in ages) or ages != sorted(set(ages)):
+                _fail(f"{where}: ages are whole and increasing, each the first age of a band, got {ages!r}")
+            continue
+        groups = field["groups"]
+        if not isinstance(groups, dict) or not groups or not all(
+                isinstance(values, list) and values and all(isinstance(v, (str, int, float)) for v in values)
+                for values in groups.values()):
+            _fail(f"{where}: groups maps each group's name to the values in it, at least one each; got {groups!r}")
+        names = [*groups, *((field["others"],) if "others" in field else ())]
+        if not all(map(named, names)) or len(set(names)) != len(names):
+            _fail(f"{where}: each group has a name of its own, of letters, digits, '.', '_' or '-'; got {names!r}")
+        values = [(isinstance(v, bool), v) for held in groups.values() for v in held]
+        if len(set(values)) != len(values):
+            _fail(f"{where}: a value is named twice, and a person is in one group of a grouping; got {groups!r}")
+    return copy.deepcopy(dict(raw))
+
+
+def _control_groups(raw: t.Any) -> dict[str, str]:
+    """The characteristics the main detector's controls are read apart by (:data:`CONTROL_GROUPS_FIELD`), checked for
+    their form.
+
+    ``{<characteristic>: <rule>}``: for example ``{"antidepressant": "yes_no", "visit_days": "thirds"}``. Whether the
+    split has a table of its controls' care, whether it holds the characteristics for the task's labelling, and
+    whether each is of the kind its rule reads, is checked where the experiment is run
+    (``experiments.novelty.control_groups``).
+
+    Raises
+    ------
+    ExperimentError
+        Another form, or a rule that ``preprocessing.outcomes.control_care.RULES`` does not name.
+    """
+    from riseup.preprocessing.outcomes import control_care
+
+    if not isinstance(raw, dict) or not raw or not all(
+            isinstance(name, str) and pre_schema.ID_PATTERN.fullmatch(name) for name in raw):
+        _fail(f"{CONTROL_GROUPS_FIELD} is {{<characteristic>: <rule>}}, at least one characteristic of the split's table "
+              f"of its controls' care; got {raw!r}")
+    unknown = {name: rule for name, rule in raw.items() if not isinstance(rule, str) or rule not in control_care.RULES}
+    if unknown:
+        _fail(f"{CONTROL_GROUPS_FIELD}: each characteristic is read by one of {list(control_care.RULES)}, got {unknown!r}")
+    return dict(raw)
+
+
+def _control_windows(raw: t.Any) -> list[str]:
+    """The windows of its controls the main detector's alarms are read in (:data:`CONTROL_WINDOWS_FIELD`), checked for
+    their form: a list of names, for example ``["new_job", "before_exam"]``. Whether the split has a table of its
+    controls' windows, and whether it holds the names for the task's labelling, is checked where the experiment is run
+    (``experiments.novelty.control_windows``).
+
+    Raises
+    ------
+    ExperimentError
+        Another form; no name; a name twice.
+    """
+    if not isinstance(raw, list) or not raw or not all(
+            isinstance(name, str) and pre_schema.ID_PATTERN.fullmatch(name) for name in raw) or len(set(raw)) != len(raw):
+        _fail(f"{CONTROL_WINDOWS_FIELD} is a list of names of the split's table of its controls' windows, at least one "
+              f"and each once; got {raw!r}")
+    return list(raw)
+
+
 def _check_novelty(task: task_spec.TaskSpec, *, protocol: str, selection: dict | None, rungs: t.Sequence[Rung],
                    novelty: t.Mapping[str, t.Any] | None = None) -> None:
     """What a novelty experiment refuses beside its own fields."""
@@ -2117,6 +2358,7 @@ def _check_novelty(task: task_spec.TaskSpec, *, protocol: str, selection: dict |
                   "detectors (registry: input kind 'stream')")
     _check_population_reference(rungs, novelty)
     _check_contrast(rungs, novelty)
+    _check_recent_change(rungs, novelty)
     _check_common_mode(rungs, novelty)
 
 
@@ -2157,6 +2399,33 @@ def _check_alarm_grids(whole: t.Sequence[Rung], rungs: t.Sequence[Rung],
     kept = {rung.alarm_grid for rung in rungs}
     novelty["alarm_grids"] = {name: grid for name, grid in grids.items() if name in kept}
     return copy.deepcopy(dict(grids))
+
+
+def _check_main_detector(whole: t.Sequence[Rung], rungs: t.Sequence[Rung], novelty: dict[str, t.Any]) -> None:
+    """The main detector (:data:`MAIN_DETECTOR_FIELD`), where the spec names one, against the detectors of ``whole``
+    (every rung of the spec as written, before a ``--rungs`` subset; ``models.novelty.experiment.detectors_of``). Then
+    ``novelty`` keeps it under the name the subset run gives that detector (``<kind>:<first rung>`` becomes ``<kind>``
+    where the subset holds one detector of the kind), or drops it where the subset leaves out any of its rungs: which
+    rung stands for a detector is chosen on the development set among all of them, so a subset holding some would draw
+    the conclusion on a rung the subset picked. An experiment without its whole main detector names none, and
+    describes none by group and reads none in the controls' windows (:data:`START_GROUPS_FIELD`,
+    :data:`CONTROL_GROUPS_FIELD` and :data:`CONTROL_WINDOWS_FIELD` dropped with it)."""
+    from riseup.models.novelty import experiment as novelty_experiment
+
+    if MAIN_DETECTOR_FIELD not in novelty:
+        return
+    name = novelty.pop(MAIN_DETECTOR_FIELD)
+    detectors = novelty_experiment.detectors_of(whole)
+    if name not in detectors:
+        _fail(f"{MAIN_DETECTOR_FIELD} names {name!r}, which is no detector of this experiment: {list(detectors)} (a "
+              "detector is the rungs that differ only in their forecaster)")
+    for kept_name, detector in novelty_experiment.detectors_of(rungs).items():
+        if set(detector.rungs) == set(detectors[name].rungs):
+            novelty[MAIN_DETECTOR_FIELD] = kept_name
+    if MAIN_DETECTOR_FIELD not in novelty:
+        novelty.pop(START_GROUPS_FIELD, None)
+        novelty.pop(CONTROL_GROUPS_FIELD, None)
+        novelty.pop(CONTROL_WINDOWS_FIELD, None)
 
 
 def _check_common_mode(rungs: t.Sequence[Rung], novelty: t.Mapping[str, t.Any] | None) -> None:
@@ -2217,12 +2486,63 @@ def _check_contrast(rungs: t.Sequence[Rung], novelty: t.Mapping[str, t.Any] | No
             _fail(str(error))
 
 
+def _check_recent_change(rungs: t.Sequence[Rung], novelty: t.Mapping[str, t.Any] | None) -> None:
+    """The recent change's rungs: each reads one feature, in one domain, not circular, which the experiment's
+    ``direction`` reads ``low`` or ``high`` (``recent_change.check_rung``); and every setting it may run at names each
+    parameter, with stretches that can hold the days asked of them and never overlap (``models.recent_change``). The
+    settings are checked one by one before anything is read, so a search of them is a grid."""
+    from riseup.models import search as search_mod
+    from riseup.models.novelty import models as stream_models
+    from riseup.models.novelty import recent_change as recent_mod
+
+    named = (*recent_mod.SPAN_FIELDS, "compare")
+    for rung in rungs:
+        if rung.model != recent_mod.MODEL_KEY:
+            continue
+        settings: t.Iterable[t.Mapping[str, t.Any]] = [{}]
+        if rung.search is not None:
+            search = search_mod._normalised(rung.search)
+            if search["method"] != "grid":
+                _fail(f"rung {rung.base!r}: a {recent_mod.MODEL_KEY} rung's search is a grid, whose every setting is "
+                      f"checked before anything is read, got {search['method']!r}")
+            settings = search_mod._grid(search["space"])
+        try:
+            recent_mod.check_rung(rung.base, rung.domains, dict((novelty or {}).get("direction") or {}))
+            for setting in settings:
+                given = search_mod.merge_setting(rung.params, setting)
+                missing = [name for name in named if name not in given]
+                if missing:
+                    raise ValueError(f"{recent_mod.MODEL_KEY} needs {missing} in params or in the search: each decides "
+                                     "the scores")
+                stream_models.recent_change(**{name: given[name] for name in named})
+        except ValueError as error:
+            _fail(str(error) if str(error).startswith("rung ") else f"rung {rung.base!r}: {error}")
+
+
 def _check_population_reference(rungs: t.Sequence[Rung], novelty: t.Mapping[str, t.Any] | None) -> None:
     """The population comparator's rungs and field: the field is required when
-    a rung's model is ``population_reference`` and refused otherwise. Such a rung has nothing to search or set: its
-    one parameter, the direction, is the planner's, which the rung and search checks refuse a rung to give."""
+    a rung's model is ``population_reference`` and refused otherwise. Such a rung has nothing to search: the direction
+    is the planner's, which the rung and search checks refuse a rung to give, and the days it averages, where it is
+    given any (``population_reference.Recent``), are part of what the detector is. A rung given them reads one feature,
+    in one domain, not circular, with a direction (``recent_change.check_rung``)."""
+    from riseup.models.novelty import models as stream_models
     from riseup.models.novelty import population_reference as reference_mod
+    from riseup.models.novelty import recent_change as recent_mod
 
+    for rung in rungs:
+        if rung.model != reference_mod.MODEL_KEY:
+            continue
+        if rung.search is not None:
+            _fail(f"rung {rung.base!r}: a {reference_mod.MODEL_KEY} rung has nothing to search: the days it averages, "
+                  "if any, are its params'")
+        given = {name: rung.params.get(name) for name in reference_mod.RECENT_FIELDS}
+        try:
+            stream_models.population_reference(**given)
+            if given["recent_days"] is not None:
+                recent_mod.check_rung(rung.base, rung.domains, dict((novelty or {}).get("direction") or {}),
+                                      model=reference_mod.RECENT_FORM)
+        except ValueError as error:
+            _fail(str(error) if str(error).startswith("rung ") else f"rung {rung.base!r}: {error}")
     comparators = sorted({r.base for r in rungs if r.model == reference_mod.MODEL_KEY})
     given = novelty is not None and "population_reference" in novelty
     if comparators and not given:
@@ -2631,15 +2951,23 @@ class ExperimentPlan:
         [...], "tune": j}, ...]``, under ``inner: "cv"``; ``None`` otherwise),
         ``n_trials`` (the trials the job's search runs, 1 without one) and
         ``n_fits`` (the model fits it makes, the final round's included).
+        A permutation control has no job for ``nested_cv``'s final round: that
+        round's one product is the kept model, and a control keeps none.
     run_specs : dict
         ``(rung name, round index) -> RunSpec``: the rung's **base spec**
         (``fit.plan_fit``; its task, learner and setting levels, the seed, what
         a select round's fit reads), from which ``fit.round_spec`` builds each
-        round's.
+        round's. Every round of ``rounds`` for every rung, a control's final
+        round included, though it is no job.
     priced : dict
         What each read costs, in bytes (``None`` when unpriced).
     store_configs : dict
         Each feature store's ``config.json`` that a table rung reads.
+    build_id, unfinished_build_id : str or None
+        The build of the canonical tables the experiment reads (``runs.read_build``): ``build_id`` a finished
+        one's id, ``unfinished_build_id`` the id of one that never recorded itself as finished (``None`` otherwise).
+        Both are in every round's id and the experiment's (:func:`identity_fields`); the second is recorded only
+        where it is set, so nothing planned on a finished build moves.
     covariates : (table, dictionary) or None
         The root's covariates, the names the sets use only: read once, at
         planning, and handed to ``data/tabular.assemble``.
@@ -2663,7 +2991,7 @@ class ExperimentPlan:
         Night set -> column -> how many units hold at least its ``min_nights``
         usable nights of the column: printed with the plan.
     novelty : models.novelty.experiment.NoveltyPlan or None
-        A novelty experiment's people, selection subsets, refractory period, the bytes one stream round reads
+        A novelty experiment's people, selection subsets, quiet period, the bytes one stream round reads
         and the counts per subset (``models.novelty.experiment.plan``); ``None`` for every other experiment.
     embeddings : dict
         Embedding set -> its resolved run as plain data (:func:`embedding_plans`, :func:`_embedding_entry`):
@@ -2691,6 +3019,7 @@ class ExperimentPlan:
     cohort: str
     build_id: str | None
     split_id: str
+    unfinished_build_id: str | None = None
     covariates: tuple[pd.DataFrame, dict] | None = None
     covariates_source_versions: dict[str, str] = dataclasses.field(default_factory=dict)
     not_applicable: list[dict[str, t.Any]] = dataclasses.field(default_factory=list)
@@ -2700,6 +3029,11 @@ class ExperimentPlan:
     night_counts: dict[str, dict[str, int]] = dataclasses.field(default_factory=dict)
     novelty: t.Any = None
     embeddings: dict[str, dict[str, t.Any]] = dataclasses.field(default_factory=dict)
+
+    def unfinished_build(self) -> dict[str, str]:
+        """What a record made from this plan adds beside its ``canonical_build_id``: the id of a build that never
+        recorded itself as finished, under its own key; nothing for any other build (``runs.BuildRead.unfinished``)."""
+        return runs.BuildRead(self.build_id, self.unfinished_build_id).unfinished()
 
     @property
     def embedding_runs(self) -> dict[t.Any, dict[str, str]]:
@@ -2755,7 +3089,8 @@ def _chooses(rung: Rung) -> bool:
     return rung.input_kind == "array" or rung.search is not None or _uses_tuning(rung)
 
 
-def _round_selection(rung: Rung, *, selection: dict | None, final: bool = False) -> dict | None:
+def _round_selection(rung: Rung, *, selection: dict | None, final: bool = False,
+                     vote: dict | None = None) -> dict | None:
     """The base spec's ``selection``: what a select round's fit reads of its selection data; ``None`` when none.
 
     A table rung stopping early chooses by its validation loss; an array rung
@@ -2769,17 +3104,34 @@ def _round_selection(rung: Rung, *, selection: dict | None, final: bool = False)
     ``nested_cv`` (``final``) reads the target whenever the rung chose anything
     (a search, early stopping, an array rung): the final choice ranks the
     outer rounds' trials by it.
+
+    ``vote`` (:func:`_vote_selection`: the aggregation and its cut-off, under
+    an aggregation that decides at the threshold; ``None`` otherwise) joins the
+    target wherever a fit reads it, since every selection score is then read on
+    each key's share of units at the cut-off: a vote, a mean and two cut-offs
+    name different rounds. Under every other aggregation nothing is added, so
+    no round's id moves.
     """
     out: dict | None = None
     if rung.input_kind == "array" and rung.early_stopping_on == "loss":
         out = {"by": "validation_loss"}
     elif rung.input_kind != "table":
-        out = dict(selection) if selection else None
+        out = {**selection, **(vote or {})} if selection else None
     elif _uses_tuning(rung):
         out = {"by": "validation_loss"}
     if final and _chooses(rung) and selection:
-        out = {**(out or {}), "metric": selection["metric"], "level": selection["level"]}
+        out = {**(out or {}), "metric": selection["metric"], "level": selection["level"], **(vote or {})}
     return out
+
+
+def _vote_selection(spec: ExperimentSpec) -> dict | None:
+    """What a round reading the target also reads under a vote: ``{"aggregation", "threshold"}``, the unit
+    aggregation and the fixed cut-off its units are compared with, when the aggregation decides at the threshold
+    (``runs.VOTE_AGGREGATIONS``); ``None`` under every other aggregation (:func:`_round_selection`)."""
+    if spec.unit_aggregation not in runs.VOTE_AGGREGATIONS:
+        return None
+    value = (spec.metrics.get("threshold_policy") or {}).get("value")
+    return {"aggregation": spec.unit_aggregation, "threshold": None if value is None else float(value)}
 
 
 def array_bytes(root, task: support.TaskUnits, epoch_length_s: int, n_rounds: int, filesystem) -> int | None:
@@ -2819,7 +3171,8 @@ def _store_provenance(rung: Rung, configs: dict, epoch_length_s: int, *,
     ``tabular.demographics_version``), so a changed value is a new run.
     A ``nights:<set>`` entry carries the set (columns, statistics,
     ``min_nights``); the intervals it reads are a produced table, identified by
-    the run's ``canonical_build_id``. An ``embeddings:<set>`` entry
+    the run's build (``canonical_build_id``, or ``unfinished_build_id`` for a
+    build that never recorded itself as finished). An ``embeddings:<set>`` entry
     carries the set (:meth:`EmbeddingSet.record`) and the run it resolved to
     (``embedding_run``, from :func:`embedding_plans`), whose id hashes the
     windows and the build: a rebuild or other windows are a new learner and a
@@ -3189,12 +3542,12 @@ def _check_embeddings(root, source: tabular.Source, unit: task_spec.UnitSpec, *,
         _fail(f"source {source.text!r}: embedding run {run_id!r} counts {len(expected)} part(s) and "
               + (f"part(s) {missing} are missing" if missing else f"holds {len(written)}")
               + "; compute it again with python -m riseup.run.embed --overwrite")
-    made_from = (manifest.get("spec") or {}).get("canonical_build_id")
-    current = canonical.complete_build_id(root, filesystem=filesystem)
-    if canonical.is_other_build(made_from, current):
+    # The build the run read, finished or not, against the root's last recorded build, finished or not.
+    made_from = features_io.build_read(manifest.get("spec") or {})
+    build = runs.read_build(root, filesystem=filesystem)
+    if canonical.is_other_build(made_from, build.current):
         _fail(f"source {source.text!r}: the embeddings were computed from build {made_from} of the canonical tables, "
-              f"and the tables have since been rebuilt (build {current}). Compute them again from the current "
-              "tables (python -m riseup.run.embed)")
+              f"and {build.since()}. Compute them again from the current tables (python -m riseup.run.embed)")
     data = (manifest.get("spec") or {}).get("data") or {}
     key = ((manifest.get("spec") or {}).get("model") or {}).get("key")
     held = (data.get("epoch_length_s"), data.get("window_len"))
@@ -3518,8 +3871,8 @@ def _check_describe(task: support.TaskUnits, spec: ExperimentSpec, *, options: E
 
     units = task_units.with_occasions(task.units, task.occasions) if task.occasions is not None else task.units
     keys = n_keys(units, spec.task.level)
-    limit = (memory.MEMORY_LIMIT_BYTES if options is None or options.memory_limit_gib is None
-             else int(options.memory_limit_gib * 1024**3))
+    given = None if options is None else options.memory_limit_bytes
+    limit = memory.MEMORY_LIMIT_BYTES if given is None else given
     for rung in spec.rungs:
         k = rung.params.get("n_clusters")
         if k is not None and keys < int(k):
@@ -3744,10 +4097,52 @@ def _keeps_deployable(rung: Rung, spec: ExperimentSpec) -> bool:
     """
     if rung.permute_targets is not None or rung.model in registry.FIT_ONLY_MODELS:
         return False
+    return _first_listed(rung, spec)
+
+
+def _first_listed(rung: Rung, spec: ExperimentSpec) -> bool:
+    """Whether the rung is its spec rung's first seed listed (a control's first draw): the replicate that keeps."""
     return next(r.name for r in spec.rungs if r.base == rung.base) == rung.name
 
 
-def weights_estimate(spec: ExperimentSpec, jobs: pd.DataFrame, *, n_units: int) -> dict[str, dict[str, int]]:
+def keeps_scoring(rung: Rung, spec: ExperimentSpec, job: t.Mapping[str, t.Any]) -> bool:
+    """Whether a job keeps its **scoring model** under ``--keep-scoring-models``
+    (:attr:`ExperimentOptions.keep_scoring_models`, which the caller reads).
+
+    The scoring model is the model whose predictions the experiment scores on
+    the people the job holds out: its refit, or its chosen select round
+    without a refit. Kept, as a deployable model is (:func:`_keeps_deployable`),
+    for a rung's first seed listed only, a permutation control's first draw;
+    a floor is kept as any supervised rung. Under ``nested_cv`` each outer
+    round's job keeps it (the final round holds no one out); under
+    ``single_split`` an ordinary rung's scoring model is its deployable
+    model, kept already, so only a permutation control's job keeps it. A
+    clustering rung (level ``key``) and a per-person detector (a stream rung)
+    keep nothing more, nor does any job under ``descriptive`` or ``apply``.
+
+    ``job`` is a row of :attr:`ExperimentPlan.jobs` (its ``outer`` and ``subsets`` are read).
+    """
+    if spec.protocol not in ("nested_cv", "single_split") or rung.level == "key" or rung.input_kind == "stream":
+        return False
+    if not _first_listed(rung, spec) or str(job["outer"]) == str(FINAL_ROUND):
+        return False
+    if isinstance(job["subsets"], t.Mapping):  # single_split
+        return rung.permute_targets is not None
+    return True
+
+
+def scoring_jobs(spec: ExperimentSpec, jobs: pd.DataFrame, *, keep_scoring_models: bool) -> pd.Series:
+    """Per job of ``jobs`` (:attr:`ExperimentPlan.jobs`), whether it keeps its scoring model (:func:`keeps_scoring`);
+    every job ``False`` without ``keep_scoring_models``. Indexed as ``jobs``."""
+    by_rung = {r.name: r for r in spec.rungs}
+    if not keep_scoring_models or jobs.empty:
+        return pd.Series(False, index=jobs.index, dtype=bool)
+    return pd.Series([keeps_scoring(by_rung[str(job["rung"])], spec, job) for _, job in jobs.iterrows()],
+                     index=jobs.index, dtype=bool)
+
+
+def weights_estimate(spec: ExperimentSpec, jobs: pd.DataFrame, *, n_units: int,
+                     keep_scoring_models: bool = False) -> dict[str, dict[str, int]]:
     """The weights an experiment keeps, estimated at planning: per rung, its weight sets and bytes.
 
     A rung keeps its deployable model (one set: the refit, the chosen select
@@ -3756,7 +4151,10 @@ def weights_estimate(spec: ExperimentSpec, jobs: pd.DataFrame, *, n_units: int) 
     select rounds' weights in every job that tries settings: ``top_k`` the
     ``top_k`` best (or every one, when fewer are tried), ``all`` every one,
     each setting's weight set being its rounds' (its *K* − 1 inner rounds under
-    ``inner: "cv"``; *K* in a final round's own search). Each set is estimated
+    ``inner: "cv"``; *K* in a final round's own search). With
+    ``keep_scoring_models``, one set more for each job keeping its scoring
+    model (:func:`scoring_jobs`: under ``nested_cv`` *K* a rung, and *K* its
+    control). Each set is estimated
     from the rung's settings (the largest its search may try) and the task's
     units, an upper estimate (:func:`_model_bytes`), never a measurement: no
     model is built but a network's, to count its parameters.
@@ -3767,9 +4165,11 @@ def weights_estimate(spec: ExperimentSpec, jobs: pd.DataFrame, *, n_units: int) 
         Rung -> ``{"sets", "bytes_each", "bytes"}``.
     """
     out: dict[str, dict[str, int]] = {}
+    scoring = scoring_jobs(spec, jobs, keep_scoring_models=keep_scoring_models)
     for rung in spec.rungs:
         mine = jobs.loc[jobs["rung"] == rung.name]
         sets = 1 if _keeps_deployable(rung, spec) and len(mine) else 0
+        sets += int(scoring.loc[mine.index].sum())
         if rung.keep_weights in ("top_k", "all"):
             for _, job in mine.iterrows():
                 final = job["outer"] == FINAL_ROUND
@@ -3801,10 +4201,12 @@ def _refuse_over_weights_budget(weights: t.Mapping[str, t.Mapping[str, int]], op
     heaviest = sorted(weights.items(), key=lambda kv: -kv[1]["bytes"])[:3]
     detail = "; ".join(f"rung {name}: {entry['sets']} set(s) of ~{budget.human(entry['bytes_each'])}"
                        for name, entry in heaviest if entry["bytes"])
+    scoring = (", without --keep-scoring-models only the deployable model of each rung and no round's scoring "
+               "model" if options.keep_scoring_models else "")
     _fail(f"the weights this experiment keeps are estimated at ~{budget.human(total)} ({detail}), above "
           f"--weights-budget-gib {options.weights_budget_gib:g} (an estimate at planning, never a live "
           "budget). Keep fewer -- keep_weights \"chosen\" (the default) keeps the deployable model only, a smaller "
-          "top_k fewer select rounds -- or raise the budget")
+          f"top_k fewer select rounds{scoring} -- or raise the budget")
 
 
 def _check_channels(root, unit, channels: t.Sequence[str], *, who: str, filesystem,
@@ -4098,8 +4500,9 @@ def plan_experiment(
 
     ``options`` (:class:`ExperimentOptions`): ``weights_budget_gib`` refuses
     the plan (an :class:`ExperimentError`) when the weights it would keep are
-    estimated above it (:func:`weights_estimate`), before anything
-    is fitted.
+    estimated above it (:func:`weights_estimate`, the scoring models
+    counted with ``keep_scoring_models``), before anything is fitted;
+    ``keep_scoring_models`` is refused under ``descriptive`` and ``apply``.
 
     ``recorded``: the plan of an experiment already recorded, rebuilt to be read
     (``experiments.readers``), passed to ``tasks.support.build_task``; launching
@@ -4115,6 +4518,16 @@ def plan_experiment(
         raise ExperimentError("--unseal-evaluate unseals a novelty experiment's task_evaluate readings, and this "
                               "experiment is not a novelty experiment: nothing of it is sealed. Run it without "
                               "--unseal-evaluate")
+    if options is not None and options.choose_after_unseal and spec.novelty is None:
+        raise ExperimentError("--choose-after-unseal lets a novelty experiment choose on a split whose task_evaluate "
+                              "has been unsealed, and this experiment is not a novelty experiment: nothing of it is "
+                              "sealed. Run it without --choose-after-unseal")
+    if options is not None and options.keep_scoring_models and spec.protocol in ("descriptive", "apply"):
+        what = ("fits each rung once on everyone it assigns" if spec.protocol == "descriptive"
+                else "fits nothing: its kept models score the units")
+        raise ExperimentError(f"--keep-scoring-models keeps the models an experiment scores on people held out from "
+                              f"them, and protocol {spec.protocol!r} {what}, holding no one out. Run it without "
+                              "--keep-scoring-models")
     if spec.novelty is not None and options is not None and options.wandb:
         raise ExperimentError("--wandb tracks rounds that train, and a novelty experiment's stream rounds train "
                               "nothing: what they record is in the run tree (each round's metrics.json, the search "
@@ -4327,7 +4740,10 @@ def plan_experiment(
                     for name, body in spec.covariate_sets.items()}
         not_applicable = _not_applicable(spec, covariates[1])
 
-    build_id = canonical.complete_build_id(root, filesystem=filesystem)
+    # One reading of the build: a finished one's id, or, beside an unknown one, the id of a build that never recorded
+    # itself as finished, so the same experiment on two such builds is two experiments with two sets of rounds.
+    build = runs.read_build(root, filesystem=filesystem)
+    build_id = build.canonical_build_id
     split_id = split_rules.frozen_split_id(name=spec.task.split, assignment_hash=task.assignment_hash)
     record = task.record()
     level_of = {r.name: r.level for r in spec.rungs}
@@ -4343,13 +4759,14 @@ def plan_experiment(
     rows, run_specs = [], {}
     k_parts = task.n_folds
     everyone = sorted(set(task.units[_PID].astype(str)))
+    vote = _vote_selection(spec)
     for rung in spec.rungs:
         # The input level hashed in the learner: a unit, a sequence and its gap budget, or a key and its pooling.
         level = ("unit" if level_of[rung.name] == "unit" else rung.run_level if level_of[rung.name] == "key"
                  else f"sequence:{spec.sequence_max_gap_days}")
         n_trials = 1 if rung.search is None else search_mod.n_candidates(rung.search)
         bayes = rung.search is not None and rung.search["method"] == "bayes"
-        selection = _round_selection(rung, selection=spec.selection)
+        selection = _round_selection(rung, selection=spec.selection, vote=vote)
         # Per job: a set read the same by every job names the same run in each (so its ids are as they were); a set
         # whose embedder fits its input on people names the job's own run.
         inputs_of = {rnd.outer: _store_provenance(
@@ -4366,7 +4783,8 @@ def plan_experiment(
                 base = fit_verb.plan_fit(
                     model=rung.model, params=rung.params, task_record=record, weighting=spec.weighting, level=level,
                     inputs=inputs, selection=None, seed=rung.seed, split_id=split_id, cohort=cohort,
-                    labelling_id=task.labelling_id, canonical_build_id=build_id, reads_labels=reads_labels)
+                    labelling_id=task.labelling_id, canonical_build_id=build_id,
+                    unfinished_build_id=build.unfinished_build_id, reads_labels=reads_labels)
                 run_specs[(rung.name, index)] = base
                 run_id = runs.find_round(root, fit_verb.round_spec(base, role="describe", fit_ids=everyone,
                                                                    selection=None),
@@ -4382,14 +4800,21 @@ def plan_experiment(
             base = fit_verb.plan_fit(
                 model=rung.model, params=rung.params, task_record=record, weighting=spec.weighting, level=level,
                 inputs=inputs,
-                selection=_round_selection(rung, selection=spec.selection, final=True) if final else selection,
+                selection=(_round_selection(rung, selection=spec.selection, final=True, vote=vote) if final
+                           else selection),
                 seed=rung.seed, split_id=split_id, cohort=cohort, labelling_id=task.labelling_id,
-                canonical_build_id=build_id, permute_targets=rung.permute_targets,
-                permute_within=permute_within, reads_labels=reads_labels,
+                canonical_build_id=build_id, unfinished_build_id=build.unfinished_build_id,
+                permute_targets=rung.permute_targets, permute_within=permute_within, reads_labels=reads_labels,
                 permute_scheme=(PERSON_DONORS if spec.task.target_kind == "value" or task.several_states is not None
                                 else None),
             )
             run_specs[(rung.name, index)] = base
+            if final and rung.permute_targets is not None:
+                # A permutation control keeps no model (_keeps_deployable), and the final round's one product is the
+                # kept model: a control has no final job, so it is neither fitted nor recorded. Its base spec stays
+                # in run_specs, which holds every round of the protocol for every rung: what a rung reads
+                # (_inputs_by_rung, in the experiment's id) is recorded over those rounds, whatever was fitted.
+                continue
             if rnd.subsets is not None:
                 # single_split: every rung is fitted on task_fit and scored on task_select, whether
                 # or not it chooses; its fit reads task_select only when it chooses there.
@@ -4441,11 +4866,13 @@ def plan_experiment(
                 "rounds": known, "state": state, "inner": inner, "n_trials": n_trials, "n_fits": n_fits,
             })
     jobs = pd.DataFrame(rows, columns=JOB_COLUMNS)
-    weights = weights_estimate(spec, jobs, n_units=len(task.units))
+    weights = weights_estimate(spec, jobs, n_units=len(task.units),
+                               keep_scoring_models=options is not None and options.keep_scoring_models)
     _refuse_over_weights_budget(weights, options)
     return ExperimentPlan(root=root, filesystem=filesystem, spec=spec, task_units=task, matched_units=matched,
                           rounds=rounds, jobs=jobs, run_specs=run_specs, priced=priced, store_configs=configs,
-                          cohort=cohort, build_id=build_id, split_id=split_id, covariates=covariates,
+                          cohort=cohort, build_id=build_id, unfinished_build_id=build.unfinished_build_id,
+                          split_id=split_id, covariates=covariates,
                           covariates_source_versions=versions, not_applicable=not_applicable, weights=weights,
                           intervals=intervals, night_counts=night_counts, embeddings=embeddings)
 
@@ -4463,14 +4890,14 @@ def _plan_apply(root, spec: ExperimentSpec, *, filesystem, byte_budget: int | No
     ------
     ExperimentError
         A kept reference that does not resolve, a kept model whose unit, level, classes or inputs differ (naming
-        what differs), a class the root's labels lack.
+        what differs), a kept model deciding by another unit aggregation than the experiment's (a vote, which an
+        apply spec cannot state), a class the root's labels lack.
     BudgetRefused
         The reads over the byte budget, refused before any is read.
     """
     from riseup.models import apply as apply_mod
     from riseup.models import kept as kept_mod
     from riseup.models.tasks import units as units_mod
-    from riseup.preprocessing.io import canonical as canonical_mod
 
     try:
         cohort = runs.require_cohort(root, filesystem=filesystem)
@@ -4487,6 +4914,14 @@ def _plan_apply(root, spec: ExperimentSpec, *, filesystem, byte_budget: int | No
             apply_mod.check_task(task, apply_mod.kept_task(found))
         except (kept_mod.KeptRefused, support.NotSupported) as error:
             _fail(f"rung {kept_rung.name!r} ({kept_rung.kept}): {error}")
+        # The experiment scores every rung by its own unit aggregation (an apply spec takes no threshold policy, so
+        # never a vote): a kept model deciding by another rule would be scored by a rule it does not decide by.
+        kept_aggregation = (found.record.get("decision_rule") or {}).get("aggregation")
+        if kept_aggregation is not None and kept_aggregation != spec.unit_aggregation:
+            _fail(f"rung {kept_rung.name!r} ({kept_rung.kept}): the kept model decides by aggregation "
+                  f"{kept_aggregation!r}, and this experiment scores by {spec.unit_aggregation!r} "
+                  "(level_aggregation.units), so it would be scored by a rule it does not decide by. "
+                  "riseup.run.apply applies a kept model by its own rule, its cut-off included")
         found_models.append((kept_rung, found))
         for what, n_bytes in apply_mod.input_prices(root, found.record, epoch_length_s=task.unit.epoch_length_s,
                                                     filesystem=filesystem).items():
@@ -4535,11 +4970,53 @@ def _plan_apply(root, spec: ExperimentSpec, *, filesystem, byte_budget: int | No
         counts=counts, labelling_id=labelling_id, label_source_version=label_version, assignment_hash=None,
         fold_assignment_hash=None, matching_hash=None, n_folds=0, label_spans_off_record=None,
         occasions=units.occasions)
+    build = runs.read_build(root, filesystem=filesystem)
     return ExperimentPlan(root=root, filesystem=filesystem, spec=spec, task_units=task_units_, matched_units=None,
                           rounds=[], jobs=pd.DataFrame(rows, columns=JOB_COLUMNS), run_specs={}, priced=priced,
-                          store_configs={}, cohort=cohort,
-                          build_id=canonical_mod.complete_build_id(root, filesystem=filesystem), split_id="",
-                          applications=applications)
+                          store_configs={}, cohort=cohort, build_id=build.canonical_build_id,
+                          unfinished_build_id=build.unfinished_build_id, split_id="", applications=applications)
+
+
+def _application_scoring(plan: ExperimentPlan, planned, labelled_ids: t.Collection[str]):
+    """Who one rung's application is scored over (``models.apply.whom_scored``, the rule
+    ``riseup.experiments.readers`` reads ``riseup.run.apply``'s applications by): on the cohort its model was kept
+    on, the labelled people its experiment held out for evaluation; on another, everyone labelled."""
+    from riseup.models import apply as apply_mod
+
+    return apply_mod.whom_scored(plan.root, planned.kept.record, labelled_ids, labelled=planned.labelled,
+                                 same_cohort=planned.same_cohort is not None, filesystem=plan.filesystem)
+
+
+def _scoring_entry(planned, whom, n_people: int | None) -> dict[str, t.Any]:
+    """One rung's entry of an ``apply`` experiment record's ``scored_on``: whether the root holds the task's
+    labels, whether its model was kept on this root's cohort, how its scores are read (``apply.HELD_OUT``,
+    ``apply.EXTERNAL_CHECK``, or ``None``: nobody), over how many people, and why nobody."""
+    return {"labelled": bool(planned.labelled), "same_cohort": planned.same_cohort is not None,
+            "scoring": whom.scoring, "n_people_scored": None if whom.scoring is None else n_people,
+            "reason": whom.reason}
+
+
+def apply_scoring(plan: ExperimentPlan) -> dict[str, dict[str, t.Any]]:
+    """Who each rung of an ``apply`` experiment's plan will be scored over, before anything is applied.
+
+    The rule is ``models.apply.whom_scored``'s, over the people the root's labels
+    give the task's units: on the cohort a rung's model was kept on, only those
+    its experiment held out for evaluation (``apply.scored_on``); on another,
+    everyone labelled. What ``--dry-run`` prints; the run records the same
+    entries over the people its applications scored (``record["scored_on"]``).
+
+    Returns
+    -------
+    dict
+        Rung -> ``{"labelled", "same_cohort", "scoring", "n_people_scored", "reason"}``.
+    """
+    out = {}
+    for name, planned in plan.applications.items():
+        labelled = planned.units.labelled
+        ids = set() if labelled is None else set(labelled[_PID].astype(str))
+        whom = _application_scoring(plan, planned, ids)
+        out[str(name)] = _scoring_entry(planned, whom, len(ids) if whom.people is None else len(whom.people))
+    return out
 
 
 def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: str | None, byte_budget: int | None,
@@ -4549,11 +5026,23 @@ def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: s
 
     Each application is ``<root>/runs/apply-<h16>/``, read back when complete.
     ``rescore`` applies nothing: an application that is not complete is refused.
+
+    **Whom a rung is scored over** is ``models.apply.whom_scored``'s rule, the
+    one ``riseup.experiments.readers`` reads an application by: on the cohort
+    its model was kept on, only the labelled people its experiment held out for
+    evaluation (a ``single_split`` model's ``task_evaluate``; nobody for
+    ``nested_cv``'s final round); on another cohort, everyone labelled. The
+    application is written whole either way; only the rows handed on are those
+    people's. The record says it per rung (``scored_on``, outside the
+    identity: the question and the units are the same), and the balance
+    report describes the people some rung scored.
     """
     from riseup.models import apply as apply_mod
 
     spec = plan.spec
     collected, states, run_ids, entries, applied = [], [], [], {}, []
+    scored_on: dict[str, dict] = {}
+    scored_people: set[str] = set()
     cluster_info: dict[str, dict] = {"positive_clusters": {}, "reported": {}, "imputed": {}}
     for name, planned in tqdm(plan.applications.items(), desc="applications", unit="model", disable=not progress):
         if rescore and planned.state != "complete":
@@ -4570,9 +5059,18 @@ def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: s
                           "chosen": None, "search": None, "kept": planned.kept.reference,
                           "kept_id": planned.kept.kept_id,
                           "decision_rule": dict(planned.kept.record["decision_rule"])}]
-        if application.scored_rows is not None:
-            rows = application.scored_rows.assign(rung=name).astype(schema.scored_row_dtypes(spec.task.target_kind))
+        held = application.scored_rows
+        people = set() if held is None else set(held[_PID].astype(str))
+        whom = _application_scoring(plan, planned, people)
+        if whom.people is not None:
+            people &= whom.people
+        scored_on[str(name)] = _scoring_entry(planned, whom, len(people))
+        if whom.scoring is not None:
+            if whom.people is not None:
+                held = held.loc[held[_PID].astype(str).isin(whom.people).to_numpy(dtype=bool)].reset_index(drop=True)
+            rows = held.assign(rung=name).astype(schema.scored_row_dtypes(spec.task.target_kind))
             collected.append(rows if reduce_rows is None else reduce_rows(rows))
+            scored_people |= people
         if spec.task.clustering:
             # The cluster the kept round identified on its own selection data, read from its rule: an application
             # never identifies one on the root it scores; none, no cluster_auroc.
@@ -4587,6 +5085,9 @@ def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: s
     calendar = None
     if collected and spec.task.positive_class is not None:
         calendar = calendar_table(plan, {}, byte_budget=byte_budget, force_full_read=force_full_read)
+        # The people some rung scored: everyone labelled, but on a kept model's own cohort.
+        calendar = calendar.loc[calendar[_PID].astype(str).isin(scored_people).to_numpy(dtype=bool)].reset_index(
+            drop=True)
         calendar["fold"] = pd.array([0] * len(calendar), dtype="Int64")
     record = {
         "spec": spec.raw,
@@ -4596,11 +5097,13 @@ def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: s
         "cohort": plan.cohort,
         "runs": entries,
         "applications": applied,
+        "scored_on": scored_on,
         "analyses": ["unmatched"],
         "primary_matched": None,
         "trim": None,
         "rounds": [],
         "canonical_build_id": plan.build_id,
+        **plan.unfinished_build(),
         "inputs": _inputs_by_rung(plan),
         "split_id": None,
         "missing_inputs": [],
@@ -4616,6 +5119,123 @@ def _run_apply(plan: ExperimentPlan, *, device: str, overwrite: bool, command: s
         record["several_states"] = several
     return ExperimentOutcome(record=record, rows=rows, thresholds=None, jobs=jobs, calendar=calendar, selection=None,
                              clustering=cluster_info if spec.task.clustering else None)
+
+
+def identity_fields(plan: ExperimentPlan) -> dict[str, t.Any]:
+    """The fields of a fitting experiment's record its id is a hash of, as the record holds them.
+
+    ``spec``, ``units``, ``cohort``, ``matched_units``, ``canonical_build_id``,
+    ``unfinished_build_id`` (only where the plan read a build that never recorded
+    itself as finished: :meth:`ExperimentPlan.unfinished_build`) and ``inputs``
+    (``analysis.io.results.IDENTITY_FIELDS`` and
+    ``OPTIONAL_IDENTITY_FIELDS``): what was asked, of which data. Read off the
+    plan, so the id an experiment will be recorded under is known before
+    anything is fitted (a dry run finding it recorded); :func:`run_experiment`
+    writes these into its record. Not an ``apply`` or novelty experiment's.
+    """
+    return {
+        "spec": plan.spec.raw,
+        "units": plan.task_units.record(),
+        "matched_units": None if plan.matched_units is None else plan.matched_units.record(),
+        "cohort": plan.cohort,
+        "canonical_build_id": plan.build_id,
+        **plan.unfinished_build(),
+        "inputs": _inputs_by_rung(plan),
+    }
+
+
+def dataset_reads(
+    task: task_spec.TaskSpec | None = None,
+    *,
+    plan: ExperimentPlan | None = None,
+    splits: t.Iterable[str | None] = (),
+    features: t.Iterable[str | None] | None = (),
+) -> dict[str, t.Any]:
+    """Everything a model run reads of its dataset by name, as its registration declares it (``io.run_marker``).
+
+    The one list every model runner registers from, so that a command writing a part of the dataset the run reads
+    is refused while it runs (``run_marker.overlap``). Always the canonical tables; then, by name:
+
+    - the label files of ``task`` (the plan's task when ``plan`` is given): its labelling, its ``cold_in``
+      labellings and its events files (``anchors``, ``resumes``), each read where its units are built
+      (``tasks.support.build_task``);
+    - with ``plan``, what its record reads too: each novelty reading's labelling and the ``anchors`` files of that
+      labelling's family (``tasks.support.family_anchors``, read off the root's label catalogue, as
+      ``tasks.support.reading_starts`` finds them), and the spec's ``groupings``;
+    - the task's split, and ``splits``;
+    - the feature sets: ``features``, or with ``plan`` every store its rungs read (:attr:`ExperimentPlan.
+      store_configs`) and, under ``apply``, every store its kept models read;
+    - with ``plan``, the embedding runs its rungs read (:attr:`ExperimentPlan.embeddings`).
+
+    Parameters
+    ----------
+    task : tasks.spec.TaskSpec, optional
+        The task whose units the run builds; ``None`` with ``plan``, or for a run reading no task (pretraining).
+    plan : ExperimentPlan, optional
+        An experiment's plan.
+    splits : iterable of str
+        Other splits the run reads by name (pretraining's frozen split).
+    features : iterable of str, or None
+        Feature configurations the run reads, ``None`` for every one; added to the plan's.
+
+    Returns
+    -------
+    dict
+        ``run_marker.parts``' record.
+    """
+    from riseup.preprocessing.io import run_marker
+    from riseup.preprocessing.outcomes import labels as label_files
+
+    if task is None and plan is not None:
+        task = plan.spec.task
+    names: list[str | None] = []
+    split_names: list[str | None] = list(splits)
+    if task is not None:
+        names.extend([task.labelling, *(task.cold_in or ())])
+        names.extend(getattr(task, role, None) for role in label_files.EVENTS_ROLES)
+        split_names.append(task.split)
+    stores = None if features is None else list(features)
+    embeddings: list[str | None] = []
+    if plan is not None:
+        spec = plan.spec
+        readings = [entry["labelling"] for entry in ((spec.novelty or {}).get("readings") or [])]
+        if readings:
+            listing = label_files.list_labellings(plan.root, filesystem=plan.filesystem)
+            family_of = dict(zip(listing["name"].astype(str), listing["family"]))
+            for name in readings:
+                names.extend([name, *support.family_anchors(listing, family_of.get(name))])
+        names.extend(spec.groupings)
+        if stores is not None:
+            stores.extend(plan.store_configs)
+            for application in (plan.applications or {}).values():
+                stores.extend((application.kept.record.get("inputs") or {}).get("stores") or ())
+        for entry in (plan.embeddings or {}).values():
+            embeddings.append(entry.get("run_id"))
+            embeddings.extend(run.get("run_id") for run in entry.get("runs") or ())
+    return run_marker.parts(tables=True, labels=names, splits=split_names, features=stores, embeddings=embeddings)
+
+
+def scoring_rounds_to_fit(plan: ExperimentPlan, runs_record: t.Mapping[str, t.Any]) -> list[str]:
+    """The scoring rounds ``--keep-scoring-models`` keeps that hold no model yet, in a recorded experiment.
+
+    ``runs_record`` is the experiment record's ``runs`` (rung -> its jobs'
+    entries). An entry kept as a scoring model (:func:`keeps_scoring`, read
+    from its ``outer`` and ``subsets``), complete, whose scoring round
+    (``run_id``) holds no model is one the run fits again to save it
+    (``models.fit``'s ``ensure``: same rows, same seed): one model trained
+    each. Sorted.
+    """
+    from riseup.models import kept as kept_mod
+
+    spec = plan.spec
+    found: set[str] = set()
+    for rung in spec.rungs:
+        for entry in runs_record.get(rung.name) or []:
+            run_id = entry.get("run_id")
+            if (entry.get("state") == "complete" and isinstance(run_id, str) and keeps_scoring(rung, spec, entry)
+                    and not kept_mod.holds_model(plan.root, run_id, filesystem=plan.filesystem)):
+                found.add(run_id)
+    return sorted(found)
 
 
 def _inputs_by_rung(plan: ExperimentPlan) -> dict[str, t.Any] | None:
@@ -5077,7 +5697,8 @@ class ExperimentOutcome:
         The experiment record: ``spec`` (as run), ``units`` (the unmatched
         units' identities), ``matched_units``, ``cohort``, ``runs`` (each rung's
         rounds and their run ids), the missing-input and unpredicted counts, the
-        thresholds.
+        thresholds; under ``apply``, ``scored_on``, whom each rung was scored over
+        (:func:`apply_scoring`'s entries, over the people its application scored).
     rows : pandas.DataFrame
         The scored rows handed to ``analysis`` (``models.schema.SCORED_ROW_COLUMNS``).
     thresholds : pandas.DataFrame or None
@@ -5110,6 +5731,11 @@ class ExperimentOutcome:
         its scoring model, or the model-reported label-free criteria;
         ``imputed``, rung -> each scoring key's "any pooled value imputed"
         flag. Individual-level, never in the record. ``None`` otherwise.
+    scoring_models : dict
+        With ``--keep-scoring-models`` (:attr:`ExperimentOptions.keep_scoring_models`): rung -> the rounds it keeps
+        as scoring models (:func:`keeps_scoring`), sorted, each holding its model; what their scoring records claim
+        (``models.kept.write_scoring_records``). In no record: the experiment's record already names each job's
+        scoring round (its entry's ``run_id``; ``rounds["refit"]`` where it refits). ``{}`` without the option.
     """
 
     record: dict
@@ -5119,6 +5745,7 @@ class ExperimentOutcome:
     calendar: pd.DataFrame | None = None
     selection: ScoredSubset | None = None
     clustering: dict | None = None
+    scoring_models: dict = dataclasses.field(default_factory=dict)
 
 
 #: The side a clustering reading belongs to in :attr:`ExperimentOutcome.clustering`: a scored subset's name, or
@@ -5140,9 +5767,9 @@ def _final_statement(inner: str | None) -> str:
            "round's own choice of rung -- the chosen rung's own row was chosen on parts that are also its "
            "evaluation parts, so it is no estimate of what the choice delivers.")
     if inner == "holdout":
-        out += (" Under inner holdout it was chosen on all K select parts at once, a steadier choice than each "
-                "round's single select part, so the rounds' pooled estimate describes a noisier selection than this "
-                "model's: conservative, never optimistic.")
+        out += (" Under inner holdout it was chosen on all K select parts at once, while each round chose on its "
+                "single select part, so the rounds' pooled estimate measures a choice made on fewer people than this "
+                "model's.")
     return out
 
 
@@ -5273,7 +5900,8 @@ def _kept_record(plan: ExperimentPlan, rung: Rung, *, round_id: str, manifest: t
                            "block_aggregation": spec.block_aggregation if rung.level == "sequence" else None}),
         "normalisation": chosen.get("normalisation") if rung.input_kind == "array" else None,
         "provenance": {"cohort": plan.cohort, "split": {"name": task.split, "split_id": plan.split_id},
-                       "canonical_build_id": plan.build_id, "code_version": written.get("code_version"),
+                       "canonical_build_id": plan.build_id, **plan.unfinished_build(),
+                       "code_version": written.get("code_version"),
                        "packages": written.get("packages"), "round": round_id,
                        "role": manifest.get("role"), "root": str(plan.root), "protocol": spec.protocol,
                        "inner": spec.inner, "seed": int(rung.seed), "evaluation": evaluation,
@@ -5409,7 +6037,8 @@ def _fit_final_job(plan: ExperimentPlan, rung: Rung, job, *, base_spec, rung_uni
             threshold_policy=spec.metrics.get("threshold_policy"), round_threshold=round_threshold,
             deadline=deadline, keep=keep, final=True, trial_spec=plan.run_specs[(rung.name, outer[0])],
             trial_role="select" if spec.inner == "holdout" else None, own_target=rung.selection,
-            target_kind=spec.task.target_kind, **common)
+            target_kind=spec.task.target_kind, given=tuple(rung.params), unit_aggregation=spec.unit_aggregation,
+            **common)
     greater = True
     # A clustering rung's own label-free criterion chose its setting in every outer round: the final round's
     # best mean over them reads its direction.
@@ -5419,7 +6048,7 @@ def _fit_final_job(plan: ExperimentPlan, rung: Rung, job, *, base_spec, rung_uni
     return fit_verb.fit_final(
         plan.root, spec=base_spec, outcomes=outer_outcomes, inputs=inputs, units=rung_units,
         parts=list(range(k_parts)), class_names=spec.task.class_names, positive_class=spec.task.positive_class,
-        greater_is_better=greater, searched=rung.search is not None, keep=keep, **common)
+        greater_is_better=greater, searched=rung.search is not None, keep=keep, given=tuple(rung.params), **common)
 
 
 def embed_command(plan: ExperimentPlan, names: t.Sequence[str]) -> str:
@@ -5448,6 +6077,269 @@ def _refuse_pending_embeddings(plan: ExperimentPlan) -> None:
             _check_embeddings(plan.root, tabular.parse_source(f"embeddings:{name}"), unit, run_id=run["run_id"],
                               grid_hash=grid_hash, n_windows=entry["n_windows"], fitted_on=run["fitted_on"],
                               filesystem=plan.filesystem)
+
+
+def _may_fit(plan: ExperimentPlan, rung: str, *, overwrite: bool) -> bool:
+    """Whether a run of ``plan`` may fit something of ``rung``: every round again with ``overwrite``, else any job not
+    complete (``UNRESOLVED`` among them: a searched job's rounds and a final round are drawn as the run goes)."""
+    if overwrite:
+        return True
+    return any(state != "complete" for state in plan.jobs.loc[plan.jobs["rung"] == rung, "state"])
+
+
+def network_rungs(plan: ExperimentPlan, *, overwrite: bool = False, rescore: bool = False) -> list[str]:
+    """The rungs a run of ``plan`` may train or apply a network for: the ones the device is checked for
+    (:func:`check_device`). The arrays' memory is priced for every array rung, whatever its rounds' state
+    (``experiments.pipeline.network_memory``).
+
+    An array rung (``Rung.input_kind`` ``"array"``) with a round to fit (every round with ``overwrite``, else one not
+    complete), or, under ``apply``, a rung whose kept model is a network (``models.apply.reads_arrays``) with its
+    application to write. A table model, a clustering model and a novelty experiment's detectors run on no device; a
+    rescore fits and applies nothing. In the spec's order, a rung run under several seeds once per seed.
+    """
+    if rescore or plan.spec.novelty is not None:
+        return []
+    if plan.spec.protocol == "apply":
+        from riseup.models import apply as apply_mod
+
+        return [str(name) for name, planned in plan.applications.items()
+                if apply_mod.reads_arrays(planned.kept.record) and (overwrite or planned.state != "complete")]
+    return [r.name for r in plan.spec.rungs if r.input_kind == "array" and _may_fit(plan, r.name, overwrite=overwrite)]
+
+
+def check_device(plan: ExperimentPlan, device: str, *, overwrite: bool = False, rescore: bool = False) -> None:
+    """Refuse a ``device`` this computer does not have, before anything is fitted, where a network would run on it.
+
+    The device is resolved as a network's fit resolves it (``train.device.resolve_device``, the one rule: ``"cuda"``
+    needs CUDA, ``"mps"`` needs Apple's MPS, ``"auto"`` takes what there is), but at planning, so the refusal that a
+    network's turn would meet comes before the first round is fitted, never after the models before it are fitted and
+    saved, and ``--dry-run`` meets it too. Only where :func:`network_rungs` names a rung: every other model runs on
+    no device, so an experiment of table models, clustering models or novelty detectors alone takes any device and is
+    never refused for one (it decides nothing there).
+
+    Raises
+    ------
+    RuntimeError
+        ``device`` names a GPU this computer does not have, or a device torch does not know, naming the rungs that
+        would run on it.
+    """
+    networks = network_rungs(plan, overwrite=overwrite, rescore=rescore)
+    if not networks:
+        return
+    from riseup.models.train import device as devices
+
+    try:
+        devices.resolve_device(device)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}: rung(s) {networks} would train or apply a network on it. Run with device "
+                           "'auto' (the GPU this computer has, else the CPU), 'cpu', or on a computer that has it"
+                           ) from error
+
+
+def fit_units(plan: ExperimentPlan) -> pd.DataFrame:
+    """The units every fit of ``plan`` reads its rows from: the plan's units, in order, each with its occasion where the
+    label file groups sessions into occasions. :func:`run_experiment` fits on them, and
+    :func:`check_calibration_folds` checks the same rows."""
+    units = plan.task_units.units.reset_index(drop=True)
+    if plan.task_units.occasions is not None:
+        # The label file groups its sessions into occasions: every unit carries its
+        # occasion from here on, into the fit and tuning units and the scored rows; never
+        # into the units table, its hash, or what a fit predicts.
+        units = task_units.with_occasions(units, plan.task_units.occasions)
+    return units
+
+
+def _control_units(units: pd.DataFrame, rung: Rung, spec: ExperimentSpec, *, within: str) -> pd.DataFrame:
+    """A permutation control's units: :func:`permute_targets` drawn with the rung's seed, within the part column its
+    plan decided (``RunSpec.permute_within``). The one draw, fitted on by :func:`run_experiment` and checked by
+    :func:`check_calibration_folds`."""
+    # The rung's seed draws the permutation and is its model's random_state (the fit's seed): one draw varies
+    # both together, which does not bias the null (module docstring, The permutation control).
+    # Whole people move, a varying person's targets key by key: told the kind and the level.
+    return permute_targets(units, seed=rung.seed, within=within, target_kind=spec.task.target_kind,
+                           level=spec.task.level)
+
+
+#: The settings a search may draw that decide a generic rung's own folds: its estimator's ``cv``, alone or with all its
+#: arguments. A rung whose search draws one is checked at its fit only (:func:`check_calibration_folds`), since which
+#: values its trials meet is decided as the search runs. Which estimator it is, no search draws
+#: (:data:`GENERIC_MODELS`).
+_FOLD_SETTINGS: tuple[str, ...] = ("estimator_params", "estimator_params.cv")
+
+
+def _calibration_folds_of(plan: ExperimentPlan, rung: Rung) -> int | None:
+    """How many folds grouped by person ``rung``'s every fit is given (``TableModel.calibration_folds``), where the plan
+    can tell; ``None`` for a rung whose estimator has none, or whose fits :func:`check_calibration_folds` leaves to
+    the fit: one reading a source of ``data.tabular.REQUIRED_KINDS`` (a unit it has no row for is left out of the
+    fit, and the plan reads no such row), or one whose search draws a setting of :data:`_FOLD_SETTINGS`."""
+    entry = registry.MODELS.get(rung.model)
+    if (rung.input_kind != "table" or entry.spec is None or entry.spec.level == "key" or not entry.spec.needs_labels
+            or not registry.MODELS.availability(rung.model)[0]):
+        return None
+    if any(tabular.parse_source(text).kind in tabular.REQUIRED_KINDS for text in rung.sources):
+        return None
+    if rung.search is not None and any(name in _FOLD_SETTINGS for alternative in rung.search["space"]
+                                       for name in alternative):
+        return None
+    base = plan.run_specs[(rung.name, 0)]
+    # The model each of the rung's fits builds when nothing is drawn (fit.fit, fit.fit_final).
+    params = fit_verb.open_count_defaults(rung.model, {k: v for k, v in base.model.items() if k != "key"},
+                                          tuple(rung.params))
+    return registry.MODELS.build(rung.model, **params).calibration_folds()
+
+
+#: Which units a fit reads, as :func:`_table_fits` names them: ``("parts", numbers)``, the units of those outer
+#: parts; ``("sets", names)``, those of those task sets; ``("all", ())``, every unit. Sorted, so a set is named once.
+_FitRows = tuple[str, tuple[t.Any, ...]]
+
+
+def _table_fits(plan: ExperimentPlan, rung: Rung, job: t.Mapping[str, t.Any]) -> list[tuple[str, _FitRows]]:
+    """Every fit a table rung's job may make, as (where, which units it reads, :data:`_FitRows`): its trials' fits,
+    and its refit's or final fit's, as :func:`run_experiment`, ``fit.fit`` and ``fit.fit_final`` choose their rows.
+
+    ``single_split``: ``task_fit``, and ``task_fit`` with ``task_select`` where the rung is refitted. ``nested_cv``:
+    an outer round's fit parts (each inner round's under ``inner: "cv"``) and its refit's (the fit parts, with the
+    select part under ``inner: "holdout"``); the final round's fit of every unit, after the rounds it fits before it
+    (:func:`_final_trial_role`: its inner rounds over every part, or a Bayesian search's trials on the outer rounds'
+    fit parts). A fit reads the same rows whichever trial it is. A refit or final fit is listed even where the run
+    will skip it, because its job chose no model: which job will is known only once its trials are scored."""
+    rnd = plan.rounds[int(job["round"])]
+
+    def parts(numbers: t.Iterable[t.Any]) -> _FitRows:
+        return ("parts", tuple(sorted(numbers, key=str)))
+
+    def named(rows: _FitRows) -> str:
+        return f"part{'s' if len(rows[1]) > 1 else ''} {', '.join(str(n) for n in rows[1])}"
+
+    if rnd.describe:
+        return []
+    if rnd.subsets is not None:
+        fit, select = rnd.subsets["fit"], rnd.subsets["select"]
+        out = [(f"{fit}, where its trials are fitted", ("sets", (fit,)))]
+        if bool(job["refit"]):
+            out.append((f"{fit} with {select}, where it is refitted", ("sets", tuple(sorted((fit, select))))))
+        return out
+    if rnd.outer == FINAL_ROUND:
+        out = []
+        if _final_trial_role(plan.spec, rung) is not None:
+            inner = (job["inner"] if plan.spec.inner == "cv"
+                     else [{"fit": list(r.fit_parts)} for r in plan.rounds if r.outer != FINAL_ROUND])
+            out += [(f"{named(rows)}, where the final round's trials are fitted", rows)
+                    for rows in (parts(r["fit"]) for r in inner)]
+        return out + [("every part, where the final round is fitted", ("all", ()))]
+    fitted = parts(rnd.fit_parts)
+    if job["inner"]:
+        trials = [(f"{named(rows)}, where outer round {rnd.outer}'s inner rounds are fitted", rows)
+                  for rows in (parts(r["fit"]) for r in job["inner"])]
+        refit = fitted
+    else:
+        trials = [(f"{named(fitted)}, where outer round {rnd.outer}'s trials are fitted", fitted)]
+        refit = parts([*rnd.fit_parts, rnd.select_part])
+    return [*trials, (f"{named(refit)}, where outer round {rnd.outer} refits it", refit)]
+
+
+def _fit_rows(units: pd.DataFrame, rows: _FitRows) -> np.ndarray:
+    """Which of ``units`` a fit reads (:data:`_FitRows`), as a mask: built when its check runs, one at a time."""
+    kind, names = rows
+    if kind == "all":
+        return np.ones(len(units), dtype=bool)
+    if kind == "parts":
+        return np.isin(units["outer_fold"].to_numpy(), list(names))
+    task_set = units[task_units.TASK_SET_COLUMN].to_numpy(dtype=object)
+    return np.logical_or.reduce([task_set == name for name in names])
+
+
+def check_calibration_folds(plan: ExperimentPlan, *, overwrite: bool = False, rescore: bool = False,
+                            progress: bool = True) -> None:
+    """Refuse a rung whose own folds cannot divide the people of a fit it may make, before anything is fitted.
+
+    An estimator of ``tabular.models.FOLDS_THAT_FIT`` (``CalibratedClassifierCV``) fits part of itself on folds grouped
+    by person, which ``tabular.models.grouped_calibration_folds`` makes from each fit's rows, refusing rows they cannot
+    divide: fewer people than folds, or a fold whose training or held-out part holds nobody of a class. Met at the
+    fit, that refusal comes after the rungs listed before it are trained and saved, and under ``nested_cv`` after
+    the rung's own earlier rounds. Here the same function is run, before the first round, over the rows of every fit
+    the rung's jobs may make (:func:`_table_fits`), as each fit would read them: :func:`fit_units`, a permutation
+    control's draw of them (:func:`_control_units`), their class indices (``fit.fit_targets``) and each row's
+    person. The folds depend only on how many rows of each class each person has, so a fit refused here would be
+    refused at the fit, for the reason given, named with the rung and the fit. Each set of rows is checked once per
+    fold count and draw, and found only when its check runs (:func:`_fit_rows`), so one set's rows and one control's
+    draw are held at a time.
+
+    A refit or final fit is checked even where the run would skip it because its job chose no model, which is known
+    only once the job's trials are scored; its people are not its trials', so it may be refused where they are not
+    (with ``cv`` 2, people holding (1, 1) and (4, 1) rows of two classes divide, and with a third holding (0, 2) they
+    do not). Where the plan cannot tell, the fit still refuses
+    (:func:`_calibration_folds_of`): a rung reading an embedding set, whose units without a row are left out of its
+    fits, and a rung whose search draws the estimator or its ``cv``. A rescore fits nothing, and a job complete on
+    the root is fitted again only with ``overwrite``, so neither is checked. :func:`run_experiment` does not call
+    it: ``experiments.pipeline.check_before_fitting`` does, for ``experiments.run`` and
+    ``python -m riseup.run.experiment``, ``--dry-run`` included.
+
+    Raises
+    ------
+    ExperimentError
+        A fit whose people the rung's folds cannot divide, naming the rung, the fit and the reason.
+    """
+    from riseup.models.tabular import models as table_models
+
+    spec = plan.spec
+    if (rescore or spec.novelty is not None or spec.protocol not in ("single_split", "nested_cv")
+            or not spec.task.class_names or not presets.get(spec.task.task).fit_reads_labels):
+        return
+    # (rung, where, fold count, draw), keyed by what defines each check: the draw, the fold count and the rows
+    # (_FitRows), in the spec's order. A control's draw changes only the targets, so its rows are the units' own.
+    checks: dict[tuple, tuple[Rung, str, int, tuple | None]] = {}
+    for rung in spec.rungs:
+        n_splits = _calibration_folds_of(plan, rung)
+        if n_splits is None:
+            continue
+        draw = None if rung.permute_targets is None else (rung.seed, plan.run_specs[(rung.name, 0)].permute_within)
+        for _, job in plan.jobs.loc[plan.jobs["rung"] == rung.name].iterrows():
+            if job["state"] == "complete" and not overwrite:
+                continue
+            for where, rows in _table_fits(plan, rung, job):
+                checks.setdefault((draw, n_splits, rows), (rung, where, n_splits, draw))
+    if not checks:
+        return
+    units = fit_units(plan)
+    target = fit_verb.target_column(spec.task.class_names)
+    frame, held = units, None  # one control's draw at a time, as run_experiment holds it
+    for (_, _, rows), (rung, where, n_splits, draw) in tqdm(list(checks.items()), desc="checking calibration folds",
+                                                             disable=not progress, leave=False):
+        if draw != held:
+            frame = None  # the draw held before is let go before the next is drawn
+            frame = units if draw is None else _control_units(units, rung, spec, within=draw[1])
+            held = draw
+        fitted = frame.loc[_fit_rows(units, rows), [target, _PID]]
+        y = fit_verb.fit_targets(fitted, spec.task.class_names, spec.task.positive_class)
+        try:
+            table_models.grouped_calibration_folds(y, fitted[_PID].astype(str).to_numpy(), n_splits)
+        except ValueError as error:
+            _fail(f"rung {rung.name!r} cannot be fitted on {where}: {error}")
+
+
+def array_round_units(plan: ExperimentPlan, rung: str) -> pd.DataFrame:
+    """The units ``rung``'s largest round assembles as arrays, their observation columns: those of every part its
+    rounds read.
+
+    An array round assembles its fit, select and evaluate parts' units at once (``fit``'s array job: under
+    ``single_split`` its three task sets, under ``nested_cv`` every part), and a final round every unit
+    (``fit._fit_final_array``), so the largest of its rounds holds the union of what they read. What
+    ``experiments.pipeline.network_memory`` prices at planning, against the limit the rounds will meet.
+    """
+    units = plan.task_units.units
+    keep = np.zeros(len(units), dtype=bool)
+    for index in plan.jobs.loc[plan.jobs["rung"] == rung, "round"]:
+        rnd = plan.rounds[int(index)]
+        if rnd.outer == FINAL_ROUND:
+            keep[:] = True
+            break
+        if rnd.subsets is not None:
+            keep |= units[task_units.TASK_SET_COLUMN].isin(list(rnd.subsets.values())).to_numpy(dtype=bool)
+        else:
+            parts = [*rnd.fit_parts, rnd.evaluate_part] + ([] if rnd.select_part is None else [rnd.select_part])
+            keep |= units["outer_fold"].isin(parts).to_numpy(dtype=bool)
+    return units.loc[keep, list(task_units.OBSERVATION_COLUMNS)].reset_index(drop=True)
 
 
 def _grid_hash(plan: ExperimentPlan) -> str:
@@ -5499,7 +6391,6 @@ def run_experiment(
     reduce_rows: t.Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     selection_scorer: t.Callable[[t.Sequence[str]], tuple[t.Callable[..., dict], dict]] | None = None,
     round_threshold: t.Callable[..., float] | None = None,
-    memory_limit_bytes: int | None = None,
     rescore: bool = False,
     context_factory: t.Any = None,
     options: ExperimentOptions | None = None,
@@ -5544,11 +6435,6 @@ def run_experiment(
         ``tuned`` policy: ``fit_units`` the round's fit units, ``tune_rows`` the
         tuning fold's unmatched scored rows of the rung (``None`` without a
         tuning fold). Its values form the thresholds table.
-    memory_limit_bytes : int, optional
-        The array rungs' memory ceiling (``data/arrays.price_memory``); ``None``
-        is ``data.memory.MEMORY_LIMIT_BYTES``. A property of the machine: recorded
-        as ``record["memory_limit_bytes"]``, outside every identity, and
-        hashed into no run id.
     rescore : bool
         Fit nothing: a round that is not complete raises ``fit.FitRequired``.
     context_factory : ContextFactory, optional
@@ -5557,9 +6443,17 @@ def run_experiment(
         context, nothing reported.
     options : ExperimentOptions, optional
         The run's options: ``search_hours`` sets every search's deadline
-        (:func:`search_deadline`); ``weights_budget_gib`` was checked at
-        planning; ``wandb`` is read by the context factory. ``None``: the
-        defaults.
+        (:func:`search_deadline`); ``memory_limit_gib`` is the array rungs'
+        memory ceiling (``data/arrays.price_memory``; ``None``:
+        ``data.memory.MEMORY_LIMIT_BYTES``), a property of the machine
+        recorded as ``record["memory_limit_bytes"]``, outside every identity
+        and hashed into no run id; ``weights_budget_gib`` was checked at
+        planning; ``wandb`` is read by the context factory;
+        ``keep_scoring_models`` keeps each job's scoring model
+        (:func:`keeps_scoring`; a complete round holding none fits it again,
+        ``models.fit``'s ``ensure``), the rounds kept claimed by their scoring
+        records once every job is done and listed in the outcome's
+        ``scoring_models``. ``None``: the defaults.
     cluster_mapper : callable, optional
         A clustering task's ``(rows) -> j``, lent by ``riseup.experiments``
         (``analysis.clustering.positive_cluster``): the cluster with the
@@ -5612,12 +6506,9 @@ def run_experiment(
 
     deadline = search_deadline(options)
     spec = plan.spec
-    units = plan.task_units.units.reset_index(drop=True)
-    if plan.task_units.occasions is not None:
-        # The label file groups its sessions into occasions: every unit carries its
-        # occasion from here on, into the fit and tuning units and the scored rows; never
-        # into the units table, its hash, or what a fit predicts.
-        units = task_units.with_occasions(units, plan.task_units.occasions)
+    # The array rungs' ceiling: the options' one memory limit (None: data.memory.MEMORY_LIMIT_BYTES).
+    memory_limit_bytes = None if options is None else options.memory_limit_bytes
+    units = fit_units(plan)
     # What a fit is handed of the units it predicts, and what the inputs are assembled
     # over: the observation columns, never a target.
     observed = list(task_units.OBSERVATION_COLUMNS)
@@ -5705,14 +6596,10 @@ def run_experiment(
     def units_of(rung: Rung, base_spec: runs.RunSpec) -> pd.DataFrame:
         if rung.permute_targets is None:
             return units
-        # The rung's seed draws the permutation and is its model's random_state (the fit's seed): one draw varies
-        # both together, which does not bias the null (module docstring, The permutation control).
         drawn = (rung.seed, base_spec.permute_within)
         if drawn not in permuted_units:
             permuted_units.clear()
-            # Whole people move, a varying person's targets key by key: told the kind and the level.
-            permuted_units[drawn] = permute_targets(units, seed=rung.seed, within=base_spec.permute_within,
-                                                    target_kind=spec.task.target_kind, level=spec.task.level)
+            permuted_units[drawn] = _control_units(units, rung, spec, within=base_spec.permute_within)
         return permuted_units[drawn]
 
     reads_labels = presets.get(spec.task.task).fit_reads_labels
@@ -5772,6 +6659,9 @@ def run_experiment(
     not_chosen: dict[tuple[str, int], str] = {}
     unchosen_rounds: dict[str, list] = {}
     seeds_of: dict[str, list[str]] = {}
+    # --keep-scoring-models: each rung's rounds kept as scoring models, claimed by their scoring records after the loop.
+    keep_scoring = options is not None and options.keep_scoring_models
+    scoring_models: dict[str, list[str]] = {}
     for r in spec.rungs:
         seeds_of.setdefault(r.base, []).append(r.name)
     # nested_cv's final rounds after every outer round of every rung: whether a rung keeps a model reads every seed
@@ -5789,7 +6679,9 @@ def run_experiment(
         rung_readings = {} if rung.permute_targets is not None else readings
         deployable = _keeps_deployable(rung, spec) and (rnd.subsets is not None or rnd.outer == FINAL_ROUND
                                                         or rnd.describe)
-        keep = kept_mod.KeepPlan(deployable=deployable, select=rung.keep_weights, k=rung.top_k, seed=rung.seed)
+        # --keep-scoring-models: the job's scoring model too, where keeps_scoring says the job has one to keep.
+        keep = kept_mod.KeepPlan(deployable=deployable, select=rung.keep_weights, k=rung.top_k, seed=rung.seed,
+                                 scoring=keep_scoring and keeps_scoring(rung, spec, job))
         if rung.input_kind == "table":
             rung_inputs = table_inputs(rung, rnd.outer)
         else:
@@ -5916,6 +6808,7 @@ def run_experiment(
                 memory_limit_bytes=memory_limit_bytes, context=context_factory, tracked=tuple(spec.metrics["report"]),
                 threshold_policy=spec.metrics.get("threshold_policy"), round_threshold=round_threshold,
                 deadline=deadline, keep=keep, own_target=rung.selection, target_kind=spec.task.target_kind,
+                given=tuple(rung.params), unit_aggregation=spec.unit_aggregation,
             )
         except fit_verb.NotChosen as failed:
             # No setting could be scored on this round's selection data: the rung is not chosen here and has no
@@ -5935,6 +6828,9 @@ def run_experiment(
         scoring_rounds.append(outcome.run_id)
         rounds_read.append(dict(outcome.rounds))
         outer_outcomes.setdefault(rung.name, []).append(outcome)
+        if keep.scoring and kept_mod.holds_model(plan.root, outcome.run_id, filesystem=plan.filesystem):
+            # Kept (a rescore fits nothing, so a round without its model stays without it, and is not listed).
+            scoring_models.setdefault(rung.name, []).append(outcome.run_id)
         cluster = None
         if rung.level == "key":
             cluster = _cluster_round(plan, rung, outcome, rnd, scored_fold=scored_fold, rung_units=rung_units,
@@ -6030,6 +6926,10 @@ def run_experiment(
     jobs["state"] = states
     jobs["run_id"] = scoring_rounds
     jobs["rounds"] = rounds_read
+    # The scoring models' claim, before anything else can cut a pool back (the experiment's id is written into it
+    # once it exists: kept.record_scoring).
+    kept_mod.write_scoring_records(plan.root, [r for ids in scoring_models.values() for r in ids],
+                                   filesystem=plan.filesystem)
     for name in rungs_without_a_model(unchosen_rounds, seeds_of):
         # A rung (any seed of it) with no model in some round keeps none: under single_split its first seed's
         # deployable model was kept before a later seed failed; no pointer names it.
@@ -6098,21 +6998,23 @@ def run_experiment(
                 entry["reason"] = not_chosen.get((str(name), int(entry["round"])))
                 entry["failed_at"] = "selection"
         runs_entries[str(name)] = entries
+    identity = identity_fields(plan)
     record = {
-        "spec": spec.raw,
+        "spec": identity["spec"],
         # Where the spec came from, outside the identity (module docstring).
         "spec_source": dict(spec.source),
-        "units": plan.task_units.record(),
-        "matched_units": None if plan.matched_units is None else plan.matched_units.record(),
-        "cohort": plan.cohort,
+        "units": identity["units"],
+        "matched_units": identity["matched_units"],
+        "cohort": identity["cohort"],
         "runs": runs_entries,
         "analyses": ["unmatched"] + list(readings),
         "primary_matched": next(iter(readings), None),
         "trim": trim,
         "rounds": [r.record() for r in plan.rounds],
-        "canonical_build_id": plan.build_id,
+        "canonical_build_id": identity["canonical_build_id"],
+        **plan.unfinished_build(),
         # In the experiment's id (results.OPTIONAL_IDENTITY_FIELDS), with the build: what each rung read.
-        "inputs": _inputs_by_rung(plan),
+        "inputs": identity["inputs"],
         "split_id": plan.split_id,
         "missing_inputs": [] if inputs is None else (
             inputs.missing_by_class(units) if spec.task.target_kind == "classes"
@@ -6169,7 +7071,8 @@ def run_experiment(
         record["not_applicable"] = list(plan.not_applicable)
         record["covariates_source_versions"] = dict(plan.covariates_source_versions)
     return ExperimentOutcome(record=record, rows=rows, thresholds=threshold_table, jobs=jobs, calendar=calendar,
-                             selection=selection, clustering=cluster_info if pooling else None)
+                             selection=selection, clustering=cluster_info if pooling else None,
+                             scoring_models={name: sorted(ids) for name, ids in scoring_models.items()})
 
 
 def _cluster_round(plan: ExperimentPlan, rung: Rung, outcome, rnd: fit_verb.RoundSpec, *, scored_fold: int,

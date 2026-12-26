@@ -18,7 +18,7 @@ task) or the predicted number. So:
 
 A probe over a foundation model's **embeddings** (``embeddings:<run>``) reads
 embedding dimensions, which are not interpretable one by one; explaining one
-is refused by ``models.explanations`` until its global reading (each channel
+is refused by ``models.explain.explanations`` until its global reading (each channel
 permuted through the frozen embedder) is built.
 """
 

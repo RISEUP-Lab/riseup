@@ -17,10 +17,10 @@ What is read, and by what
 - **Axivity ``.cwa``** is read by ``cwa_reader.read_cwa``, this package's own
   reader of the format Open Movement publishes. That module's docstring gives
   the frame it returns and its rules: corrupt blocks dropped and counted
-  (``info["ReadErrors"]``, in the QC record as ``raw_signal_qc.read_errors``),
+  (``info["ReadErrors"]``, in the quality record as ``raw_signal_qc.read_errors``),
   sample times truncated to whole milliseconds, and the temperature by
   Axivity's own conversion (:func:`axivity_temperature_c`;
-  ``info["TemperatureConversion"]`` records it, and the QC record carries it as
+  ``info["TemperatureConversion"]`` records it, and the quality record carries it as
   ``raw_signal_qc.temperature_conversion``).
 - **ActiGraph ``.gt3x`` and GENEActiv ``.bin``** are known formats with no
   reader in this version: no reader under a permissive licence reads them

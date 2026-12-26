@@ -33,15 +33,24 @@ below the sleep detector's minimum day a deployment yields no night and the
 staging step rejects its epochs. And ``min_block_s`` rides on every deployment
 dict for ``adapt()`` to apply per block; it is **required with no default**
 because it decides which samples exist.
+
+A participant the participants file lists under a code whose two bands'
+serial numbers end alike is refused (``ParticipantRefused``) before anything is
+decoded: the index tells a code's bands apart by that suffix only, so which of
+the code's sessions are theirs cannot be told (``sessions.serial_clashes``).
 """
 
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
 from riseup.preprocessing.io import canonical
+from riseup.preprocessing.provenance import ParticipantRefused
+from riseup.preprocessing.tables import participants as participants_table
 
 from . import materialize
 from . import sessions
@@ -58,6 +67,17 @@ from .materialize._constants import IMU_STREAMS as _IMU_STREAMS
 #: any of them can still be named explicitly, since decoding is cheap and a
 #: reader validating the time axis wants the peaks.
 DEFAULT_STREAMS: tuple[str, ...] = ("accelerometer", "temperature", "eda", "bvp")
+
+#: The streams each sensor pipeline decodes: temperature with the
+#: accelerometer, for ``temp_avg``, and with skin conductance, for Kleckner's
+#: rule 3. ``sensors_extraction.extract_epochs`` passes the union for the
+#: sensors asked for as ``streams=``, so a run asking for fewer sensors
+#: decodes fewer streams.
+STREAMS_BY_SENSOR: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "accelerometer": ("accelerometer", "temperature"),
+    "eda": ("eda", "temperature"),
+    "bvp": ("bvp",),
+})
 
 #: Every stream an EmbracePlus Avro file carries.
 KNOWN_STREAMS: tuple[str, ...] = materialize.STREAMS
@@ -93,10 +113,8 @@ def read_index(data_root) -> tuple[pd.DataFrame, pd.DataFrame]:
     manifest = root / materialize.MANIFEST_PATH
     if not manifest.is_file():
         raise FileNotFoundError(
-            f"no segment index under {root / materialize.CACHE_DIR}: EmbracePlus fetch() "
-            "reads the index, never the root's listing. Build it first with "
-            "python -m riseup.run.eplus_materialize --data-root <root> --gap-hours <h> "
-            "--join-tolerance-days <d>"
+            f"no segment index under {root / materialize.CACHE_DIR}: the EmbracePlus recordings are read through "
+            f"the index, never the folder's listing. Build it first with {materialize.index_command()}"
         )
     return materialize.read_deployments(root), materialize.read_segments(root)
 
@@ -223,7 +241,7 @@ def deployment_files(segments: pd.DataFrame, deployment_id: str) -> pd.DataFrame
     """
     rows = segments[segments["deployment_id"] == deployment_id]
     if rows.empty:
-        raise ValueError(f"deployment {deployment_id!r} has no rows in the segment index")
+        raise ValueError(f"session {deployment_id!r} has no rows in the segment index")
     files = rows.drop_duplicates("path")[
         ["path", "file_start_unix_s", "timezone_offset_s", "n_bytes", "device_sn", "code"]
     ]
@@ -489,6 +507,7 @@ def fetch_subject(
     min_session_hours: float = 0.0,
     deployments: pd.DataFrame | None = None,
     segments: pd.DataFrame | None = None,
+    participants: pd.DataFrame | None = None,
     progress: bool = True,
 ) -> list[dict]:
     """Decode every usable deployment of one participant.
@@ -514,6 +533,10 @@ def fetch_subject(
         The index tables, pre-read. **Pass both when processing more than one
         participant** -- the segment index is large, and re-reading it per
         participant is pure overhead.
+    participants : pd.DataFrame, optional
+        The participants file, pre-read (``tables/participants.read_participants``);
+        ``None`` reads it. Its codes say which bands' serial numbers are
+        compared (``sessions.serial_clashes``).
     progress : bool, optional
         Show a progress bar over deployments. Default ``True``.
 
@@ -524,25 +547,41 @@ def fetch_subject(
 
     Raises
     ------
+    riseup.preprocessing.provenance.ParticipantRefused
+        If the participants file lists the participant under a code whose
+        bands' serial numbers end alike (``sessions.refusals_for_serial_clashes``),
+        so that which of the code's sessions are theirs cannot be told; or if
+        two of their usable deployments overlap in time
+        (``sessions.refusals_for_overlaps``: one device per person at a time,
+        the message naming the two). Before anything is decoded.
     ValueError
-        If the participant has no usable deployment, or two of them overlap in
-        time (``sessions.refuse_overlapping_recordings``: one device per person
-        at a time), before anything is decoded.
+        If the participant has no usable deployment, before anything is
+        decoded.
     """
     if deployments is None or segments is None:
         read_deployments, read_segments = read_index(data_root)
         deployments = read_deployments if deployments is None else deployments
         segments = read_segments if segments is None else segments
+    # Whose each band's sessions are cannot be told under a code whose bands' serials end alike: a participant listed
+    # under one is refused whole, which a build records and leaves out, before anything is decoded.
+    if participants is None:
+        participants = participants_table.read_participants(data_root)
+    refused = sessions.refusals_for_serial_clashes(participants, deployments)
+    if str(subject_id) in refused:
+        raise ParticipantRefused(refused[str(subject_id)])
     kept = usable_deployments(data_root, min_session_hours=min_session_hours, deployments=deployments)
     mine = kept[kept["participant_id"].astype(str) == str(subject_id)]
     if mine.empty:
         raise ValueError(
-            f"{subject_id}: no usable deployment (min_session_hours={min_session_hours}); "
-            "only deployments the index reconciled as 'matched' are adapted"
+            f"{subject_id}: no usable session (min_session_hours={min_session_hours}); "
+            "only sessions the index reconciled as 'matched' are adapted"
         )
-    # One device per person at a time, before anything is decoded.
-    sessions.refuse_overlapping_recordings(
+    # One device per person at a time, before anything is decoded: two recordings of one person that overlap refuse
+    # that participant, which a build records and leaves out.
+    overlapping = sessions.refusals_for_overlaps(
         deployments, mine[["participant_id", "deployment_id"]].rename(columns={"deployment_id": "session_id"}))
+    if str(subject_id) in overlapping:
+        raise ParticipantRefused(overlapping[str(subject_id)])
     acronym = canonical.dataset_acronym(data_root)
     fetched = []
     for row in tqdm(
@@ -565,6 +604,7 @@ __all__ = [
     "ADAPTABLE_STATE",
     "DEFAULT_STREAMS",
     "KNOWN_STREAMS",
+    "STREAMS_BY_SENSOR",
     "deployment_files",
     "deployment_report",
     "deployments_for",

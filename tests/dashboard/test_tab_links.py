@@ -14,6 +14,7 @@ from riseup.dashboard import navigation
 from riseup.dashboard.tabs import models_launch
 from riseup.run import _entry
 from riseup.viz.views import machine as machine_view
+from riseup.viz.views import model as model_view
 from tests.dashboard import _journey as j
 
 
@@ -43,13 +44,22 @@ def _strip_titles(app) -> list[str]:
     return [t.label for t in app.tabs]
 
 
-def test_the_titles_are_the_strips():
-    assert _strip_titles(j.run(None, "Home")) == list(navigation.TAB_TITLES)
+@pytest.mark.parametrize("switch", [None, "1"])
+def test_the_titles_are_the_strips(monkeypatch, switch):
+    """Every tab but Explain, which is drawn, in its place, only where the switch asks for it."""
+    if switch is not None:
+        monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, switch)
+    assert _strip_titles(j.run(None, "Home")) == list(navigation.shown_titles())
+    assert navigation.shown_titles() == tuple(
+        title for title in navigation.TAB_TITLES if title != navigation.EXPLAIN or switch == "1")
 
 
-def test_a_title_that_is_no_tab_is_refused():
+def test_a_title_that_is_no_tab_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="not one of the tabs"):
         navigation.go_to("Modles", where="here")
+    # Explain's too where the strip does not show it: a button to it would quietly open Home.
+    with pytest.raises(ValueError, match="'Explain' is not one of the tabs"):
+        navigation.go_to(navigation.EXPLAIN, where="here")
 
 
 @pytest.mark.parametrize("tab", ["Preprocess", "Explore", "Study design", "Models", "Results"])

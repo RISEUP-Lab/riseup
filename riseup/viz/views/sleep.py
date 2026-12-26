@@ -31,7 +31,7 @@ accelerometer path's sleep windows all fall inside it, by construction of the
 detector's day window. A vendor night can end after the next noon, so the axis
 extends to the latest wake rather than clipping a night.
 
-**Flag wording takes its numbers from the recording's QC record**
+**Flag wording takes its numbers from the participant's quality record**
 (``sleep_nights.bounds``), never from code: the bounds a night was checked
 against are recorded once per recording, and a record that carries none (the
 AoU record) gets wording with no number rather than a guessed one. A code this
@@ -83,7 +83,8 @@ def _range(bounds: _Bounds, key: str, unit: str) -> str | None:
 
 
 #: Each night QC code in words, given the recording's recorded bounds (which
-#: may be empty). Checked against ``sleep_episodes.NIGHT_QC_FLAGS`` and the
+#: may be empty). Checked against ``sleep_episodes.NIGHT_QC_FLAGS``, the retired
+#: codes older tables hold (``sleep_episodes.RETIRED_NIGHT_QC_FLAGS``) and the
 #: canonical ``schema.MULTI_LOG_FLAG`` by a test, so a new code cannot reach a
 #: reader unexplained.
 FLAG_WORDS: dict[str, t.Callable[[_Bounds], str]] = {
@@ -113,6 +114,15 @@ FLAG_WORDS: dict[str, t.Callable[[_Bounds], str]] = {
         if b.get("min_night_coverage_fraction") is not None
         else "device worn for too little of the sleep window"
     ),
+    sleep_episodes.FLAG_TOO_FEW_VALID_HOURS: lambda b: (
+        f"under {float(b['min_night_valid_hours']):g} valid hours in the night's noon-to-noon day"
+        if b.get("min_night_valid_hours") is not None
+        else "too few valid hours in the night's noon-to-noon day"
+    ),
+    sleep_episodes.FLAG_SLEEP_AT_RECORDING_EDGE: lambda b: (
+        "sleep runs up to the start or the end of the recording"
+    ),
+    # Written by earlier versions only; tables built by them still hold it.
     sleep_episodes.FLAG_TRUNCATED_DAY_WINDOW: lambda b: "cut off at the edge of the recording",
     schema.MULTI_LOG_FLAG: lambda b: "the device logged this night twice; the longer log is kept",
 }
@@ -327,7 +337,7 @@ def sleep_view(rec: recording_view.Recording, *, bounds: _Bounds | None) -> Slee
     ----------
     rec : Recording
     bounds : mapping or None
-        The night-check bounds from the recording's QC record
+        The night-check bounds from the participant's quality record
         (:func:`riseup.viz.views.qc_record.night_bounds`). Required keyword:
         ``None`` where the record carries none, so wording carries no number.
     """
@@ -350,7 +360,7 @@ def sleep_view(rec: recording_view.Recording, *, bounds: _Bounds | None) -> Slee
     sessions = dict(zip(day_dates[::-1], day_sessions[::-1]))
     no_sleep = {
         d for d in recorded
-        if d + pd.Timedelta(days=1) in recorded and d not in by_date
+        if d + pd.Timedelta(1, "D") in recorded and d not in by_date
     }
     # Every recorded day has a row, as on the actigram, so the gaps between
     # rows are the actigram's gaps.
@@ -370,7 +380,7 @@ def sleep_view(rec: recording_view.Recording, *, bounds: _Bounds | None) -> Slee
             missing = (day - previous).days - 1
             if missing > 0:
                 rows.append(actigram_view.gap_row(
-                    previous + pd.Timedelta(days=1), missing,
+                    previous + pd.Timedelta(1, "D"), missing,
                     regime=rec.deployment_regime,
                     crosses_sessions=session_of(previous) != session_of(day),
                 ))
@@ -395,8 +405,8 @@ def sleep_view(rec: recording_view.Recording, *, bounds: _Bounds | None) -> Slee
 
     start_h, end_h = 0.0, 24.0
     if len(nights) and {"sleep_onset", "wake_time"} <= set(nights.columns):
-        noon = nights["night_date"] + pd.Timedelta(hours=12)
-        hour = pd.Timedelta(hours=1)
+        noon = nights["night_date"] + pd.Timedelta(12, "h")
+        hour = pd.Timedelta(1, "h")
         onsets = ((nights["sleep_onset"] - noon) / hour).dropna()
         wakes = ((nights["wake_time"] - noon) / hour).dropna()
         if len(onsets):
@@ -584,6 +594,13 @@ def bounds_words(bounds: _Bounds | None) -> list[str]:
             f"A night where the device was worn for under "
             f"{float(b['min_night_coverage_fraction']) * 100:g} % of the sleep window is flagged."
         )
+    if b.get("min_night_valid_hours") is not None:
+        out.append(
+            f"A night whose noon-to-noon day holds under {float(b['min_night_valid_hours']):g} valid hours "
+            "(recorded, with the device worn) is flagged."
+        )
+        # Not a bound with a number, so said wherever the one above was applied: the two run together.
+        out.append("A night whose sleep runs up to the start or the end of the recording is flagged.")
     if (r := _range(b, "sleep_efficiency_bounds", "%")) is not None:
         out.append(f"A sleep efficiency outside {r} is flagged.")
     return out

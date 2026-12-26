@@ -81,6 +81,7 @@ from riseup.models.train.meters import Scalar
 from riseup.preprocessing.io import paths
 
 __all__ = [
+    "EventFile",
     "HISTORY_COLUMNS",
     "HISTORY_DTYPES",
     "RecordingContext",
@@ -200,9 +201,9 @@ class RecordingContext:
             self._scratch = Path(tempfile.mkdtemp(prefix="riseup-round-"))
         return self._scratch
 
-    def _tensorboard(self) -> _EventFile:
+    def _tensorboard(self) -> EventFile:
         if self._events is None:
-            self._events = _EventFile(self._local() / runs.TENSORBOARD_DIRNAME)
+            self._events = EventFile(self._local() / runs.TENSORBOARD_DIRNAME)
         return self._events
 
     def _wandb_sink(self) -> wandb_sink.WandbSink:
@@ -343,7 +344,7 @@ class RecordingContext:
             paths.write_bytes(paths.join(self.directory, *relative), file.read_bytes(), self.filesystem)
 
 
-class _EventFile:
+class EventFile:
     """One TensorBoard event file: TensorBoard's own record framing (``RecordWriter``) on one buffered file.
 
     TensorBoard's ``EventFileWriter`` reaches the disk through its filesystem
@@ -351,7 +352,8 @@ class _EventFile:
     measured): an array round's history of a few thousand rows then cost more
     than its fit. Here the framing and checksums are TensorBoard's, the file is
     opened once, and the name is the run store's (``runs.event_file_name``: TensorBoard's pattern with
-    ``runs.NEUTRAL_HOST`` for the host, so no machine is named on disk).
+    ``runs.NEUTRAL_HOST`` for the host, so no machine is named on disk). The one writer of event files under
+    ``runs/``: a round's (:class:`RecordingContext`) and a pre-training run's (``logging/local.LocalLogger``).
     """
 
     def __init__(self, directory: Path) -> None:

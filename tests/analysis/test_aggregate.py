@@ -43,6 +43,31 @@ def test_majority_vote_is_the_share_of_rows_at_or_above_the_threshold():
     assert people.set_index("participant_id").loc["a", "value"] == 0.5
 
 
+def test_the_votes_models_and_viz_name_are_the_aggregators_deciding_at_a_threshold():
+    """``models`` and ``viz`` import nothing from ``analysis``, so each says the votes again: the scoring key and a
+    network's select round hold the aggregation under these (``runs.VOTE_AGGREGATIONS``), and the Results tab says a
+    vote's cut-off and leaves its calibration curve undrawn (``results.VOTE_AGGREGATIONS``)."""
+    from riseup.models.io import runs
+    from riseup.viz.views import results as results_view
+
+    deciding = {name for name, found in aggregate.AGGREGATORS.items() if found.needs_threshold}
+    assert set(runs.VOTE_AGGREGATIONS) == deciding == set(results_view.VOTE_AGGREGATIONS)
+
+
+def test_equal_votes_are_one_share_whatever_the_order_of_the_rows():
+    """One vote of three is 1/3 for every person, whichever row voted: AUROC then ties the two people. The offset
+    mean (``first + mean(x - first)``) would give 1 - 2/3 for ``a``, a different float from 1/3, ranking them by
+    the order of their rows."""
+    rows = scored_rows([
+        *({"fold": 0, "participant_id": "a", "target": "case", "value": v} for v in (0.9, 0.1, 0.1)),
+        *({"fold": 0, "participant_id": "b", "target": "control", "value": v} for v in (0.1, 0.1, 0.9)),
+        *({"fold": 0, "participant_id": "c", "target": "control", "value": v} for v in (0.1, 0.9, 0.9)),
+    ])
+    shares = aggregate.aggregate(rows, level="participant", method="majority_vote", threshold=0.5)
+    shares = shares.set_index("participant_id")["value"]
+    assert shares["a"] == shares["b"] == 1 / 3 and shares["c"] == 2 / 3
+
+
 def test_majority_vote_is_refused_without_a_threshold():
     with pytest.raises(schema.SchemaError, match="needs a threshold"):
         aggregate.aggregate(_two_people(), level="participant", method="majority_vote")

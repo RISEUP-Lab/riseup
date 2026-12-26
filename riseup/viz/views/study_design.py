@@ -104,6 +104,9 @@ __all__ = [
     "NEEDS_DECISION",
     "NO_FEATURE_SET_WORDS",
     "NO_SET_MATCHES_WORDS",
+    "REFUSED_SET_STEPS",
+    "REFUSED_SET_WORDS",
+    "SIGNALS_READ_WORDS",
     "SEGMENTATION_INTRO",
     "SEGMENTATION_LINK",
     "SEGMENTATION_PAGE",
@@ -117,6 +120,7 @@ __all__ = [
     "ANALYSIS_ONE_CHOICE_WORDS",
     "AnalysisChoice",
     "AnalysisGroup",
+    "BLOCKS_AFTER",
     "BLOCKS_WORDS",
     "CLUSTER_WORDS",
     "CLUSTER_EVERYONE",
@@ -206,6 +210,8 @@ __all__ = [
     "ways_out",
     "feature_set_match_words",
     "feature_set_option",
+    "refused_mark",
+    "refused_set_words",
     "opened_feature_set",
     "fixed_field_words",
     "sketch_caption",
@@ -290,7 +296,7 @@ class AnalysisChoice:
     unlabelled : bool
         Whether it runs here with no label file (a clustering of everyone), unvalidated.
     docs : str or None
-        The docs page introducing it.
+        The docs page introducing it; ``None`` where the documentation has none.
     command_line : bool
         Whether it runs from a terminal today (a :data:`PLANNED` analysis; the page says
         :data:`COMMAND_LINE_WORDS` of it).
@@ -991,6 +997,9 @@ HOW_RESULTS_LABEL: str = "How results are made"
 UNITS_WORDS: dict[str, str] = {
     "mean_probability": ("A model gives each window a probability for each group, and a result is the mean of its "
                          "windows' probabilities."),
+    "majority_vote": ("A model gives each window a probability, and each window at or above a cut-off the experiment "
+                      "states votes for the group a high score points to; a result is that group when at least half "
+                      "its windows vote for it."),
     "mean_value": "A model gives each window a number, and a result is the mean of its windows' numbers.",
 }
 
@@ -1005,8 +1014,9 @@ CLUSTER_WORDS: dict[str, str] = {
 }
 
 #: How a sequence model's stretches make a result, by ``level_aggregation.blocks``: said for categories only (there
-#: is no sequence model of numbers, and a clustering reads features). The term is introduced where it is used, since
-#: the reader meets sequence models only on the Models tab.
+#: is no sequence model of numbers, and a clustering reads features), after a mean of probabilities or a vote
+#: (:data:`BLOCKS_AFTER`). The term is introduced where it is used, since the reader meets sequence models only on
+#: the Models tab.
 BLOCKS_WORDS: dict[str, str] = {
     "length_weighted": ("A model that reads windows in order (a sequence model, one of the choices on the Models "
                         "tab) scores each unbroken stretch of recording; a result combines its stretches, a longer "
@@ -1014,6 +1024,12 @@ BLOCKS_WORDS: dict[str, str] = {
     "mean": ("A model that reads windows in order (a sequence model, one of the choices on the Models tab) scores "
              "each unbroken stretch of recording; a result combines its stretches, each stretch counting once."),
 }
+
+#: The aggregators of categories :data:`BLOCKS_WORDS` follows. Under each, a stretch's score reaches the result
+#: through its windows (``models.experiment.scored_rows_for_round``): ``length_weighted`` gives every window its
+#: stretch's score, so a longer stretch counts for more in the mean and casts more votes; ``mean`` keeps one row per
+#: stretch, so each stretch counts once.
+BLOCKS_AFTER: tuple[str, ...] = ("mean_probability", "majority_vote")
 
 #: How each person counts in fitting, by the experiment's ``weighting`` (``models.fit.WEIGHTINGS``); ``none`` (a
 #: clustering) is not said.
@@ -1033,7 +1049,7 @@ def _results_lines(fixed: t.Mapping[str, t.Any], *, levels: t.Sequence[str]) -> 
                                                        "session" if offered == {"session"} else "participant"]))
     elif units in UNITS_WORDS:
         out.append(("level_aggregation", UNITS_WORDS[units]))
-    if units == "mean_probability" and aggregation.get("blocks") in BLOCKS_WORDS:
+    if units in BLOCKS_AFTER and aggregation.get("blocks") in BLOCKS_WORDS:
         out.append(("level_aggregation", BLOCKS_WORDS[aggregation["blocks"]]))
     if fixed.get("weighting") in WEIGHTING_WORDS:
         out.append(("weighting", WEIGHTING_WORDS[fixed["weighting"]]))
@@ -1113,8 +1129,8 @@ FEATURE_SET_EXPLAINED: str = (
     "to compute, circadian ones above all, so Preprocess ▸ Features computes them once for a given set of windows "
     "and stores them as a feature set. A model can read a feature set only if the study uses that set's windows.")
 
-#: The methods page ③ links to, and the link's words.
-SEGMENTATION_PAGE: str = "preprocessing/user-guide/methods/segmentation-and-windowing.md"
+#: The docs section ③ links to, how windows are cut and where they may not lie, and the link's words.
+SEGMENTATION_PAGE: str = "user-guide/features.md#windows"
 SEGMENTATION_LINK: str = "Segmentation and windowing"
 
 #: Where the window settings come from: a feature set's, or set by hand. Neither is chosen for the reader.
@@ -1140,10 +1156,27 @@ FEATURE_SET_INCOMPLETE_WORDS: str = ("This feature set does not record all of it
 #: The placeholder of a setting still to choose.
 NEEDS_DECISION: str = "needs your decision"
 
+#: What models can read over windows no feature set they can read has.
+SIGNALS_READ_WORDS: str = ("Models can read the signals and a few inputs computed on the fly (sleep summaries, "
+                           "demographics)")
+
 #: Said of windows set by hand that no complete feature set has.
-NO_SET_MATCHES_WORDS: str = ("No feature set has these windows. Models can read the signals and a few inputs "
-                             "computed on the fly (sleep summaries, demographics), unless you make a feature set "
+NO_SET_MATCHES_WORDS: str = (f"No feature set has these windows. {SIGNALS_READ_WORDS}, unless you make a feature set "
                              "with these windows in Preprocess ▸ Features.")
+
+#: Why models can't read a complete feature set whose windows suit the study, by the library's reason
+#: (``compose.REFUSED_EARLIER_BUILD`` and ``compose.REFUSED_UNUSABLE_SIGNAL``, said again because ``viz`` may not
+#: import ``riseup.experiments``; a test holds the keys to them). Such a set is still listed, marked with these
+#: words, and refused once chosen, so a choice already made never vanishes without a word.
+REFUSED_SET_WORDS: dict[str, str] = {
+    "earlier_build": "it was computed from an earlier build of the tables",
+    "unusable_signal": "its signal is marked as unusable in this dataset's description file",
+}
+#: What to do about a feature set models can't read, by the same reasons.
+REFUSED_SET_STEPS: dict[str, str] = {
+    "earlier_build": "Compute it again from the current tables in Preprocess ▸ Features, or choose another.",
+    "unusable_signal": "Choose a feature set of another signal.",
+}
 
 #: The window settings of a task's ``unit``, in its order (``compose.task_dict``).
 UNIT_KEYS: tuple[str, ...] = ("epoch_length_s", "length", "step_size", "max_gap_days")
@@ -1172,21 +1205,40 @@ def opened_feature_set(matching: t.Sequence[str], read: t.Sequence[str]) -> str 
     return next((slug for slug in read if slug in found), found[0] if found else None)
 
 
-def feature_set_option(slug: str, label: str) -> str:
+def feature_set_option(slug: str, label: str, *, refused: str | None = None) -> str:
     """A feature set as the picker lists it: its name, then its settings in words
-    (``viz.views.features.set_label``). **Pure.**"""
-    return f"{slug}: {label}"
+    (``viz.views.features.set_label``), and, for a set models can't read (``refused``, the library's reason,
+    :data:`REFUSED_SET_WORDS`), why. **Pure.**"""
+    option = f"{slug}: {label}"
+    return option if refused is None else f"{option} {refused_mark(refused)}"
 
 
-def feature_set_match_words(matching: t.Sequence[str]) -> str:
-    """What windows set by hand mean for the feature sets, given those that have them
-    (``compose.feature_sets``: every window setting matched). **Pure.**"""
+def refused_mark(refused: str) -> str:
+    """What follows a feature set in a picker when models can't read it (``refused``, the library's reason,
+    :data:`REFUSED_SET_WORDS`). **Pure.**"""
+    return f"(can't be used: {REFUSED_SET_WORDS[refused]})"
+
+
+def refused_set_words(refused: str) -> str:
+    """Said once a feature set models can't read is chosen: why (``refused``, the library's reason,
+    :data:`REFUSED_SET_WORDS`), and what to do instead (:data:`REFUSED_SET_STEPS`). **Pure.**"""
+    return f"Models can't read this feature set: {REFUSED_SET_WORDS[refused]}. {REFUSED_SET_STEPS[refused]}"
+
+
+def feature_set_match_words(matching: t.Sequence[str], refused: t.Mapping[str, str] | None = None) -> str:
+    """What windows set by hand mean for the feature sets, given those that have them and models can read
+    (``compose.feature_sets``: every window setting matched), and those that have them but models can't read
+    (``refused``, each with the library's reason: ``compose.refused_feature_sets``). **Pure.**"""
     names = [f"`{name}`" for name in matching]
+    marked = [f"The feature set `{slug}` has these windows{' too' if names else ''}, but models can't read it: "
+              f"{REFUSED_SET_WORDS[why]}." for slug, why in (refused or {}).items()]
     if not names:
-        return NO_SET_MATCHES_WORDS
+        return " ".join([*marked, f"{SIGNALS_READ_WORDS}."]) if marked else NO_SET_MATCHES_WORDS
     if len(names) == 1:
-        return f"The feature set {names[0]} has these windows: models can read it."
-    return f"The feature sets {_and(names)} have these windows: models can read them."
+        said = f"The feature set {names[0]} has these windows: models can read it."
+    else:
+        said = f"The feature sets {_and(names)} have these windows: models can read them."
+    return " ".join([said, *marked])
 
 
 def windows_facts(unit: t.Mapping[str, int], fit_words: str | None, *, n_without: int = 0) -> str:
@@ -1220,7 +1272,7 @@ def sketch_caption(*, length: int, step_size: int, max_gap_days: int, yours: boo
 # --- people with more than one label: the check at the end of the page ----------------------------------
 
 #: The docs section saying how a label file is made and supplied: the way out of a curated label file.
-CURATED_LABELS_PAGE: str = model_view.LABEL_FILES_PAGE
+CURATED_LABELS_PAGE: str = "user-guide/tables/outcome-tables.md#making-a-label-file"
 
 #: The words of the link to :data:`CURATED_LABELS_PAGE`, after the way out of a curated label file.
 CURATED_LABELS_LINK: str = "How a label file is made and supplied"

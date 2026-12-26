@@ -1026,7 +1026,7 @@ def test_a_session_row_with_an_empty_state_is_refused():
 
 def test_a_session_labelled_twice_is_refused():
     rows = session_file([("P", "dep-a", "low"), ("P", "dep-a", "high")])
-    with pytest.raises(schema.SchemaError, match=r"\['participant_id', 'session_id'\] must be unique"):
+    with pytest.raises(schema.SchemaError, match=r"key \(participant_id, session_id\) must be unique"):
         labeling.assert_label_file(rows)
 
 

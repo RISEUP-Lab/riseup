@@ -537,14 +537,15 @@ def test_an_overwrite_crashing_between_the_marker_and_the_coalesce_reads_the_new
 
 
 def test_a_sharded_write_without_overwrite_leaves_a_finished_single_file_alone(tmp_path):
-    """Without ``overwrite`` a table that exists, in either form, is left untouched and its path returned:
+    """Without ``overwrite`` a table that exists, in either form, refuses the write and is left untouched:
     marking a directory removes a single file only in an ``overwrite`` rebuild."""
     previous = _cohort(PIDS)
     root = _store(tmp_path)
     canonical.write_canonical_tables(previous, root)
     single = canonical.canonical_path(root, "epochs", epoch_length_s=60)
-    written = canonical.write_canonical_tables(_a_rebuild_of(previous), root, persons_per_shard=2)
-    assert single.exists() and written["epochs"] == single
+    with pytest.raises(FileExistsError, match="already holds"):
+        canonical.write_canonical_tables(_a_rebuild_of(previous), root, persons_per_shard=2)
+    assert single.exists()
     assert not canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60).exists()
     read = canonical.read_canonical_tables(root, tables=["epochs"], epoch_length_s=60, progress=False)["epochs"]
     pd.testing.assert_frame_equal(read, previous["epochs"])
@@ -672,7 +673,7 @@ def test_a_shard_rebuild_under_overwrite_reads_partial_until_it_is_finalized(tmp
     _finalize(root, plan, filesystem)
     assert set(_states(root, filesystem).values()) == {canonical.STATE_COMPLETE}
 
-    canonical.start_build(root, command="test", overwrite=True, filesystem=filesystem)
+    build_id = canonical.start_build(root, command="test", overwrite=True, filesystem=filesystem)
     rebuilt = _a_rebuild_of(previous)
     _write_shard(root, rebuilt, plan, 0, filesystem, overwrite=True, sync_cache=set())
     # The kill: shard 1 is never rewritten.
@@ -683,6 +684,10 @@ def test_a_shard_rebuild_under_overwrite_reads_partial_until_it_is_finalized(tmp
             filesystem=filesystem, progress=False,
         )
     assert canonical.read_build_record(root, filesystem=filesystem)["complete"] is False
+    # The resume keeps the build's id and records itself, on a bucket as on a local disk.
+    assert canonical.start_build(root, command="test", overwrite=False, filesystem=filesystem) == build_id
+    resumed = canonical.read_build_record(root, filesystem=filesystem)
+    assert [entry["commit"] for entry in resumed[canonical.RESUMED]] == [None] and resumed["build_id"] == build_id
 
     _write_shard(root, rebuilt, plan, 1, filesystem, overwrite=True, sync_cache=set())
     _finalize(root, plan, filesystem)
@@ -948,7 +953,7 @@ def test_coalesced_store_is_byte_identical_to_a_whole_cohort_write(tmp_path):
 
 def test_coalescing_removes_the_shard_directory(tmp_path):
     """Otherwise the store would carry both representations for ever, and
-    `store_is_partial` would read a finished store as an interrupted one."""
+    `canonical.shards_present` would read a finished store as an interrupted one."""
     tables = _cohort(PIDS)
     plan = canonical.plan_shards(tables["epochs"]["participant_id"], persons_per_shard=2)
     root = _store(tmp_path)

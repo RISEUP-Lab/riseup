@@ -3,8 +3,8 @@
 One module per method, each **pure**: it takes a fitted model and its inputs
 (a frame of columns, or ``data.arrays.ArrayInputs``) and returns frames; it
 reads and writes nothing. Which kept model, on whom, and the run that holds the
-answers are ``models.explanations``' (beside ``models.apply``); the tables'
-contract is :mod:`.tables`.
+answers are :mod:`.explanations`' (which reads a kept model as ``models.apply``
+does); the tables' contract is :mod:`.tables`.
 
 - :mod:`.permutation` -- every model: the loss of score when an input, or a
   group of inputs (a feature family, an array channel), is shuffled across
@@ -12,7 +12,13 @@ contract is :mod:`.tables`.
 - :mod:`.trees` -- the tree models: SHAP's ``TreeExplainer``;
 - :mod:`.linear` -- the linear models: coefficients on the standardised
   inputs, and coefficient times standardised value per unit;
-- :mod:`.gradients` -- the array networks: Captum's integrated gradients.
+- :mod:`.gradients` -- the array networks: Captum's integrated gradients;
+- :mod:`.effects` -- the table models: which way an input moves the
+  prediction (accumulated local effects, with their spread, and centred ICE
+  lines through scikit-learn's ``partial_dependence``);
+- :mod:`.occlusion` -- the unit-level array networks: the output lost when a
+  channel, an hour of the day or a day of the window is marked missing
+  (Captum's ``FeatureAblation``).
 
 SHAP and Captum are the optional extra ``riseup[explain]``, imported inside the
 functions that need them (:func:`require`): a missing extra is a refusal naming

@@ -18,6 +18,8 @@ from __future__ import annotations
 import streamlit as st
 
 from riseup.dashboard import style
+from riseup.viz import docs
+from riseup.viz.views import model as model_view
 
 #: Why this exists. The argument is clinical before it is technical: the signal
 #: is there and it arrives early, and what stands between it and a researcher is
@@ -66,13 +68,22 @@ do with it now, and what to add to unlock the rest. No data at hand? The
 **Dataset** tab can make a practice dataset of invented people.
 """
 
-#: Where a reader finds a short guide to every tab: a file in the repository, so
-#: named in words rather than linked (the documentation site is not published).
+#: Where a reader finds a short guide to every tab, for a build with no documentation
+#: site to link to: a file in the repository, named in words (:func:`guide_line`).
 GUIDE_LINE: str = "A short guide to every tab: `GUIDE.md`, in the RISE UP repository."
+
+
+def guide_line() -> str:
+    """The sentence sending a reader to the guide to every tab: a link to it on the documentation site."""
+    link = docs.markdown_link(docs.GUIDE_PAGE, "the dashboard guide")
+    return f"A short guide to every tab: {link}, in the RISE UP documentation." if link else GUIDE_LINE
+
 
 #: Where we are. Kept to a few sentences, told through devices and what the
 #: canonical tables lead to, never through cohorts: a page that lists counts or
-#: datasets is a page that is wrong a week later.
+#: datasets is a page that is wrong a week later. ``{explained}`` is
+#: :data:`EXPLAINED` where the app shows the Explain tab, and nothing where it does
+#: not (:func:`progress`).
 PROGRESS: str = """
 Today RISE UP reads raw recordings from Axivity, Empatica E4 and Empatica
 EmbracePlus devices, and takes any other dataset once it is brought to the
@@ -84,12 +95,16 @@ classical machine learning on those measures
 (logistic and ridge regression, random forests, gradient-boosted trees), neural
 networks that read the recording itself, and frozen foundation models for time
 series. Permutation controls train a model again on shuffled labels to check the
-experiment itself, and a chosen model can be explained with permutation
-importance, SHAP, its linear terms or integrated gradients from a terminal; the
-dashboard does not show explanations yet. It runs a classification, regression or
+experiment itself{explained}. It runs a classification, regression or
 clustering study from the Dataset tab to the reading of its results; a bespoke
 pre-trained model is planned.
 """
+
+#: What :data:`PROGRESS` adds where the app shows the Explain tab.
+EXPLAINED: str = """, and a chosen model can be explained with permutation
+importance, SHAP, feature effects, its linear terms, integrated gradients or
+occlusion, read on the people the experiment held out, on the Explain tab (new,
+and marked experimental) or from a terminal"""
 
 #: What this is not. Reviewed wording: research and clinical *practice* are
 #: different things, and the notice draws the line at decisions about a person's
@@ -108,6 +123,11 @@ listens on that machine only, and sends none of your data anywhere.
 """
 
 
+def progress() -> str:
+    """The progress note, naming the Explain tab only where the app shows it (``viz.views.model.explain_shown``)."""
+    return PROGRESS.format(explained=EXPLAINED if model_view.explain_shown() else "")
+
+
 def render() -> None:
     """Draw the page."""
     st.markdown(f'<p class="riseup-banner">{style.BANNER}</p>', unsafe_allow_html=True)
@@ -120,10 +140,10 @@ def render() -> None:
         _paragraph(copy)
 
     st.subheader("Getting started")
-    style.prose(GETTING_STARTED + "\n\n" + GUIDE_LINE)
+    style.prose(GETTING_STARTED + "\n\n" + guide_line())
 
     st.subheader("Progress")
-    _paragraph(PROGRESS)
+    _paragraph(progress())
 
     st.subheader("Regulatory notice")
     st.warning(REGULATORY_NOTICE, icon="⚠️")

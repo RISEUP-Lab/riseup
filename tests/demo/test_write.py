@@ -15,6 +15,7 @@ from riseup.demo.root import DemoRoot
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import canonical, run_marker
 from riseup.preprocessing.tables import participants as participants_table
+from tests._requires import symlink_or_skip
 
 
 @pytest.fixture(scope="module")
@@ -41,8 +42,12 @@ def test_is_empty(tmp_path):
     (tmp_path / "notes.txt").write_text("mine", encoding="utf-8", newline="\n")
     assert not write.is_empty(tmp_path)
     assert not write.is_empty(tmp_path / "notes.txt")  # a file is not an empty folder
-    (tmp_path / "link").symlink_to(tmp_path / "nowhere")
-    assert not write.is_empty(tmp_path / "link")  # a link to nothing: no folder can be made there
+
+
+def test_a_link_to_nothing_is_not_an_empty_folder(tmp_path):
+    """No folder can be made where a link points at nothing."""
+    symlink_or_skip(tmp_path / "link", tmp_path / "nowhere")
+    assert not write.is_empty(tmp_path / "link")
 
 
 def test_a_folder_holding_one_file_is_refused(demo, tmp_path):

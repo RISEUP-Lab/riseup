@@ -75,7 +75,7 @@ def _both_resolutions(monkeypatch, epochs):
     monkeypatch.setattr(sensors_extraction.features_sleep, "aggregate_sleep_episodes", lambda *a: None)
     with pytest.warns(UserWarning, match="dropping a populated 'mad'"):
         out = sensors_extraction.extract_canonical_tables(
-            "root", "sub-001", participant_id="sub-001", dataset="axivity", signal_column="enmo",
+            "root", "sub-001", participant_id="sub-001", dataset="axivity",
             min_wear_fraction_per_hour=0.5, min_valid_hours_per_day=16, aggregate_to=3600,
         )
     return out["epochs"], out["epochs_aggregated"]
@@ -132,8 +132,8 @@ def test_a_day_of_partly_worn_hours_can_be_valid_at_3600s_only(monkeypatch):
     worn[day] = ~((hod[day] < 4) | (minute[day] >= 45))
     epochs["wear_flag"] = pd.array(worn, dtype="boolean")
     fine, coarse = _both_resolutions(monkeypatch, epochs)
-    fine_day = daily_table.build_daily_table(fine, signal_column="enmo").set_index("date")
-    coarse_day = daily_table.build_daily_table(coarse, signal_column="enmo").set_index("date")
+    fine_day = daily_table.build_daily_table(fine).set_index("date")
+    coarse_day = daily_table.build_daily_table(coarse).set_index("date")
     target = pd.Timestamp("2026-03-03")
     assert fine_day.loc[target, "wear_minutes"] == 20 * 45
     assert coarse_day.loc[target, "wear_minutes"] == 20 * 60

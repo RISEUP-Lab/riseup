@@ -4,6 +4,9 @@ Pure fixtures throughout except the last test, which checks the table against
 real Axivity pipeline output on the ICL root.
 """
 
+import decimal
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -56,19 +59,19 @@ def _epochs(
 
 
 def test_build_daily_table_passes_the_conformance_gate():
-    table = daily_table.build_daily_table(_epochs(3), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(3))
     schema.assert_canonical_daily(table)
     assert list(table.columns) == schema.DAILY_COLUMNS
 
 
 def test_one_row_per_complete_calendar_day():
-    table = daily_table.build_daily_table(_epochs(5), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(5))
     assert len(table) == 5
     assert table["date"].tolist() == list(pd.date_range("2026-01-01", periods=5, freq="D"))
 
 
 def test_empty_input_gives_an_empty_but_typed_table():
-    empty = daily_table.build_daily_table(_epochs(1).iloc[0:0], signal_column="enmo")
+    empty = daily_table.build_daily_table(_epochs(1).iloc[0:0])
     assert empty.empty
     assert list(empty.columns) == schema.DAILY_COLUMNS
     schema.assert_canonical_daily(empty)
@@ -79,102 +82,173 @@ def test_a_recording_shorter_than_one_complete_day_gives_no_rows():
     # its denominator is wrong, so averaging over it understates activity
     # rather than reporting it as missing.
     partial = _epochs(2).iloc[100:200]
-    assert daily_table.build_daily_table(partial, signal_column="enmo").empty
+    assert daily_table.build_daily_table(partial).empty
 
 
 def test_rejects_a_multi_subject_table():
     a, b = _epochs(2), _epochs(2)
     b["participant_id"] = pd.array(["sub-002"] * len(b), dtype="string")
     with pytest.raises(ValueError, match="single participant_id"):
-        daily_table.build_daily_table(pd.concat([a, b]), signal_column="enmo")
+        daily_table.build_daily_table(pd.concat([a, b]))
 
 
-def test_signal_column_cannot_change_the_table_it_is_required_by():
-    """`signal_column` cannot change `daily`: the wear rule is pinned to `flag`.
+def _with_undetermined_hours(n_days=4):
+    """Epochs whose wear is undetermined ten hours a day, with ``enmo`` on every epoch and ``steps`` on none.
 
-    `build_daily_table` pins `wear_rule="flag"` inline, so `_effective_wear`
-    returns `wear_flag` and never reads `signal_column`; the column's only
-    surviving consumer is an hourly mean that `DAILY_COLUMNS` does not carry.
-    This test is what verifies that.
-
-    🛑 The live risk runs the OTHER way. If `build_daily_table` ever unpins
-    `wear_rule`, `daily` silently becomes signal-dependent and no existing test
-    notices. This one fails the day that happens.
-
-    The fixture is built so the test can actually fail. `wear_flag` must be
-    UNDETERMINED somewhere -- a signal rule is `wear | signal.notna()`, so with
-    `wear_flag` True on every epoch no signal column could ever change an
-    answer and the test would pass vacuously against an unpinned rule. Here a
-    ten-hour block is `<NA>`, `enmo` is populated on every epoch and `steps` is
-    null on every one, so under `flag_or_signal` those hours would come back
-    worn by `enmo` and not-worn by `steps`.
+    What a rule reading the signal would resolve differently for the two columns (``wear | signal > 0``), so a
+    test that the signal cannot change ``daily`` is not passed vacuously by a table worn throughout.
     """
-    epochs = _epochs(4)
-    gap = epochs["timestamp"].dt.hour.isin(range(9, 19))
-    epochs.loc[gap, "wear_flag"] = pd.NA
-    assert epochs["enmo"].notna().all() and epochs["steps"].isna().all()
-
-    by_enmo = daily_table.build_daily_table(epochs, signal_column="enmo")
-    by_steps = daily_table.build_daily_table(epochs, signal_column="steps")
-
-    pd.testing.assert_frame_equal(by_enmo, by_steps)
-    # Not vacuous: the table has rows, and the undetermined block is what an
-    # unpinned rule would resolve differently for the two columns.
-    assert len(by_enmo) > 0 and gap.sum() > 0
-
-
-def test_compute_daily_validity_is_equally_unmoved_by_the_signal_column():
-    """The same pin on the other public entry point, which shares the rule."""
-    epochs = _epochs(4)
+    epochs = _epochs(n_days)
     epochs.loc[epochs["timestamp"].dt.hour.isin(range(9, 19)), "wear_flag"] = pd.NA
-    pd.testing.assert_frame_equal(
-        daily_table.compute_daily_validity(epochs, signal_column="enmo"),
-        daily_table.compute_daily_validity(epochs, signal_column="steps"),
-    )
+    assert epochs["enmo"].notna().all() and epochs["steps"].isna().all()
+    return epochs
 
 
-def test_rejects_an_absent_signal_column():
-    with pytest.raises(ValueError, match="signal_column 'nope' not found"):
-        daily_table.build_daily_table(_epochs(2), signal_column="nope")
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+@pytest.mark.parametrize("column", ["enmo", "steps", "source", "timestamp", "absent"])
+def test_signal_column_is_deprecated_and_changes_nothing(function, column):
+    """Given, it warns and is ignored: the same table for a column of numbers, of text, of times or none.
+
+    The wear rule is pinned to ``flag``, so wear is read from ``wear_flag`` alone and no column of the result
+    depends on a signal; it used to be required, looked up and averaged (a column of text raised).
+    """
+    epochs = _with_undetermined_hours()
+    without = function(epochs)
+    with pytest.warns(FutureWarning, match=rf"{function.__name__}: signal_column is deprecated and has no effect"):
+        given = function(epochs, signal_column=column)
+    pd.testing.assert_frame_equal(given, without)
+    assert len(without) > 0
+
+
+def test_the_warning_points_at_the_caller():
+    with pytest.warns(FutureWarning) as record:
+        daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    assert [w.filename for w in record] == [__file__]
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+def test_without_signal_column_nothing_is_deprecated(function):
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        function(_with_undetermined_hours())
+    assert not [w for w in record if "signal_column" in str(w.message)]
+
+
+def test_the_hourly_summary_without_a_signal_leaves_only_its_two_means_empty():
+    """The daily table asks for no signal; the sweep, which reads one, gets what it always got."""
+    epochs = _with_undetermined_hours(2)
+    dates = daily_table.recorded_complete_days(epochs, 60)
+    given = daily_table.hourly_summary(epochs, dates, "enmo", 0.5, wear_rule="flag")
+    without = daily_table.hourly_summary(epochs, dates, None, 0.5, wear_rule="flag")
+    means = ["signal_mean", "masked_signal_mean"]
+    pd.testing.assert_frame_equal(without.drop(columns=means), given.drop(columns=means))
+    assert without[means].isna().all().all() and given["signal_mean"].notna().any()
+    with pytest.raises(ValueError, match="'flag_or_signal' reads the signal as wear evidence"):
+        daily_table.hourly_summary(epochs, dates, None, 0.5, wear_rule="flag_or_signal")
+
+
+# --- the input, checked before the work -----------------------------------
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+def test_a_timestamp_given_twice_is_refused(function):
+    """Each copy of a row would be counted: a day doubled reads 2,880 minutes of wear."""
+    epochs = _epochs(2)
+    doubled = pd.concat([epochs, epochs.iloc[[100, 200]]]).sort_values("timestamp", kind="stable")
+    first = epochs["timestamp"].iloc[100]
+    with pytest.raises(ValueError, match=rf"repeats a time: 2 row\(s\) .*, the first {first}\."):
+        function(doubled)
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+def test_times_with_a_time_zone_are_refused(function):
+    epochs = _epochs(2)
+    epochs["timestamp"] = epochs["timestamp"].dt.tz_localize("Europe/London")
+    with pytest.raises(ValueError, match=r"time zone") as refused:
+        function(epochs)
+    assert "'timestamp'" in str(refused.value) and "Europe/London" in str(refused.value)
+
+
+def test_session_id_stays_optional():
+    epochs = _epochs(2).drop(columns=["session_id"])
+    assert daily_table.build_daily_table(epochs)["session_id"].isna().all()
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+@pytest.mark.parametrize("fraction", [-0.1, 1.5, float("nan")])
+def test_an_hour_share_outside_0_to_1_is_refused_before_anything_else(function, fraction):
+    """Above 1 no hour could be valid; below 0 an hour with no data would be. Refused on an empty table too."""
+    for epochs in (_epochs(2), _epochs(1).iloc[0:0]):
+        with pytest.raises(ValueError, match="min_wear_fraction_per_hour must be a share from 0 to 1"):
+            function(epochs, min_wear_fraction_per_hour=fraction)
+
+
+_NOT_A_SHARE = [(None, "NoneType"), (pd.NA, "NAType"), ("0.5", "str"), ("half", "str"), (True, "bool"),
+                (False, "bool"), (np.True_, "bool")]
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+@pytest.mark.parametrize("fraction, type_name", _NOT_A_SHARE)
+def test_an_hour_share_that_is_not_a_number_or_is_a_flag_is_refused_in_words(function, fraction, type_name):
+    """None and pd.NA met Python's own float() error, text a bare comparison error or none, and True or False were
+    read as a share of 1 or 0; each is refused by the one share check, naming the setting and the value, before
+    anything else."""
+    for epochs in (_epochs(2), _epochs(1).iloc[0:0]):
+        with pytest.raises(TypeError, match=rf"min_wear_fraction_per_hour must be a share, got .* "
+                                            rf"\({type_name}\): give a number from 0 to 1"):
+            function(epochs, min_wear_fraction_per_hour=fraction)
+
+
+@pytest.mark.parametrize("function", [daily_table.build_daily_table, daily_table.compute_daily_validity])
+@pytest.mark.parametrize("fraction", [np.float32(0.5), np.float64(0.5), np.array(0.5), decimal.Decimal("0.5")])
+def test_an_hour_share_that_reads_as_a_number_passes_as_before(function, fraction):
+    """The refusal of a value that is not a number, or is a flag, moves no value that was accepted."""
+    expected = function(_epochs(2), min_wear_fraction_per_hour=float(fraction))
+    table = function(_epochs(2), min_wear_fraction_per_hour=fraction)
+    pd.testing.assert_frame_equal(table, expected)
+
+
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_the_hour_share_may_be_0_or_1(fraction):
+    table = daily_table.build_daily_table(_epochs(2), min_wear_fraction_per_hour=fraction)
+    assert (table["n_valid_hours"] == 24).all()
 
 
 # --- derived columns --------------------------------------------------------
 
 
 def test_wear_minutes_counts_worn_epochs():
-    table = daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2))
     assert (table["wear_minutes"] == 1440.0).all()
 
 
 def test_wear_minutes_is_worn_epochs_times_the_epoch_length():
     # Worn epochs times the epoch length: at hourly resolution a
     # fully-worn day is 1440 minutes, each worn hour counting 60.
-    hourly = daily_table.build_daily_table(
-        _epochs(2, epoch_length_s=3600), signal_column="enmo"
-    )
+    hourly = daily_table.build_daily_table(_epochs(2, epoch_length_s=3600))
     assert (hourly["wear_minutes"] == 1440.0).all()
 
 
 def test_unworn_days_report_zero_wear_minutes():
-    table = daily_table.build_daily_table(_epochs(2, wear=False), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2, wear=False))
     assert (table["wear_minutes"] == 0.0).all()
     assert not table["is_valid_day"].any()
 
 
 def test_steps_are_summed_when_present():
-    table = daily_table.build_daily_table(_epochs(2, steps=1.0), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2, steps=1.0))
     assert (table["steps_total"] == 1440.0).all()
 
 
 def test_absent_steps_stay_null_rather_than_zero():
     # A day with no reported steps is unknown, not a day of zero walking.
-    table = daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2))
     assert table["steps_total"].isna().all()
 
 
 def test_resting_hr_is_always_null_from_an_epoch_table():
     # No epoch-level source on any path -- a vendor daily summary supplies it.
-    table = daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2))
     assert table["resting_hr"].isna().all()
 
 
@@ -186,7 +260,6 @@ def test_thresholds_are_recorded_on_every_row():
     # re-deriving it at another threshold is a filter, not a re-run.
     table = daily_table.build_daily_table(
         _epochs(3),
-        signal_column="enmo",
         min_wear_fraction_per_hour=0.75,
         min_valid_hours_per_day=20,
     )
@@ -195,16 +268,112 @@ def test_thresholds_are_recorded_on_every_row():
 
 
 def test_a_fully_worn_day_is_valid_with_24_valid_hours():
-    table = daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(2))
     assert (table["n_valid_hours"] == 24).all()
     assert table["is_valid_day"].all()
 
 
-def test_raising_the_hours_threshold_above_24_invalidates_every_day():
+def test_a_fully_worn_day_is_valid_at_the_largest_minimum_of_24_hours():
     table = daily_table.build_daily_table(
-        _epochs(2), signal_column="enmo", min_valid_hours_per_day=25
+        _epochs(2), min_valid_hours_per_day=24
     )
-    assert not table["is_valid_day"].any()
+    assert table["is_valid_day"].all() and (table["min_valid_hours_per_day"] == 24).all()
+
+
+@pytest.mark.parametrize("hours, says", [
+    (25, "must be at most 24 hours, got 25: a day has 24, so no day could be valid"),
+    (float("inf"), "must be at most 24 hours, got inf"),
+    (0.5, "must be a whole number of hours, got 0.5"),
+    (16.5, "must be a whole number of hours, got 16.5: the daily table records it as one on every row"),
+])
+def test_a_minimum_above_24_hours_or_with_a_fraction_is_refused_before_any_work(hours, says):
+    """Above 24 no day could be valid; a fraction would be applied as given and recorded without it on every
+    row, so a row's verdict could not be derived again. Refused first by every function taking the minimum,
+    naming the setting and the value, as 0 is."""
+    for epochs in (_epochs(1).iloc[:0], _with_a_day_missing()):
+        with pytest.raises(ValueError, match=f"min_valid_hours_per_day {says}"):
+            daily_table.build_daily_table(epochs, min_valid_hours_per_day=hours)
+        with pytest.raises(ValueError, match=f"min_valid_hours_per_day {says}"):
+            daily_table.compute_daily_validity(epochs, min_valid_hours_per_day=hours)
+    with pytest.raises(ValueError, match=f"min_valid_hours_per_day {says}"):
+        daily_table.daily_validity(_hourly_one_day().iloc[:0], hours, epoch_length_s=60)
+
+
+@pytest.mark.parametrize("hours, type_name", [
+    (True, "bool"), (np.bool_(True), "bool"), ("16", "str"), (pd.NA, "NAType"), (None, "NoneType"),
+    (decimal.Decimal(16), "Decimal"), (complex(16), "complex"),
+])
+def test_a_minimum_that_is_not_a_real_number_is_refused_in_words(hours, type_name):
+    """Python counts True as 1 hour, and a string or pd.NA met a bare comparison error; each is refused as the other
+    settings are, naming the setting and the value."""
+    with pytest.raises(TypeError, match=rf"min_valid_hours_per_day must be a number of hours, got .* \({type_name}\): "
+                                        "give a whole number from 1 to 24"):
+        daily_table.check_min_valid_hours_per_day(hours)
+
+
+@pytest.mark.parametrize("hours, says", [
+    (np.float64(16.5), "must be a whole number of hours, got 16.5:"),
+    (np.int64(25), "must be at most 24 hours, got 25:"),
+    (np.float32(0), "must be above 0 hours, got 0.0:"),
+])
+def test_a_numpy_number_is_printed_as_it_reads(hours, says):
+    with pytest.raises(ValueError, match=f"min_valid_hours_per_day {says}"):
+        daily_table.check_min_valid_hours_per_day(hours)
+
+
+@pytest.mark.parametrize("hours", [16, 16.0, np.int64(16), np.float64(16.0), 1, 24])
+def test_a_whole_number_of_hours_is_accepted_in_every_numeric_type(hours):
+    daily_table.check_min_valid_hours_per_day(hours)
+
+
+def test_a_whole_number_given_as_a_float_is_accepted_and_recorded_as_it():
+    as_int = daily_table.build_daily_table(_with_a_day_missing(), min_valid_hours_per_day=16)
+    as_float = daily_table.build_daily_table(_with_a_day_missing(),
+                                             min_valid_hours_per_day=16.0)
+    pd.testing.assert_frame_equal(as_int, as_float)
+
+
+def _with_a_day_missing(n_days=3):
+    """``_epochs(n_days)`` with the whole of 2 January left out: a day with no epochs between two stretches."""
+    frame = _epochs(n_days)
+    day2 = pd.Timestamp("2026-01-02")
+    return frame[(frame["timestamp"] < day2) | (frame["timestamp"] >= day2 + pd.Timedelta(days=1))]
+
+
+_REFUSED = r"min_valid_hours_per_day must be above 0 hours, got"
+
+
+def _hourly_one_day():
+    """``hourly_summary`` of one fully worn day: what ``daily_validity`` reads."""
+    return daily_table.hourly_summary(_epochs(1), pd.DatetimeIndex(["2026-01-01"]), "enmo", 0.5, wear_rule="flag")
+
+
+@pytest.mark.parametrize("hours", [0, -1, -0.5, float("nan")])
+def test_a_minimum_of_zero_hours_or_below_is_refused_before_any_work(hours):
+    """At 0 hours the day with no epochs between two stretches of recording would count as valid
+    (0 >= 0), so every function taking the minimum refuses it first, naming the setting and the
+    value: even on an empty epoch table, which would otherwise return an empty table."""
+    for epochs in (_epochs(1).iloc[:0], _with_a_day_missing()):
+        with pytest.raises(ValueError, match=_REFUSED):
+            daily_table.build_daily_table(epochs, min_valid_hours_per_day=hours)
+        with pytest.raises(ValueError, match=_REFUSED):
+            daily_table.compute_daily_validity(epochs, min_valid_hours_per_day=hours)
+    hourly = _hourly_one_day()
+    for frame in (hourly, hourly.iloc[:0]):
+        with pytest.raises(ValueError, match=_REFUSED):
+            daily_table.daily_validity(frame, hours, epoch_length_s=60)
+
+
+def test_at_the_smallest_minimum_a_day_with_no_epochs_is_not_valid():
+    """The gap day keeps its row, with no wear, and is not valid at 1 hour, the smallest minimum allowed."""
+    for hours in (1, 1.0):
+        table = daily_table.build_daily_table(
+            _with_a_day_missing(), min_valid_hours_per_day=hours
+        ).set_index("date")
+        assert len(table) == 3
+        gap = table.loc[pd.Timestamp("2026-01-02")]
+        assert gap["wear_minutes"] == 0.0 and not gap["is_valid_day"]
+        assert table["is_valid_day"].sum() == 2
 
 
 def test_a_day_absent_from_the_epochs_still_gets_an_invalid_row():
@@ -214,7 +383,7 @@ def test_a_day_absent_from_the_epochs_still_gets_an_invalid_row():
     frame = frame[
         (frame["timestamp"] < day2) | (frame["timestamp"] >= day2 + pd.Timedelta(days=1))
     ]
-    table = daily_table.build_daily_table(frame, signal_column="enmo")
+    table = daily_table.build_daily_table(frame)
     assert len(table) == 3
     row = table.loc[table["date"] == day2].iloc[0]
     assert row["n_valid_hours"] == 0
@@ -237,11 +406,11 @@ def test_a_60s_day_worn_half_of_every_hour_is_not_valid():
     12 h of wear time, under 16 h. GGIR's ``nvalidhours`` rejects it, and so
     does this table now; counting half-worn clock hours accepted it."""
     epochs = _worn_minutes_per_hour(_epochs(2), 30)
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     assert (table["n_valid_hours"] == 24).all()
     assert (table["wear_minutes"] == 720.0).all()
     assert not table["is_valid_day"].any()
-    reduced = daily_table.compute_daily_validity(epochs, signal_column="enmo")
+    reduced = daily_table.compute_daily_validity(epochs)
     assert not reduced["is_valid_day"].any() and (reduced["n_valid_hours"] == 24).all()
 
 
@@ -252,7 +421,7 @@ def test_a_60s_day_is_valid_at_exactly_sixteen_hours_of_wear_time():
     epochs = _worn_minutes_per_hour(_epochs(2), 40)
     first_worn = epochs.index[epochs["wear_flag"].fillna(False).to_numpy(dtype=bool)][0]
     epochs.loc[first_worn, "wear_flag"] = False
-    table = daily_table.build_daily_table(epochs, signal_column="enmo").set_index("date")
+    table = daily_table.build_daily_table(epochs).set_index("date")
     day1, day2 = pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")
     assert table.loc[day1, "wear_minutes"] == 959.0 and table.loc[day2, "wear_minutes"] == 960.0
     assert (table["n_valid_hours"] == 24).all()
@@ -270,7 +439,7 @@ def test_at_3600s_wear_time_and_valid_hours_give_the_same_days():
     epochs["wear_flag"] = pd.array(states, dtype="boolean")
     for hours in (12, 14, 16, 18):
         table = daily_table.build_daily_table(
-            epochs, signal_column="enmo", min_valid_hours_per_day=hours
+            epochs, min_valid_hours_per_day=hours
         )
         assert table["is_valid_day"].tolist() == (table["n_valid_hours"] >= hours).tolist()
         assert 0 < table["is_valid_day"].sum() < len(table)  # not vacuous
@@ -285,7 +454,7 @@ def test_is_valid_day_is_wear_minutes_against_the_threshold():
     states = rng.choice(np.array([True, False, None], dtype=object), size=len(epochs), p=[0.7, 0.2, 0.1])
     epochs["wear_flag"] = pd.array(states, dtype="boolean")
     for hours in (14, 16, 17):
-        table = daily_table.build_daily_table(epochs, signal_column="enmo", min_valid_hours_per_day=hours)
+        table = daily_table.build_daily_table(epochs, min_valid_hours_per_day=hours)
         assert table["is_valid_day"].tolist() == (table["wear_minutes"] >= 60 * hours).tolist()
 
 
@@ -313,7 +482,7 @@ def test_the_sweep_counts_wear_time_as_the_table_does():
     # Ten 60 s days, half of every hour worn: 24 valid hours a day, 12 h of wear
     # time, so the sweep finds no valid day either.
     epochs = _worn_minutes_per_hour(_epochs(10), 30)
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     _features, qc = classical.sweep_windows(
         epochs, length=7, step_size=7, signal_column="enmo", max_gap_days=0,
         descriptive_gate="worn", hourly_wear_rule="flag", max_signal_value=None,
@@ -349,8 +518,8 @@ def test_the_canonical_table_agrees_with_compute_daily_validity():
     # Both must come from the same computation -- two definitions of "valid
     # day" in one package is exactly what moving this here prevents.
     epochs = _epochs(6)
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
-    reduced = daily_table.compute_daily_validity(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
+    reduced = daily_table.compute_daily_validity(epochs)
     pd.testing.assert_series_equal(
         table["n_valid_hours"].astype("int64").reset_index(drop=True),
         reduced["n_valid_hours"].reset_index(drop=True),
@@ -375,7 +544,7 @@ def test_the_sweep_still_exposes_the_moved_names():
 
 def test_the_sweep_and_the_table_agree_on_which_days_are_valid():
     epochs = _epochs(10)
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     _features, qc = classical.sweep_windows(
         epochs, length=7, step_size=1, signal_column="enmo", max_gap_days=0,
         # "flag" is what `build_daily_table` pins, so this is the comparison the
@@ -401,7 +570,7 @@ def test_daily_table_round_trips_through_the_canonical_store(tmp_path):
     (tmp_path / "dataset_description.json").write_text(
         json.dumps({"TabularFileFormat": "parquet"}), encoding="utf-8", newline="\n"
     )
-    table = daily_table.build_daily_table(_epochs(4), signal_column="enmo")
+    table = daily_table.build_daily_table(_epochs(4))
     canonical.write_canonical_tables({"daily": table}, tmp_path)
     back = canonical.read_canonical_tables(tmp_path, tables=["daily"])["daily"]
     pd.testing.assert_frame_equal(back, table)
@@ -418,7 +587,7 @@ def test_builds_from_real_icl_epochs(icl_store):
     )["epochs"]
     epochs = store[store["participant_id"] == store["participant_id"].iloc[0]]
 
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     schema.assert_canonical_daily(table)
     assert len(table) > 0
     # Real wear is partial, so this must be a genuine measurement rather than
@@ -513,7 +682,7 @@ def test_synthetic_all_of_us_steps_sweep_keeps_its_valid_days():
 
 
 def test_session_id_reaches_the_daily_row():
-    daily = daily_table.build_daily_table(_epochs(2), signal_column="enmo")
+    daily = daily_table.build_daily_table(_epochs(2))
     assert set(daily["session_id"]) == {"ses-001"}
     assert str(daily["session_id"].dtype) == "string"
 
@@ -522,7 +691,7 @@ def test_a_day_straddling_two_sessions_reduces_to_na():
     epochs = _epochs(2)
     midpoint = len(epochs) // 4  # part-way through day 0
     epochs.loc[epochs.index[midpoint:], "session_id"] = "ses-002"
-    daily = daily_table.build_daily_table(epochs, signal_column="enmo")
+    daily = daily_table.build_daily_table(epochs)
     assert daily["session_id"].isna().iloc[0]
     assert daily["session_id"].iloc[1] == "ses-002"
 
@@ -543,7 +712,7 @@ def test_a_partial_day_where_a_deployment_ends_or_starts_gets_no_row():
     # 11:59. 01-04 and 01-10 are as half-recorded as the recording's own first
     # and last days, so they are dropped too -- not only 01-01 and 01-13.
     epochs = _two_deployments("2026-01-01 12:00", "2026-01-10 12:00")
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     dates = set(table["date"])
 
     for edge in ("2026-01-01", "2026-01-04", "2026-01-10", "2026-01-13"):
@@ -560,8 +729,8 @@ def test_a_dropped_interior_edge_day_leaks_nothing_into_its_neighbour():
     # would give.
     first = _epochs(3, start="2026-01-01 12:00", session_id="ses-001", steps=5)
     second = _epochs(3, start="2026-01-10 12:00", session_id="ses-002", steps=7)
-    both = daily_table.build_daily_table(pd.concat([first, second], ignore_index=True), signal_column="enmo")
-    alone = daily_table.build_daily_table(first, signal_column="enmo")
+    both = daily_table.build_daily_table(pd.concat([first, second], ignore_index=True))
+    alone = daily_table.build_daily_table(first)
     day = pd.Timestamp("2026-01-03")
     b = both.set_index("date").loc[day]
     a = alone.set_index("date").loc[day]
@@ -573,7 +742,7 @@ def test_a_dropped_interior_edge_day_leaks_nothing_into_its_neighbour():
 def test_days_between_deployments_are_still_padded_invalid_rows():
     # Out of scope and unchanged: a day with no epochs at all is a row, invalid.
     epochs = _two_deployments("2026-01-01 12:00", "2026-01-10 12:00")
-    table = daily_table.build_daily_table(epochs, signal_column="enmo").set_index("date")
+    table = daily_table.build_daily_table(epochs).set_index("date")
     gap = pd.date_range("2026-01-05", "2026-01-09", freq="D")
     assert gap.isin(table.index).all()
     assert not table.loc[gap, "is_valid_day"].any()
@@ -587,7 +756,7 @@ def test_a_partial_edge_day_that_would_pass_validity_gets_no_row():
     # recording it was an interior day and kept; it is an edge.
     epochs = _two_deployments("2026-01-01 00:00", "2026-01-05 07:00", n_days=2)
     assert pd.Timestamp("2026-01-05") in daily_table.complete_day_range(epochs, 60)[2]
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
     assert pd.Timestamp("2026-01-05") not in set(table["date"])
     assert table.set_index("date").loc[pd.Timestamp("2026-01-06"), "is_valid_day"]
 
@@ -602,8 +771,8 @@ def test_session_edge_days_are_only_the_recordings_ends_for_one_session():
 
 def test_the_reduced_validity_frame_has_the_same_days_as_the_table():
     epochs = _two_deployments("2026-01-01 12:00", "2026-01-10 12:00")
-    table = daily_table.build_daily_table(epochs, signal_column="enmo")
-    reduced = daily_table.compute_daily_validity(epochs, signal_column="enmo")
+    table = daily_table.build_daily_table(epochs)
+    reduced = daily_table.compute_daily_validity(epochs)
     assert table["date"].tolist() == reduced["date"].tolist()
     pd.testing.assert_series_equal(
         table["is_valid_day"].reset_index(drop=True),
@@ -613,7 +782,7 @@ def test_the_reduced_validity_frame_has_the_same_days_as_the_table():
 
 def test_an_all_null_session_id_stays_a_column():
     epochs = _epochs(2, session_id=pd.NA)
-    daily = daily_table.build_daily_table(epochs, signal_column="enmo")
+    daily = daily_table.build_daily_table(epochs)
     assert "session_id" in daily.columns
     assert daily["session_id"].isna().all()
 

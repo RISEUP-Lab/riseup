@@ -40,7 +40,9 @@ steps and heart rate into one number per dimension.
 Determinism: the network is put in evaluation mode (no dropout) and run under
 ``torch.inference_mode``; the same input gives the same output on one device.
 CPU and MPS agree to float rounding, not bit for bit -- the device is recorded
-by the cache, never hashed.
+by the cache, never hashed. A model whose own code cannot run on Apple's MPS
+says why (:attr:`Embedder.MPS_PROBLEM`): ``device="auto"`` then runs it on the
+CPU, and ``device="mps"`` is refused with that reason.
 """
 
 from __future__ import annotations
@@ -57,6 +59,14 @@ from riseup.models.foundation import weights as weights_io
 
 class EmbedderError(ValueError):
     """An input the embedder refuses: a wrong shape, a window too long, a bad setting."""
+
+
+def mps_problem(key: str, problem: str) -> str:
+    """The one wording of the refusal of ``device="mps"`` for a model whose code cannot run there (``MPS_PROBLEM``).
+
+    Said by :meth:`Embedder.load`, and by ``riseup.run.embed`` before it reads anything.
+    """
+    return f"{key} cannot run on Apple's MPS: {problem}. Use the CPU (device cpu, or auto)"
 
 
 def series_length_problem(
@@ -96,7 +106,11 @@ def embedder_class(key: str) -> type[Embedder]:
     TypeError
         The builder is not an :class:`Embedder` subclass, or it does not
         declare one of :data:`DECLARED_READING` as a bool, or one of
-        :data:`DECLARED_INPUT` with a value its check passes.
+        :data:`DECLARED_INPUT` with a value its check passes, or it declares
+        a :attr:`Embedder.SHIFTS_BY` that is not a name of :data:`SHIFTS`, or a
+        :attr:`Embedder.GAP_EDGES` or :attr:`Embedder.RESCALES_BY` that does not
+        match how its model meets gaps and scale (:func:`_gap_edges_problem`,
+        :func:`_rescales_by_problem`).
     """
     import importlib
 
@@ -111,7 +125,42 @@ def embedder_class(key: str) -> type[Embedder]:
     for name, (valid, meaning) in DECLARED_INPUT.items():
         if name not in _declared_names(found) or not valid(getattr(found, name)):
             raise TypeError(f"{key}: {found.__name__} must declare {name} ({meaning})")
+    shift = found.SHIFTS_BY
+    if shift is not None and not (isinstance(shift, str) and shift in SHIFTS):
+        raise TypeError(f"{key}: {found.__name__} declares SHIFTS_BY {shift!r}; it must be None or one of "
+                        f"{sorted(SHIFTS)}")
+    problem = _gap_edges_problem(found) or _rescales_by_problem(found)
+    if problem is not None:
+        raise TypeError(f"{key}: {found.__name__} {problem}")
     return found
+
+
+def _gap_edges_problem(cls: type[Embedder]) -> str | None:
+    """Why a class's :attr:`Embedder.GAP_EDGES` does not fit its :attr:`Embedder.TAKES_MASK`, or ``None``.
+
+    A model that takes no mask has its gaps filled by its adapter, which names its rule at a window's edges, one of
+    :data:`GAP_EDGE_RULES`; a model that is told where values are missing names none.
+    """
+    edges = cls.GAP_EDGES
+    if cls.TAKES_MASK:
+        return None if edges is None else f"must declare GAP_EDGES None, since it takes a mask (got {edges!r})"
+    if isinstance(edges, str) and edges in GAP_EDGE_RULES:
+        return None
+    return f"must declare GAP_EDGES, one of {list(GAP_EDGE_RULES)}, since it takes no mask (got {edges!r})"
+
+
+def _rescales_by_problem(cls: type[Embedder]) -> str | None:
+    """Why a class's :attr:`Embedder.RESCALES_BY` does not fit its :attr:`Embedder.RESCALES_INPUT`, or ``None``.
+
+    A model that rescales what it reads itself names how, one of :data:`RESCALINGS`; any other names none.
+    """
+    by = cls.RESCALES_BY
+    if not cls.RESCALES_INPUT:
+        return None if by is None else (f"must declare RESCALES_BY None, since it does not rescale its input "
+                                        f"(got {by!r})")
+    if isinstance(by, str) and by in RESCALINGS:
+        return None
+    return f"must declare RESCALES_BY, one of {list(RESCALINGS)}, since it rescales its input (got {by!r})"
 
 
 def _declared_names(cls: type) -> set[str]:
@@ -128,19 +177,47 @@ def max_series_length(key: str) -> int | None:
 GAPS: tuple[str, ...] = ("told", "filled")
 CHANNELS: tuple[str, ...] = ("together", "one_at_a_time")
 
+#: What the adapter of a model that takes no mask does at a window's edges when it fills the gaps
+#: (:attr:`Embedder.GAP_EDGES`); a gap between two observed slots is filled by its ``gap_fill`` rule either way.
+#: ``"held"``: the first observed value is held flat back to the window's start and the last flat to its end
+#: (``mantis.fill_linear``); ``"start_left_out"``: the slots before the first observed value are left out, handed to
+#: the model as padding it reads as absent, and the last observed value is held flat to the end
+#: (``timesfm.fill_as_the_makers_do``, its makers' rule). Words only: no run spec reads it.
+GAP_EDGE_RULES: tuple[str, ...] = ("held", "start_left_out")
+
+#: How a model that rescales its input itself (:attr:`Embedder.RESCALES_INPUT`) does it (:attr:`Embedder.RESCALES_BY`):
+#: ``"series"``, each series by the mean and spread of its observed values (Chronos-2's instance normalisation,
+#: MOMENT's RevIN); ``"running"``, each patch by the running mean and spread of the values up to and including it,
+#: padding left out: gap-filled values count, since the model masks only padding (TimesFM 2.5's
+#: ``_update_running_stats`` and ``_revin``). Words only: no run spec reads it.
+RESCALINGS: tuple[str, ...] = ("series", "running")
+
 #: The facts about reading a window that every adapter declares, with no default,
 #: and what each value means; :func:`embedder_class` refuses a class missing one.
 DECLARED_READING: dict[str, str] = {
     "CHANNELS_TOGETHER": "True: channels read together; False: one at a time",
     "TAKES_MASK": "True: the model is told which values are missing; False: gaps are filled first",
-    "RESCALES_INPUT": ("True: the model standardises each series by its own mean and spread, so a measure's units "
-                       "change nothing; False: what it reads depends on the level or spread as recorded"),
+    "RESCALES_INPUT": ("True: the model standardises each series by its own mean and spread (each series', or a "
+                       "running one: RESCALES_BY), so a measure's units change nothing; False: what it reads depends "
+                       "on the level or spread as recorded"),
 }
 
 #: The input steps fitted on people that an embedder may declare (:attr:`Embedder.FITTED_INPUT`).
 #: ``"per_position_zscore"``: each slot of the window, per channel, standardised by a mean and a
 #: standard deviation fitted on people's windows at that slot (``foundation/standardise.py``).
 FITTED_INPUTS: tuple[str, ...] = ("per_position_zscore",)
+
+
+#: The step that subtracts each channel's first observed value in the window (TimesFM 2.5, ``foundation/timesfm.py``,
+#: which reads its name from here).
+FIRST_OBSERVED: str = "first_observed"
+
+#: The steps an adapter may take to subtract a value from each series before its model reads it
+#: (:attr:`Embedder.SHIFTS_BY`; :func:`embedder_class` refuses any other), each with the words ``riseup.run.embed``
+#: prints for it in a set's plan.
+SHIFTS: dict[str, str] = {
+    FIRST_OBSERVED: "each measure's first recorded value in the window is subtracted before the model",
+}
 
 
 def _is_fitted_input(value: t.Any) -> bool:
@@ -179,6 +256,13 @@ def resolution_problem(key: str, reads_per_day: int | None, *, epochs_per_day: i
             f"({SECONDS_PER_DAY // int(reads_per_day):,}-second epochs)")
 
 
+#: Why a window gets no vector (:meth:`Embedder.embeddable`: a channel with no observed slot, or the model's own rule,
+#: MOMENT's and PAT's a block of values with none of it missing), as ``riseup.run.embed`` and ``riseup.run.experiment``
+#: print it. The models named are those whose adapter tightens the rule (``facts(key)["whole_blocks"]``).
+NOT_EMBEDDABLE_WORDS: str = ("a channel never recorded in the window, or, for a model that reads blocks of values "
+                             "(MOMENT, PAT), no block of a channel recorded whole")
+
+
 def facts(key: str) -> dict[str, t.Any]:
     """How one embedder reads a window, derived from its adapter class and catalogue entry, never restated.
 
@@ -193,33 +277,48 @@ def facts(key: str) -> dict[str, t.Any]:
         ``None`` for no limit (:attr:`Embedder.MAX_SERIES_LENGTH`);
         ``resamples_to``: the length every series is resampled to first, or
         ``None`` (:attr:`Embedder.RESAMPLES_TO`);
+        ``shifts_by``: the step that subtracts a value from each series first,
+        a name of :data:`SHIFTS`, or ``None`` (:attr:`Embedder.SHIFTS_BY`);
         ``gaps``: ``"told"`` when the model is told which values are
         missing, ``"filled"`` when it cannot be, so the adapter fills gaps
         first (:attr:`Embedder.TAKES_MASK`);
+        ``gap_edges``: for a model whose gaps are filled, what the adapter
+        does at the window's edges, a name of :data:`GAP_EDGE_RULES`; else
+        ``None`` (:attr:`Embedder.GAP_EDGES`);
         ``channels``: ``"together"`` when the measures go in as one
         multivariate series, else ``"one_at_a_time"``
         (:attr:`Embedder.CHANNELS_TOGETHER`);
         ``rescales``: whether the model standardises each series by its own
-        mean and spread, so the units a measure is recorded in change nothing
+        mean and spread (each series', or a running one: ``rescales_by``), so
+        the units a measure is recorded in change nothing
         (:attr:`Embedder.RESCALES_INPUT`);
+        ``rescales_by``: for a model that does, how, a name of
+        :data:`RESCALINGS`; else ``None`` (:attr:`Embedder.RESCALES_BY`);
         ``fitted_input``: the input step fitted on people it needs, or
         ``None`` (:attr:`Embedder.FITTED_INPUT`);
         ``reads``: the epoch columns it may read, or ``None`` for any
         (:attr:`Embedder.READS`);
         ``epochs_per_day``: the one number of values a day it reads, or
-        ``None`` for any (:attr:`Embedder.EPOCHS_PER_DAY`).
+        ``None`` for any (:attr:`Embedder.EPOCHS_PER_DAY`);
+        ``whole_blocks``: whether it reads blocks of values and gives no
+        vector for a window with no block of a channel recorded whole, its
+        adapter tightening :meth:`Embedder.embeddable`.
     """
     found = embedder_class(key)
     return {
         "width": found.WIDTH,
         "max_series_length": found.MAX_SERIES_LENGTH,
         "resamples_to": found.RESAMPLES_TO,
+        "shifts_by": found.SHIFTS_BY,
         "gaps": "told" if found.TAKES_MASK else "filled",
+        "gap_edges": found.GAP_EDGES,
         "channels": "together" if found.CHANNELS_TOGETHER else "one_at_a_time",
         "rescales": found.RESCALES_INPUT,
+        "rescales_by": found.RESCALES_BY,
         "fitted_input": found.FITTED_INPUT,
         "reads": None if found.READS is None else list(found.READS),
         "epochs_per_day": found.EPOCHS_PER_DAY,
+        "whole_blocks": found._embeddable_series is not Embedder._embeddable_series,
     }
 
 
@@ -229,7 +328,9 @@ class Embedder(abc.ABC):
     Subclasses declare :attr:`key`, :attr:`POOLINGS`, :attr:`WIDTH`,
     :attr:`CHANNELS_TOGETHER`, :attr:`TAKES_MASK`, :attr:`RESCALES_INPUT`,
     :attr:`FITTED_INPUT`, :attr:`READS`, :attr:`EPOCHS_PER_DAY` and :attr:`MAX_SERIES_LENGTH` (and
-    :attr:`RESAMPLES_TO` when the model reads one fixed length), and implement
+    :attr:`RESAMPLES_TO` when the model reads one fixed length, :attr:`SHIFTS_BY` when the
+    adapter shifts each series first, :attr:`GAP_EDGES` when it fills gaps, :attr:`RESCALES_BY`
+    when the model rescales its input), and implement
     :meth:`_load` and :meth:`_embed_batch`. Construction is cheap and imports
     no torch; the weights load on the first :meth:`embed` (or :meth:`load`).
 
@@ -263,6 +364,26 @@ class Embedder(abc.ABC):
     #: ``None`` when nothing is resampled. Recorded beside the length, so a
     #: change of method changes the run.
     RESAMPLE_METHOD: t.ClassVar[str | None] = None
+    #: What the adapter does at a window's edges when it fills the gaps of a
+    #: model that takes no mask (a name of :data:`GAP_EDGE_RULES`), or
+    #: ``None`` for a model that is told where values are missing;
+    #: :func:`embedder_class` holds it to :attr:`TAKES_MASK`. Read only for
+    #: the words that describe the model (:func:`facts`), never by a run's
+    #: spec, where the model's key and its ``gap_fill`` setting name the rule.
+    GAP_EDGES: t.ClassVar[str | None] = None
+    #: How a model that rescales its input itself (:attr:`RESCALES_INPUT`)
+    #: does it (a name of :data:`RESCALINGS`), or ``None`` for one that does
+    #: not; :func:`embedder_class` holds the two together. Read only for the
+    #: words that describe the model (:func:`facts`), never by a run's spec.
+    RESCALES_BY: t.ClassVar[str | None] = None
+    #: What the adapter subtracts from each series before the model reads it
+    #: (a name of :data:`SHIFTS`, such as ``"first_observed"``, TimesFM
+    #: 2.5's, which its adapter module defines beside its function), or
+    #: ``None`` when it subtracts nothing. A fact about how the adapter feeds
+    #: the model, recorded in an embedding run's spec (``foundation/cache.py``)
+    #: because it changes the vector; ``None`` records nothing, so the run of
+    #: an embedder that shifts nothing keeps its id.
+    SHIFTS_BY: t.ClassVar[str | None] = None
     #: Whether the model reads a window's channels together, as one
     #: multivariate series in which they inform each other (``True``), or each
     #: channel on its own (``False``). Declared by every adapter, no default:
@@ -275,7 +396,8 @@ class Embedder(abc.ABC):
     #: together.
     TAKES_MASK: t.ClassVar[bool]
     #: Whether the model standardises each series by its own mean and spread
-    #: before reading it (``True``), so a measure's units, or any affine
+    #: (each series', or a running one: :attr:`RESCALES_BY`) before reading
+    #: it (``True``), so a measure's units, or any affine
     #: rescaling of it, change nothing; or reads the level or spread as
     #: recorded too (``False``). Declared by every adapter from its model's own
     #: code, the file and line beside it, no default: the page says it, and
@@ -298,6 +420,9 @@ class Embedder(abc.ABC):
     #: every adapter, no default; construction refuses another
     #: (:func:`resolution_problem`), and the page says so before planning.
     EPOCHS_PER_DAY: t.ClassVar[int | None]
+    #: Why the model's own code cannot run on Apple's MPS (the file and line beside it), or ``None`` when it can. Not a
+    #: fact about what a vector means: :meth:`load` reads it to choose the device (module docstring).
+    MPS_PROBLEM: t.ClassVar[str | None] = None
 
     def __init__(self, *, n_channels: int, epochs_per_day: int, window_len: int, pooling: str) -> None:
         for name, value in (("n_channels", n_channels), ("epochs_per_day", epochs_per_day),
@@ -428,8 +553,14 @@ class Embedder(abc.ABC):
     ) -> None:
         """Load the pinned weights onto ``device`` (``cpu``, ``mps``, ``cuda`` or ``auto``).
 
+        ``auto`` takes the CUDA, then the MPS, then the CPU device, but never MPS
+        for a model that cannot run there (:attr:`MPS_PROBLEM`), which runs on
+        the CPU instead; :attr:`device` says where it ran.
+
         Raises ``weights.WeightsUnavailable`` when the checkpoint is not on this
-        machine and ``download`` is False (``foundation/weights.py``).
+        machine and ``download`` is False (``foundation/weights.py``), and
+        :class:`EmbedderError` when ``device="mps"`` names a model that cannot run
+        there.
         """
         from riseup.models import openmp
 
@@ -437,6 +568,10 @@ class Embedder(abc.ABC):
         from riseup.models.train import device as devices
 
         resolved = str(devices.resolve_device(device))
+        if resolved == "mps" and self.MPS_PROBLEM is not None:
+            if device != "auto":
+                raise EmbedderError(mps_problem(self.key, self.MPS_PROBLEM))
+            resolved = "cpu"
         if self._model is not None and self._device == resolved:
             return
         path = weights_io.resolve(self.key, cache_dir=cache_dir, weights_dir=weights_dir,
@@ -520,5 +655,5 @@ class Embedder(abc.ABC):
         """``(b, C, T)`` float32 series (``NaN`` where unobserved) and flags -> ``(b, d)`` float32."""
 
 
-__all__ = ["CHANNELS", "Embedder", "EmbedderError", "GAPS", "embedder_class", "facts", "max_series_length",
-           "series_length_problem"]
+__all__ = ["CHANNELS", "Embedder", "EmbedderError", "GAPS", "GAP_EDGE_RULES", "NOT_EMBEDDABLE_WORDS", "RESCALINGS",
+           "embedder_class", "facts", "max_series_length", "mps_problem", "series_length_problem"]

@@ -3,7 +3,7 @@
 **It renders; it decides nothing.** Which nights exist, what a flag means in
 words, which measures a person has and the typical night are
 :mod:`riseup.viz.views.sleep`; the limits a night was checked against come from
-the recording's own QC record (:mod:`riseup.viz.views.qc_record`).
+the participant's own quality record (:mod:`riseup.viz.views.qc_record`).
 """
 
 from __future__ import annotations

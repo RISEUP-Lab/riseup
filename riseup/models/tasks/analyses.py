@@ -99,10 +99,11 @@ class Analysis:
         beneath, after "Why it matters:").
     status : str
         One of :data:`STATUSES`.
-    docs : str
-        The docs page that introduces it, as its path under ``docs/``
-        (``"models/developer-guide/novelty.md"``, with an optional
-        ``#anchor``): the form ``viz.docs.docs_link`` takes.
+    docs : str or None
+        The page of the documentation site that introduces it, as its path
+        under ``docs/`` (``"user-guide/study-design.md"``, with an optional
+        ``#anchor``): the form ``viz.docs.docs_link`` takes. ``None`` for an
+        analysis the site does not describe yet.
     label_use : str or None
         How it uses labels, in a sentence for the same reader: the page
         shows it beneath the definition of a label, in the pane choosing
@@ -143,7 +144,7 @@ class Analysis:
     asks: str
     why: str
     status: str
-    docs: str
+    docs: str | None = None
     label_use: str | None = None
     question: str | None = None
     target_kinds: tuple[str, ...] = ()
@@ -180,8 +181,8 @@ ANALYSES: dict[str, Analysis] = {a.key: a for a in (
         asks=("Map wearable data to distinct categories for a person or a recording session (e.g. clinical case vs "
               "healthy control). The model learns from people whose category is known and is judged on people it "
               "has never seen."),
-        why="It tests whether rest-activity patterns carry a signature of a diagnosis or a clinical state.",
-        status="dashboard", docs="models/developer-guide/tasks.md",
+        why="It tests whether rest-activity patterns carry a signature of a diagnosis or a clinical condition.",
+        status="dashboard", docs="user-guide/study-design.md#analysis",
         label_use="Classification learns from labels that are categories (e.g. bipolar disorder).",
         question=task_spec.PREDICTION, target_kinds=("classes",),
         task_kinds=(models_schema.BINARY, models_schema.MULTICLASS),
@@ -192,7 +193,7 @@ ANALYSES: dict[str, Analysis] = {a.key: a for a in (
         asks="Map wearable data to a number for each recording session (e.g. a depression rating-scale total).",
         why=("It estimates symptom severity on a continuous scale rather than in categories, so a model can tell mild "
              "from severe."),
-        status="dashboard", docs="models/developer-guide/target-kinds.md",
+        status="dashboard", docs="user-guide/study-design.md#analysis",
         label_use="Regression learns from labels that are numbers (e.g. 17 on a depression rating scale).",
         question=task_spec.PREDICTION, target_kinds=("value",),
         task_kinds=(models_schema.REGRESSION,),
@@ -203,7 +204,7 @@ ANALYSES: dict[str, Analysis] = {a.key: a for a in (
         asks=("Find clusters of people, or recording sessions, whose wearable data are alike, with no label guiding "
               "them (e.g. distinct rest-activity profiles). The clusters can then be compared with clinical labels."),
         why="It can suggest subgroups that diagnoses do not capture.",
-        status="dashboard", docs="models/developer-guide/clustering.md",
+        status="dashboard", docs="user-guide/study-design.md#analysis",
         label_use=("Clustering finds its clusters in the wearable data alone, never in labels. You may compare the "
                    "clusters with the categories of clinical or demographic labels (e.g. diagnosis, sex)."),
         question=task_spec.CLUSTERING_QUESTION, target_kinds=("classes", task_spec.NO_TARGET),
@@ -214,7 +215,7 @@ ANALYSES: dict[str, Analysis] = {a.key: a for a in (
         key="novelty", name="Online novelty detection",
         asks="Flag the days when a person's wearable data depart from their own usual pattern.",
         why="It asks whether a change from the person's own baseline precedes a new episode.",
-        status="command_line", docs="models/developer-guide/novelty.md",
+        status="command_line",
         question=task_spec.NOVELTY_QUESTION, target_kinds=("classes",),
         task_kinds=(models_schema.NOVELTY,),
         labels="required", several_labels="within_person",
@@ -223,21 +224,21 @@ ANALYSES: dict[str, Analysis] = {a.key: a for a in (
         key="ranking", name="Ranking",
         asks="Order people, or recording sessions, by a label (e.g. from least to most severe).",
         why="It is useful when the order is more trustworthy than the exact score.",
-        status="planned", docs="models/developer-guide/target-kinds.md#words-used-here",
+        status="planned",
     ),
     Analysis(
         key="normative", name="Normative modelling",
         asks=("Measure how far each person's wearable data sit from what is typical for people like them (e.g. the "
               "same age and sex)."),
         why="Each person gets their own deviation score, instead of a comparison of averages.",
-        status="planned", docs="models/developer-guide/clustering.md#not-built-yet",
+        status="planned",
     ),
     Analysis(
         key="pretraining", name="Self-supervised pre-training",
         asks=("Learn a general summary of wearable data from the recordings alone, with no clinical labels, to reuse "
               "in the analyses above."),
         why="It makes use of large unlabelled datasets when labelled ones are small.",
-        status="library", docs="models/training.md",
+        status="library",
         labels="none",
     ),
 )}

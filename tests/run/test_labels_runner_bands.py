@@ -107,10 +107,10 @@ def test_a_dry_run_prints_the_bands_the_states_and_the_values_in_no_band_and_wri
     root, _ = _root(tmp_path)
     assert runner.main(_argv(root, "--dry-run")) == 0
     out = capsys.readouterr().out
-    assert "state        : punkte in bands, niedrig=:10,hoch=20:" in out
+    assert "state          : punkte in bands, niedrig=:10,hoch=20:" in out
     assert "punkte < 10" in out and "punkte ≥ 20" in out
     assert "1 row(s) of 1 participant(s) hold a value in no band: no row" in out
-    assert "label file   : 4 label row(s), 2 state(s)" in out
+    assert "label file     : 4 label row(s), 2 state(s)" in out
     assert "hoch" in out and "niedrig" in out
     assert not (root / "labels").exists()
 

@@ -40,7 +40,10 @@ Three rules, by construction rather than by a check:
   model into the round's ``model/`` (``models/io/artifacts.py``), under the
   round's marker; a complete round asked for a model it does not hold fits it
   again (same rows, same seed, so the same model) and writes only that
-  (``ensure``). A round's ``checkpoints/`` never outlive it.
+  (``ensure``), its manifest then saying so (:data:`MODEL_FITTED_AGAIN`). With
+  ``--keep-scoring-models`` a job's scoring model is kept the same way: its
+  refit, or its chosen select round without a refit (``kept.KeepPlan.scoring``),
+  with no ``kept.json``. A round's ``checkpoints/`` never outlive it.
 
 A round's identity is its fit (``runs.FIELD_LEVELS``; :func:`round_spec`): its
 role, the fingerprints of the people it is fitted on and -- for a ``select`` or
@@ -184,6 +187,7 @@ __all__ = [
     "ARRAY_FIT_SETTINGS",
     "DIVERGED",
     "FINAL_NOT_CHOSEN",
+    "MODEL_FITTED_AGAIN",
     "NOT_CHOSEN",
     "NOT_FITTED",
     "NOT_SCORED_ON_SELECTION",
@@ -215,6 +219,12 @@ __all__ = [
     "round_spec",
     "task_content",
 ]
+
+#: The manifest field saying a round's model was fitted again to be written after the round was complete (``ensure``:
+#: same rows, same seed), ``true``, and absent where the round's model was written by the fit that made its
+#: predictions. A table model fitted again is the same model; a network may not be, so a reader comparing the model's
+#: predictions with the round's reads it.
+MODEL_FITTED_AGAIN: str = "model_fitted_again"
 
 #: Settings an array model's fit takes beside its builder's parameters, each
 #: required (it decides the result, so it has no default) and recorded in the
@@ -500,6 +510,9 @@ def resolve_params(key: str, params: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
 
     So a run's identity is the values it ran with, not the subset its spec
     wrote: a builder default that changes re-identifies every run that took it.
+    A default that depends on a count (``models.domains.count_defaults``: an
+    LSTM's ``dropout``, 0 with one layer and 0.1 above) is written as the value
+    the builder takes for the given count.
 
     Raises
     ------
@@ -525,7 +538,33 @@ def resolve_params(key: str, params: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
         # building it will say what is missing.
         pass
     resolved.update(params)
+    if entry.spec is not None and entry.spec.params_model is not None:
+        # A default that depends on a count (an LSTM's dropout on its layers), written as the value the builder takes.
+        from riseup.models import domains
+
+        resolved.update(domains.count_defaults(entry.spec.params_model, params))
     return resolved
+
+
+def open_count_defaults(key: str, params: t.Mapping[str, t.Any],
+                        given: t.Collection[str] | None) -> dict[str, t.Any]:
+    """A rung's resolved setting less each default that depends on a count the rung did not give.
+
+    A rung's base spec holds its setting resolved (:func:`resolve_params`), a count-dependent default filled for the
+    rung's own count (``models.domains.count_defaults``: an LSTM's dropout, 0 with one layer and 0.1 above). A search
+    that draws the count merges each candidate into that setting, so the filled value would stand as if given and
+    every trial would take the default of the rung's count, not its own. Left out here where ``given`` (the names the
+    rung's params wrote) lacks it, each trial's :func:`resolve_params` fills it for the trial's count; with no search
+    it fills the same value back, so nothing that was not searched changes. ``given`` ``None`` keeps the setting as it
+    is.
+    """
+    entry = registry.MODELS.get(key)
+    if given is None or entry.spec is None or entry.spec.params_model is None:
+        return dict(params)
+    from riseup.models import domains
+
+    open_ = set(domains.count_defaults(entry.spec.params_model, {})) - set(given)
+    return {name: value for name, value in params.items() if name not in open_}
 
 
 def refit_iterations(counts: t.Sequence[int]) -> int:
@@ -718,6 +757,7 @@ def plan_fit(
     permute_within: str | None = None,
     reads_labels: bool = True,
     permute_scheme: str | None = None,
+    unfinished_build_id: str | None = None,
 ) -> runs.RunSpec:
     """The :class:`~riseup.models.io.runs.RunSpec` a rung's rounds are built from, without touching anything.
 
@@ -736,7 +776,9 @@ def plan_fit(
     model, ``None`` for a fit that reads none); ``seed`` the replicate.
     ``reads_labels`` false (a task whose fit reads no labels):
     the task carries no label version (:func:`task_content`) and the run names
-    no labelling.
+    no labelling. ``canonical_build_id`` and ``unfinished_build_id`` are the
+    build read (``runs.read_build``): the second is set only for a build that
+    never recorded itself as finished, so every other round keeps its id.
     """
     return runs.RunSpec(
         verb="fit",
@@ -746,6 +788,7 @@ def plan_fit(
         cohort=cohort,
         labelling_id=labelling_id if reads_labels else None,
         canonical_build_id=canonical_build_id,
+        unfinished_build_id=unfinished_build_id,
         selection=selection,
         task=task_content(task_record, reads_labels=reads_labels),
         weighting=weighting,
@@ -937,8 +980,9 @@ def fit_round(
         For a complete round skipped: when it holds no model, fit it again
         (``fitter`` with the null context: same rows, same seed, so the same
         model) and write only the model, under ``runs.amend_round``; its
-        predictions and manifest stay as they are but for ``model_format``.
-        A rescore fits nothing: the round stays without a model.
+        predictions and manifest stay as they are but for ``model_format`` and
+        :data:`MODEL_FITTED_AGAIN`. A rescore fits nothing: the round stays
+        without a model.
     **ledger
         Anything else the manifest records (counts, the device, ...).
 
@@ -1066,7 +1110,7 @@ def fit_round(
 
 def _ensure_model(directory, *, spec: runs.RunSpec, fitter: t.Callable, filesystem) -> dict:
     """A complete round's model, fitted again and written into its ``model/`` under its marker (``fit_round``'s
-    ``ensure``); its tables untouched. Returns the manifest, ``model_format`` added."""
+    ``ensure``); its tables untouched. Returns the manifest, ``model_format`` and :data:`MODEL_FITTED_AGAIN` added."""
     from riseup.models.io import artifacts
 
     result = fitter(trial_context.NullContext(directory))
@@ -1077,7 +1121,7 @@ def _ensure_model(directory, *, spec: runs.RunSpec, fitter: t.Callable, filesyst
         paths.remove_tree(models_dir, filesystem)
         fmt = artifacts.save_model(models_dir, result.model, key=spec.model["key"],
                                    normalisation=(result.chosen or {}).get("normalisation"), filesystem=filesystem)
-        manifest = {**manifest, "model_format": fmt}
+        manifest = {**manifest, "model_format": fmt, MODEL_FITTED_AGAIN: True}
         runs.write_manifest(directory, manifest, filesystem=filesystem)
     return manifest
 
@@ -1111,6 +1155,8 @@ def _score_evaluate_into(root, run_id: str, keys: pd.DataFrame, proba: np.ndarra
             paths.remove_tree(models_dir, filesystem)
             manifest["model_format"] = artifacts.save_model(models_dir, model, key=key, normalisation=normalisation,
                                                             filesystem=filesystem)
+            # The model that wrote these predictions: not one fitted again after them.
+            manifest.pop(MODEL_FITTED_AGAIN, None)
         runs.write_manifest(directory, manifest, filesystem=filesystem)
     return manifest
 
@@ -1134,9 +1180,10 @@ def _scored_evaluate(root, run_id: str, *, scored: t.Sequence, overwrite: bool, 
     part unlisted. Absent, or ``overwrite``: ``rebuild()`` fits the round's
     model again -- same rows, same seed, so the same model -- and predicts the
     part, written under ``runs.amend_round``. With ``keep`` (the round holds the
-    job's deployable model) the model is written into the round's
-    ``model/`` too, by the same rebuild; a round whose predictions are there and
-    whose model is not is rebuilt for the model alone. ``rebuild()`` returns
+    job's deployable model, or its scoring model) the model is written into the
+    round's ``model/`` too, by the same rebuild; a round whose predictions are
+    there and whose model is not is rebuilt for the model alone, its manifest
+    then saying so (:data:`MODEL_FITTED_AGAIN`). ``rebuild()`` returns
     ``(keys, proba, model, normalisation)``. A rescore fits nothing.
     """
     from riseup.models.io import artifacts
@@ -1156,7 +1203,8 @@ def _scored_evaluate(root, run_id: str, *, scored: t.Sequence, overwrite: bool, 
             with runs.amend_round(directory, filesystem=filesystem, command="amend kept model") as manifest:
                 models_dir = paths.join(directory, runs.MODEL_DIRNAME)
                 manifest = {**manifest, "model_format": artifacts.save_model(
-                    models_dir, model, key=key, normalisation=normalisation, filesystem=filesystem)}
+                    models_dir, model, key=key, normalisation=normalisation, filesystem=filesystem),
+                    MODEL_FITTED_AGAIN: True}
                 runs.write_manifest(directory, manifest, filesystem=filesystem)
         return manifest
     if rescore:
@@ -1475,7 +1523,7 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
                 model.fit(X_all.iloc[fit_pos], tune_y(fit_pos), r["w_fit"], X_tune=X_tune if on else None,
                           y_tune=tune_y(tune_pos) if on else None, w_tune=r["w_tune"] if on else None,
                           n_classes=n_classes, seed=trial_base.seed, context=context,
-                          people=r["people"] if on else {"fit": r["people"]["fit"]})
+                          people=r["people"] if on else {"fit": r["people"]["fit"]}, groups=ids_all[fit_pos])
                 proba = np.asarray(model.predict(X_tune, keys=tune_keys), dtype="float64")
                 _check_finite(proba, key, what="its selection data")
                 n_iter = model.iterations_chosen()
@@ -1616,6 +1664,9 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
     select_table = _proba_frame("pending", pooled_keys, pooled_proba, outputs, class_names, positive_class)
     select_table = select_table.assign(run_id=best["rounds"][0]).astype({"run_id": "string"})
     deployable = keep is not None and keep.deployable
+    # The job's own model round keeps its weights when it is the deployable model or a scoring model (no kept.json
+    # for a scoring model: ``kept`` below names the deployable round only).
+    keeping = keep is not None and keep.keeps_model
     kept_round = None
     if refits:
         # The refit round sits under the chosen trial's setting: its spec is the trial's
@@ -1640,7 +1691,7 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
         def refitter(context):
             model = registry.MODELS.build(key, **fitted_setting)
             model.fit(X_all, y_all, w_all, n_classes=n_classes, seed=base.seed, context=context,
-                      people={"fit": int(len(set(ids_all)))})
+                      people={"fit": int(len(set(ids_all)))}, groups=ids_all)
             if final:
                 return _RoundResult(output_kind=model.output_kind, select=(pooled_keys, pooled_proba),
                                     chosen=model.chosen(), chosen_iteration=n_iterations, model=model)
@@ -1653,8 +1704,8 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
                             parts={"fit": refit_labels, "select": [], "scored": [] if final else list(parts["evaluate"])},
                             outputs=outputs, class_names=class_names, positive_class=positive_class,
                             n_fit_units=int(len(rows)), n_fit_participants=int(rows[_PID].nunique()),
-                            n_scored_units=0 if final else int(len(units_predict)), keep=deployable,
-                            ensure=deployable, **rounds_kw)
+                            n_scored_units=0 if final else int(len(units_predict)), keep=keeping,
+                            ensure=keeping, **rounds_kw)
         states.append(outcome.state)
         chosen["n_refit_units"] = int(len(rows))
         chosen["n_refit_participants"] = int(rows[_PID].nunique())
@@ -1674,7 +1725,7 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
             on = model.uses_tuning_fold
             model.fit(X_all.iloc[r["fit"]], tune_y(r["fit"]), r["w_fit"], X_tune=X_all.iloc[r["tune"]] if on else None,
                       y_tune=tune_y(r["tune"]) if on else None, w_tune=r["w_tune"] if on else None,
-                      n_classes=n_classes, seed=trial_base.seed)
+                      n_classes=n_classes, seed=trial_base.seed, groups=ids_all[r["fit"]])
             keys = units_predict[_KEY].reset_index(drop=True)
             return keys, np.asarray(model.predict(inputs.take(units_predict), keys=keys), dtype="float64"), model, None
 
@@ -1682,7 +1733,7 @@ def _fit_table_job(key: str, params: dict, base: runs.RunSpec, *, search, inner,
         manifest = _scored_evaluate(root, run_id, scored=parts["evaluate"], overwrite=bool(rounds_kw.get("overwrite")),
                                     rescore=bool(rounds_kw.get("rescore")), filesystem=filesystem, rebuild=rebuild,
                                     outputs=outputs, class_names=class_names, positive_class=positive_class,
-                                    keep=deployable, key=key)
+                                    keep=keeping, key=key)
         if not before or rounds_kw.get("overwrite"):
             states.append("fitted")
         chosen.update(manifest.get("chosen") or {})
@@ -2219,7 +2270,8 @@ def _selection_rows(index: pd.DataFrame, proba: np.ndarray, *, class_names: t.Se
             .astype(schema.scored_row_dtypes(kind)))
 
 
-def _selection(selection, selection_scorer, tune_index, *, class_names, positive_class, output_kind=None):
+def _selection(selection, selection_scorer, tune_index, *, class_names, positive_class, output_kind=None,
+               threshold=None):
     """A chooser on selection data: ``None`` (no metric, or early stopping on the loss), or a ``(fn, direction)``
     pair scoring a part by the experiment's selection metric through the lent scorer
     (``riseup.analysis.selection.score``).
@@ -2229,7 +2281,10 @@ def _selection(selection, selection_scorer, tune_index, *, class_names, positive
     lender bound to the selection level, the task's level and kind, the
     positive class and the unit aggregation
     (``experiments.pipeline._selection_scorer``), never through ``RunSpec``,
-    whose fields are hashed. What an array model stops early on.
+    whose fields are hashed. What an array model stops early on. ``threshold``
+    is the round's (:meth:`_Scoring.threshold_for`), the one its selection
+    scores are recorded at: a selection metric reads scores, so only a unit
+    aggregation deciding at it (``majority_vote``) reads it.
 
     A selection holding ``"by": "validation_loss"`` -- a rung whose
     ``early_stopping_on`` is ``"loss"`` (``models.experiment._round_selection``)
@@ -2237,6 +2292,15 @@ def _selection(selection, selection_scorer, tune_index, *, class_names, positive
     holds: the network stops early on its weighted validation loss. A
     ``nested_cv`` final round's selection holds the metric and level too, for
     ranking the outer rounds' trials, and they choose no epoch.
+
+    **A score undefined on the part fails the trial** (``search.TrialFailed``,
+    :data:`NOT_SCORED_ON_SELECTION`), as a round's scoring reads it
+    (``_Scoring._values``): ``models.schema.UndefinedOnData`` (a part of one
+    class only, or predictions that are not finite) or a ``ValueError`` from the
+    metric. A model that cannot be scored on its selection data is not chosen:
+    the round chooses among the others and records the reason. Any other
+    ``SchemaError`` (a metric refused on this output kind) is a configuration,
+    and stops the run.
     """
     if selection is None or selection.get("by") == "validation_loss" or not selection.get("metric"):
         return None
@@ -2251,9 +2315,21 @@ def _selection(selection, selection_scorer, tune_index, *, class_names, positive
     fn, directions = selection_scorer([metric])
 
     def score(y_true, proba):
+        from riseup.models import search as search_mod
+
         rows = _selection_rows(tune_index, proba, class_names=class_names, positive_class=positive_class,
                                output_kind=output_kind)
-        return float(fn(rows)[metric])
+        def not_scored(error: Exception) -> Exception:
+            return search_mod.TrialFailed(NOT_SCORED_ON_SELECTION.format(reason=str(error) or type(error).__name__))
+
+        try:
+            return float(fn(rows, threshold=threshold)[metric])
+        except schema.UndefinedOnData as error:
+            raise not_scored(error) from error
+        except schema.SchemaError:
+            raise  # a refusal (of the metric on this output kind, of the rows): a configuration, never the data
+        except ValueError as error:  # the metric's function finding the value undefined (_Scoring._values)
+            raise not_scored(error) from error
 
     score.__name__ = f"{metric}@{selection.get('level')}"
     return (score, directions[metric])
@@ -2269,6 +2345,8 @@ class _Scoring:
     policy; ``round_threshold`` the lent ``(fit_units, tune_rows) ->
     threshold``. Inactive (nothing scored, no ``metrics.json``) without a
     scorer or a target: a library caller that lends no ``analysis``.
+    ``aggregation`` is the experiment's unit aggregation, which the scoring
+    configuration holds under a vote only (``runs.metrics_scoring``).
     """
 
     scorer: t.Callable | None
@@ -2281,6 +2359,7 @@ class _Scoring:
     task_level: str | None
     filesystem: t.Any = None
     task_kind: str | None = None
+    aggregation: str | None = None
 
     @property
     def active(self) -> bool:
@@ -2297,7 +2376,7 @@ class _Scoring:
     def config(self) -> dict[str, t.Any]:
         """The scoring configuration (``runs.metrics_scoring``): the key of a round's ``metrics.json`` entry."""
         return runs.metrics_scoring(target=self.metric, level=str(self.target.get("level")), tracked=self.tracked,
-                                    threshold=self.threshold_policy)
+                                    threshold=self.threshold_policy, aggregation=self.aggregation)
 
     def greater_is_better(self) -> bool:
         return self.scorer([self.metric])[1][self.metric] == "max"
@@ -2323,15 +2402,24 @@ class _Scoring:
 
     def epoch_scorer(self, index: pd.DataFrame, threshold: float | None, *, output_kind: str) -> t.Callable | None:
         """``(y_true, proba) -> {name: value}`` on a part (``index``, its units in row order): what an array model
-        reports per epoch on that set; ``None`` when inactive."""
+        reports per epoch on that set; ``None`` when inactive.
+
+        A report chooses nothing, so a value undefined on the set this epoch is left out, the target's included,
+        by the rule a round reads its tracked metrics by (:meth:`_values`): ``models.schema.UndefinedOnData`` on
+        the whole set (one class only) leaves out every metric, a metric's ``ValueError`` (no finite prediction, a
+        calibration slope of a constant prediction) that metric alone; any other ``SchemaError`` is a refusal and
+        is raised. The chooser on the selection data (:func:`_selection`) and the round's scoring decide what the
+        fit is."""
         if not self.active:
             return None
-        fn, _ = self.scorer(self.names())
 
         def score(y_true, proba):
             rows = _selection_rows(index, proba, class_names=self.class_names, positive_class=self.positive_class,
                                    output_kind=output_kind)
-            return dict(fn(rows, threshold=threshold))
+            try:
+                return self._values(rows, threshold, {}, target_fails=False)
+            except schema.UndefinedOnData:
+                return {}
 
         return score
 
@@ -2412,7 +2500,8 @@ class _Scoring:
                 payload["undefined"] = dict(undefined)
         return runs.write_metrics(directory, payload, filesystem=self.filesystem)
 
-    def _values(self, rows: pd.DataFrame, threshold: float | None, undefined: dict[str, str]) -> dict[str, float]:
+    def _values(self, rows: pd.DataFrame, threshold: float | None, undefined: dict[str, str], *,
+                target_fails: bool = True) -> dict[str, float]:
         """The target and every tracked metric on a part's rows, in one pass where every one is defined.
 
         A ``ValueError`` from scoring a metric reads as its value undefined on these rows: the convention
@@ -2428,7 +2517,8 @@ class _Scoring:
         (``analysis.metrics.registry.MetricError`` is one), rows the scorer refuses -- is a refusal, never an
         undefined value, and is raised: it stops the run. Where the one pass succeeds -- every classification
         round of the experiments built, whose tracked metrics are defined wherever their target is -- the values
-        are its.
+        are its. ``target_fails=False`` (a per-epoch report, :meth:`epoch_scorer`, which chooses nothing) records
+        an undefined target in ``undefined`` as a tracked one, never raising.
         """
         fn, _ = self.scorer(self.names())
         try:
@@ -2447,7 +2537,7 @@ class _Scoring:
             except schema.SchemaError:
                 raise
             except ValueError as error:  # a metric function's own: the value is undefined on these rows
-                if name == self.metric:
+                if name == self.metric and target_fails:
                     raise schema.UndefinedOnData(str(error) or type(error).__name__) from error
                 undefined[name] = str(error) or type(error).__name__
         return values
@@ -2583,6 +2673,8 @@ def _fit_array_job(entry, params, base: runs.RunSpec, source: "ArraySource", *, 
     keeper = None
     tentative = keep is not None and keep.keeps_select
     deployable = keep is not None and keep.deployable
+    # The deployable model or a scoring model: the job's own model round keeps its weights (kept.json: deployable only).
+    keeping = keep is not None and keep.keeps_model
 
     def setting_of(candidate: dict) -> tuple[dict, int, dict, str]:
         """A candidate's setting: the network's parameters (without ``max_epochs``), its epoch budget, the resolved
@@ -2639,7 +2731,8 @@ def _fit_array_job(entry, params, base: runs.RunSpec, source: "ArraySource", *, 
         pieces = {k: arrays.standardise(v, transform, fitted_on=fitted_on) for k, v in pieces.items()}
         tune = supervised.TuneSet.from_inputs(pieces["tune"], targets(pieces["tune"]), weights(pieces["tune"]))
         chooser = _selection(base.selection, scoring.scorer, pieces["tune"].index, class_names=class_names,
-                             positive_class=positive_class, output_kind=array_output_kind)
+                             positive_class=positive_class, output_kind=array_output_kind,
+                             threshold=scoring.threshold_for(units_fit) if scoring.active else None)
         watch = None
         if not trial_context.is_null(context):
             watch = {"fit": watched(pieces["fit"], units_fit), "select": watched(pieces["tune"], units_fit)}
@@ -2807,7 +2900,7 @@ def _fit_array_job(entry, params, base: runs.RunSpec, source: "ArraySource", *, 
                                     overwrite=bool(rounds_kw.get("overwrite")) and select_round.state != "fitted",
                                     rescore=bool(rounds_kw.get("rescore")), filesystem=filesystem, rebuild=rebuild,
                                     outputs=outputs, class_names=class_names, positive_class=positive_class,
-                                    keep=deployable, key=entry.key)
+                                    keep=keeping, key=entry.key)
         if not before:
             states.append("fitted")
         chosen.update(manifest.get("chosen") or {})
@@ -2868,8 +2961,8 @@ def _fit_array_job(entry, params, base: runs.RunSpec, source: "ArraySource", *, 
                                    "scored": list(parts["evaluate"])},
                             outputs=outputs, class_names=class_names, positive_class=positive_class,
                             n_fit_units=int(len(units_fit) + len(units_tune)), n_fit_participants=int(len(set(both_ids))),
-                            n_scored_units=int(len(units_predict)), device=device, keep=deployable,
-                            ensure=deployable, **rounds_kw)
+                            n_scored_units=int(len(units_predict)), device=device, keep=keeping,
+                            ensure=keeping, **rounds_kw)
     states.append(refit_round.state)
     chosen["n_refit_units"] = int(len(units_fit) + len(units_tune))
     chosen["n_refit_participants"] = int(len(set(both_ids)))
@@ -2887,7 +2980,7 @@ class FinalFailed(ValueError):
 
 
 def choose_final(outcomes: t.Sequence[FitOutcome], *, greater_is_better: bool, seed: int,
-                 searched: bool) -> dict[str, t.Any]:
+                 searched: bool, recorded: t.Callable[[str], bool] | None = None) -> dict[str, t.Any]:
     """``nested_cv``'s final setting under ``inner: "holdout"``: the best mean over the outer rounds.
 
     ``grid`` and ``random`` draw one candidate sequence in every outer round
@@ -2896,6 +2989,14 @@ def choose_final(outcomes: t.Sequence[FitOutcome], *, greater_is_better: bool, s
     round compete. Settings tied at the best mean are drawn among with the
     rung's ``seed`` (``search.choose``). A rung that searched nothing has
     one setting, chosen whatever its scores.
+
+    ``recorded`` (a setting's hash → whether its final round is complete), on
+    a rescore only, which never fits: where the draw falls on a setting with no
+    final round while another setting tied at the best has one, that one is
+    taken, so a rule that widens a tie (scores equal up to rounding) does not
+    leave a recorded experiment unable to rescore. Asked only when settings tie.
+    A first run and a rerun draw with the seed, whatever else the root holds
+    (a round is shared by every experiment that fits it).
 
     Returns
     -------
@@ -2933,6 +3034,8 @@ def choose_final(outcomes: t.Sequence[FitOutcome], *, greater_is_better: bool, s
     order = sorted(common)
     means = {h: float(np.mean([float(o.settings[h]["score"]) for o in outcomes])) for h in order}
     index, tied = search_mod.choose([means[h] for h in order], greater_is_better=greater_is_better, seed=seed)
+    if recorded is not None and len(tied) > 1 and not recorded(order[index]):
+        index = next((i for i in tied if recorded(order[i])), index)
     setting = order[index]
     per_round = [o.settings[setting] for o in outcomes]
     return {"setting": setting, "candidate": dict(per_round[0]["candidate"]), "score": means[setting],
@@ -2964,6 +3067,7 @@ def fit_final(
     memory_limit_bytes: int | None = None,
     context: trial_context.ContextFactory | None = None,
     keep: t.Any = None,
+    given: t.Collection[str] | None = None,
 ) -> FitOutcome:
     """``nested_cv``'s final round under ``inner: "holdout"`` without a ``bayes`` search.
 
@@ -3005,11 +3109,31 @@ def fit_final(
     key = spec.model["key"]
     entry = registry.MODELS.get(key)
     is_table = entry.spec is not None and entry.spec.input_kind == "table"
-    choice = choose_final(outcomes, greater_is_better=greater_is_better, seed=int(spec.seed), searched=searched)
-    params = {k: v for k, v in spec.model.items() if k != "key"}
+    params = open_count_defaults(key, {k: v for k, v in spec.model.items() if k != "key"}, given)
     from riseup.models import search as search_mod
 
-    if entry.spec is not None and entry.spec.level == "key":
+    clustering = entry.spec is not None and entry.spec.level == "key"
+
+    def recorded(setting_hash: str) -> bool:
+        """Whether this setting's final round is complete on the root (``choose_final``'s ``recorded``)."""
+        candidate = outcomes[0].settings[setting_hash]["candidate"]
+        merged = search_mod.merge_setting(params, candidate)
+        if clustering:
+            round_h = round_spec(spec, role="final", fit_ids=_cluster_final_ids(spec, inputs, units),
+                                 params=resolve_params(key, merged))
+        else:
+            counts_h = [int(n) for o in outcomes for n in o.settings[setting_hash]["iterations"] if n is not None]
+            stops_h = (not is_table) or registry.MODELS.build(key, **merged).uses_tuning_fold
+            ids_h = _in_units_order(units).reset_index(drop=True)[_PID].astype(str).to_numpy()
+            round_h = round_spec(spec, role="final", fit_ids=ids_h, params=resolve_params(key, merged),
+                                 iterations=refit_iterations(counts_h) if stops_h and counts_h else None)
+        run_id = runs.find_round(root, round_h, outer=runs.FINAL, filesystem=filesystem)
+        return runs.run_state(runs.run_dir(root, run_id), filesystem=filesystem) == "complete"
+
+    choice = choose_final(outcomes, greater_is_better=greater_is_better, seed=int(spec.seed), searched=searched,
+                          recorded=recorded if rescore else None)
+
+    if clustering:
         return _fit_final_cluster(root, spec=spec, choice=choice, inputs=inputs, units=units, parts=parts,
                                   overwrite=overwrite, rescore=rescore, command=command, filesystem=filesystem,
                                   context=context, keep=keep)
@@ -3041,7 +3165,7 @@ def fit_final(
         def fitter(context):
             model = registry.MODELS.build(key, **fitted_setting)
             model.fit(X, y, weights, n_classes=len(class_names), seed=spec.seed, context=context,
-                      people={"fit": int(len(set(ids)))})
+                      people={"fit": int(len(set(ids)))}, groups=ids)
             return _RoundResult(output_kind=model.output_kind, select=(pooled_keys, pooled_proba),
                                 chosen={**model.chosen(), **chosen}, chosen_iteration=n_iterations, model=model)
     else:
@@ -3068,6 +3192,16 @@ def fit_final(
                       trials=pd.DataFrame(columns=list(runs.TRIALS_COLUMNS)).astype(runs.TRIALS_DTYPES),
                       chosen=chosen, select_predictions=select_table, search=None,
                       settings={}, kept=outcome.run_id if deployable else None)
+
+
+def _cluster_final_ids(spec: runs.RunSpec, inputs: t.Any, units: pd.DataFrame) -> np.ndarray:
+    """A clustering rung's final round's fit ids: one per pooled key, in the units table's order, as
+    :func:`_fit_final_cluster` fits them."""
+    from riseup.models.data import tabular as tabular_data
+
+    task_level, pool = _cluster_level(spec)
+    rows = _in_units_order(units).reset_index(drop=True)
+    return tabular_data.pool(inputs.take(rows), rows, level=task_level, pool=pool).keys[_PID].astype(str).to_numpy()
 
 
 def _fit_final_cluster(root, *, spec: runs.RunSpec, choice: t.Mapping[str, t.Any], inputs: t.Any, units: pd.DataFrame,
@@ -3129,7 +3263,8 @@ def _fit_final_array(entry, resolved: t.Mapping[str, t.Any], spec: runs.RunSpec,
     Its learning rate follows the schedule every outer round's select round ran: over the rung's ``max_epochs``,
     stopped at the chosen count (``ArrayModelBase.scheduled_rates``), so at each fraction of each epoch it is what
     those rounds' rates were, whichever round. A scheduler reading the tuning score (``plateau``) is refused here:
-    its trajectories differ by outer round, and which one a final round replays is not decided."""
+    its trajectories differ by outer round. The rule for it is settled but not built: the final round would replay
+    the median of the outer rounds' rates."""
     from riseup.models.data import arrays
     from riseup.models.supervised import base as supervised
     from riseup.models.tasks import units as task_units
@@ -3165,8 +3300,8 @@ def _fit_final_array(entry, resolved: t.Mapping[str, t.Any], spec: runs.RunSpec,
         rates = net.scheduled_rates(len(targets), max_epochs=max_epochs, n_epochs=int(epochs))
     except ValueError as error:
         raise ValueError(f"rung model {entry.key!r}: nested_cv's final round has no tuning fold and K outer rounds' "
-                         f"learning-rate trajectories, and which of them it would replay is not decided "
-                         f"(it is decided for the refit only): {error}") from error
+                         f"learning-rate trajectories; it would replay the median of the outer rounds' rates, a "
+                         f"rule settled but not built (a refit replays its one select round's): {error}") from error
     net.fit(extra.pop("values"), extra.pop("mask"), targets, weights, tune=None, selection=None, device=device,
             seed=spec.seed, max_epochs=int(epochs), **_array_classes(output_kind, class_names), progress=False,
             context=context, watch=watch, rates=rates, **extra)
@@ -3228,10 +3363,12 @@ def fit(
     deadline: float | None = None,
     keep: t.Any = None,
     final: bool = False,
+    given: t.Collection[str] | None = None,
     trial_spec: runs.RunSpec | None = None,
     trial_role: str | None = None,
     own_target: dict | None = None,
     target_kind: str = "classes",
+    unit_aggregation: str | None = None,
 ) -> FitOutcome:
     """Fit one job -- one rung's outer round -- onto the run tree, skipping every round already complete.
 
@@ -3333,9 +3470,11 @@ def fit(
         (``--search-hours``): the search pauses, its record says
         so, and :class:`~riseup.models.search.SearchPaused` is raised.
     keep : kept.KeepPlan, optional
-        What the job keeps: its deployable model, and its
-        select rounds' weights under ``top_k`` or ``all``. ``None`` keeps
-        nothing.
+        What the job keeps: its deployable model, its scoring model
+        (``scoring``: the refit, or the chosen select round without a refit,
+        with no ``kept.json``), and its select rounds' weights under
+        ``top_k`` or ``all``. ``None`` keeps nothing. A clustering job keeps
+        its deployable model and select weights only.
     final : bool
         ``nested_cv``'s final round by its inner scheme (a table
         model): ``inner`` runs over every part, and the chosen setting's fit
@@ -3355,6 +3494,10 @@ def fit(
     target_kind : str
         The task's target kind (``classes``, or ``none`` without a labelling):
         the columns a clustering round's selection rows carry.
+    unit_aggregation : str, optional
+        The experiment's ``level_aggregation.units``. The scoring configuration
+        holds it under a vote only (``runs.metrics_scoring``), so a vote's
+        selection scores and search records are never a mean's.
 
     Returns
     -------
@@ -3392,7 +3535,7 @@ def fit(
     available, reason = registry.MODELS.availability(key)
     if not available:
         raise ValueError(f"model {key!r} is unavailable: {reason}")
-    params = {k: v for k, v in spec.model.items() if k != "key"}
+    params = open_count_defaults(key, {k: v for k, v in spec.model.items() if k != "key"}, given)
     level = (spec.level or "unit").split(":", 1)[0]
     is_table = entry.spec is not None and entry.spec.input_kind == "table"
     unlabelled = not task_units.target_columns_in(units_fit)
@@ -3422,7 +3565,7 @@ def fit(
     scoring = _Scoring(scorer=selection_scorer, target=dict(target) if target else None, tracked=tuple(tracked),
                        threshold_policy=dict(threshold_policy) if threshold_policy else None,
                        round_threshold=round_threshold, class_names=tuple(class_names), positive_class=positive_class,
-                       task_level=task_spec.get("level"), filesystem=filesystem)
+                       task_level=task_spec.get("level"), filesystem=filesystem, aggregation=unit_aggregation)
     if clustering:
         if spec.weighting != "none":
             raise ValueError(f"model {key!r} takes no sample weights; refused for a weighted fit (a clustering rung "

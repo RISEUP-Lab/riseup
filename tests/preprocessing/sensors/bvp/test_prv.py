@@ -11,9 +11,12 @@ non-integer sample positions, because it is the reason `beats.detect_beats`
 returns peak positions twice and the reason `hr_avg` deliberately reads the
 other one.
 
-The rest pins the window tiling, the validity rules, and the rule that a
-measurement which does not exist comes back null rather than zero.
+The rest pins the window tiling, the validity rules, the rule that a
+measurement which does not exist comes back null rather than zero, and the
+split of the beat train at the holes of a recording.
 """
+
+import functools
 
 import numpy as np
 import pandas as pd
@@ -667,3 +670,358 @@ def test_coverage_is_the_sum_of_intervals_not_the_span():
     out = prv.summarise_episode(burst, start_s=0.0, end_s=300.0, min_window_quality=None)
     assert out["prv_n_windows_valid"] == 0
     assert out["prv_rmssd_mean"] is None
+
+
+# --- recording holes ---------------------------------------------------------
+#
+# Variability is measured on uninterrupted beat series (Task Force 1996). A hole
+# in the recording, a stretch the device wrote no samples for, splits the beat
+# train: each stretch between holes is corrected on its own, no interval joins
+# two stretches, and a window holding a hole is judged by the usual rules on the
+# beats of both sides. A recording without a hole is measured as if no hole had
+# been looked for, which the first tests pin, value for value, on the sessions
+# demo.
+
+DEMO_FS = 64
+
+
+@functools.lru_cache(maxsize=1)
+def _demo_pulse():
+    """The first demo participant's pulse wave and the local time of its first
+    sample: the ``bvp.csv`` that ``python -m riseup.run.demo --kind sessions
+    --participants 4`` writes for ``sub-demo-001``, made in memory."""
+    from riseup.demo import cohort, sessions
+
+    planned = sessions.plan_sessions(sessions.DEFAULT_SEED, n_participants=4)
+    rng = cohort.person_rng(sessions.DEFAULT_SEED, sessions.STREAMS["bvp"], int(planned.people.index[0]))
+    return sessions.bvp_au(planned.minutes(0), rng, fs=DEMO_FS), planned.session_start(0)
+
+
+def _demo_chunk(first_s, length_s, *, holes=()):
+    """``length_s`` seconds of the demo pulse from ``first_s`` after the session
+    starts, as ``epoch_session`` takes them. For each ``(at_s, hole_s)``,
+    counted from the chunk's start, the samples are left out with their times,
+    so the time axis jumps across the hole as a recording's does."""
+    from riseup.preprocessing import rawsignal
+
+    signal, start = _demo_pulse()
+    first = int(first_s * DEMO_FS)
+    index = np.arange(first, first + int(length_s * DEMO_FS))
+    keep = np.ones(index.size, dtype=bool)
+    for at_s, hole_s in holes:
+        keep[int(at_s * DEMO_FS):int((at_s + hole_s) * DEMO_FS)] = False
+    index = index[keep]
+    return pd.DataFrame(
+        {
+            rawsignal.TIME_COLUMN: start + pd.to_timedelta(index / DEMO_FS, unit="s"),
+            rawsignal.BVP_COLUMN: signal[index],
+        }
+    )
+
+
+def _demo_night(tso_start, length_s):
+    return pd.DataFrame(
+        {
+            "night_date": [pd.Timestamp("2025-02-03")],
+            "tso_start": [tso_start],
+            "tso_end": [tso_start + pd.Timedelta(seconds=length_s)],
+        }
+    )
+
+
+def _channels(row):
+    return {name: (row[name].item() if hasattr(row[name], "item") else row[name]) for name in prv.PRV_CHANNELS}
+
+
+#: An hour of the demo's first night, 01:00 to 02:00, with no hole: what
+#: ``summarise_episode`` measures from the peaks as a user computes them
+#: (``peak_index_refined / fs``), and what ``epoch_session`` measures from the
+#: same samples, whose beat times it reads from the time axis. Pinned exactly:
+#: splitting at holes must not move a recording that has none by a bit. A new
+#: NeuroKit2 release that moves them calls for a re-pin, made on the release
+#: before it with the same code; a change to the sessions demo that moves this
+#: pulse calls for one measured with the code from before holes were split.
+DEMO_HOUR_SUMMARY = {
+    "prv_rmssd_mean": 31.827456236159946,
+    "prv_rmssd_sd": 1.9554896454094988,
+    "prv_sdnn_mean": 29.640264006509042,
+    "prv_sdnn_sd": 4.519660313347795,
+    "prv_n_windows_valid": 12,
+    "prv_n_windows_total": 12,
+    "prv_window_length_s": 300,
+}
+DEMO_HOUR_NIGHT = {
+    "prv_rmssd_mean": 31.827456236159975,
+    "prv_rmssd_sd": 1.9554896454095205,
+    "prv_sdnn_mean": 29.640264006509067,
+    "prv_sdnn_sd": 4.519660313347794,
+    "prv_n_windows_valid": 12,
+    "prv_n_windows_total": 12,
+    "prv_window_length_s": 300,
+}
+
+#: 01:00 to 01:20 of the same night, in forty minutes of signal (00:50 to
+#: 01:30) with a 2 s hole at 00:55 and a 3 s hole at 01:25: every hole outside
+#: the night. Pinned as measured when holes were not split, to the bit.
+DEMO_NIGHT_HOLES_OUTSIDE = {
+    "prv_rmssd_mean": 31.784785764685495,
+    "prv_rmssd_sd": 1.335354422351866,
+    "prv_sdnn_mean": 29.137963818910485,
+    "prv_sdnn_sd": 3.9666408466360656,
+    "prv_n_windows_valid": 4,
+    "prv_n_windows_total": 4,
+    "prv_window_length_s": 300,
+}
+
+
+def test_a_recording_with_no_hole_is_measured_to_the_bit_as_before():
+    from riseup.preprocessing.sensors import bvp
+    from riseup.preprocessing.sensors.bvp import quality
+
+    chunk = _demo_chunk(5 * 3600, 3600)
+    values = chunk["bvp"].to_numpy(dtype=float)
+    detected = beats.detect_beats(values, fs=DEMO_FS)
+    peak_time_s = detected["peak_index_refined"] / DEMO_FS
+    summary = prv.summarise_episode(
+        peak_time_s,
+        start_s=0.0,
+        end_s=3600.0,
+        quality_time_s=np.arange(values.size) / DEMO_FS,
+        quality_value=quality.pulse_quality(detected["cleaned"], detected["peak_index"], fs=DEMO_FS),
+    )
+    assert summary == DEMO_HOUR_SUMMARY
+
+    corrected = prv.correct_beats(peak_time_s[peak_time_s < 3600.0])
+    assert (corrected["n_artefacts"], corrected["time_s"].size) == (42, 3460)
+    assert not corrected["stretch"].any()
+
+    result = bvp.epoch_session(chunk, epoch_length_s=60, sleep_windows=_demo_night(chunk["time"].iloc[0], 3600))
+    assert result["qc"]["n_breaks"] == 0
+    assert _channels(result["nights"].iloc[0]) == DEMO_HOUR_NIGHT
+
+
+def test_holes_outside_the_night_change_nothing():
+    from riseup.preprocessing.sensors import bvp
+
+    chunk = _demo_chunk(4 * 3600 + 50 * 60, 40 * 60, holes=[(5 * 60, 2), (35 * 60, 3)])
+    night = _demo_night(_demo_pulse()[1] + pd.Timedelta(hours=5), 20 * 60)
+    result = bvp.epoch_session(chunk, epoch_length_s=60, sleep_windows=night)
+    assert result["qc"]["n_breaks"] == 2
+    assert _channels(result["nights"].iloc[0]) == DEMO_NIGHT_HOLES_OUTSIDE
+
+    # And on the beats alone: holes outside the episode, or none named, give
+    # the result of a call without holes, exactly.
+    times = _beat_times(30, duration_s=900.0, seed=47)
+    plain = prv.summarise_episode(times, start_s=100.0, end_s=700.0, min_window_quality=None)
+    assert plain["prv_n_windows_valid"] > 0
+    for outside in ([50.0, 800.0], [], np.array([-3.0])):
+        assert prv.summarise_episode(
+            times, start_s=100.0, end_s=700.0, breaks_s=outside, min_window_quality=None
+        ) == plain
+
+
+@pytest.mark.parametrize("hole_s", [2, 3])
+def test_a_short_hole_is_not_read_as_beats(monkeypatch, hole_s):
+    """A hole of two or three seconds cut into five minutes of the demo.
+
+    The artefact correction reads a short hole as a missed beat and fills it
+    with intervals inside the plausible range; measured that way, the window's
+    RMSSD rose from 33 to 52 ms (2 s) and 55 ms (3 s), its SDNN to 71 ms
+    (3 s), and the window was kept. Split at the hole, each side is corrected
+    as the uninterrupted stretch it is, nothing is put into the hole, and the
+    window's values are those of the two sides' intervals alone, within a
+    millisecond of the five minutes without the hole.
+    """
+    from riseup.preprocessing.sensors import bvp
+
+    first = 5 * 3600
+    intact_chunk = _demo_chunk(first, 300)
+    holed_chunk = _demo_chunk(first, 300, holes=[(150, hole_s)])
+    night = _demo_night(intact_chunk["time"].iloc[0], 300)
+    intact = bvp.epoch_session(intact_chunk, epoch_length_s=60, sleep_windows=night)
+
+    handed = {}
+    summarise_episode = prv.summarise_episode
+
+    def spy(peak_time_s, **kwargs):
+        handed.update(peak_time_s=peak_time_s, **kwargs)
+        return summarise_episode(peak_time_s, **kwargs)
+
+    monkeypatch.setattr(prv, "summarise_episode", spy)
+    holed = bvp.epoch_session(holed_chunk, epoch_length_s=60, sleep_windows=night)
+    assert holed["qc"]["n_breaks"] == 1
+
+    got, want = holed["nights"].iloc[0], intact["nights"].iloc[0]
+    assert int(got["prv_n_windows_valid"]) == 1
+    assert abs(got["prv_rmssd_mean"] - want["prv_rmssd_mean"]) < 1.0
+    assert abs(got["prv_sdnn_mean"] - want["prv_sdnn_mean"]) < 1.0
+
+    # Each side corrected on its own, as an uninterrupted stretch would be.
+    times, (hole,) = handed["peak_time_s"], handed["breaks_s"]
+    episode = times[(times >= handed["start_s"]) & (times < handed["end_s"])]
+    split = prv.correct_beats(episode, breaks_s=[hole])
+    alone = [prv.correct_beats(episode[episode <= hole]), prv.correct_beats(episode[episode > hole])]
+    np.testing.assert_array_equal(split["time_s"], np.concatenate([side["time_s"] for side in alone]))
+    assert split["n_artefacts"] == sum(side["n_artefacts"] for side in alone)
+
+    # Nothing put into the hole: no beat between its last sample and the next.
+    sample_s = handed["quality_time_s"]
+    resumes = sample_s[np.searchsorted(sample_s, hole, side="right")]
+    assert resumes - hole > hole_s
+    assert not ((split["time_s"] > hole) & (split["time_s"] < resumes)).any()
+
+    # No interval across the hole: the values are the two sides' intervals,
+    # and the differences between successive ones, pooled.
+    intervals_ms = [np.diff(side["time_s"]) * 1000.0 for side in alone]
+    assert all(((ms > 60_000 / 220) & (ms < 60_000 / 30)).all() for ms in intervals_ms)
+    rmssd = np.sqrt(np.mean(np.concatenate([np.diff(ms) for ms in intervals_ms]) ** 2))
+    sdnn = np.std(np.concatenate(intervals_ms), ddof=1)
+    assert got["prv_rmssd_mean"] == pytest.approx(rmssd, rel=1e-9)
+    assert got["prv_sdnn_mean"] == pytest.approx(sdnn, rel=1e-9)
+
+
+def _straddling(hole_s, *, seed=43):
+    """Beats about a second apart from 0 to 300 s, none from 150 s for
+    ``hole_s`` seconds, and the stretch each lies in."""
+    rng = np.random.default_rng(seed)
+    times = np.cumsum(1.0 + rng.normal(0, 0.02, 340)) - 0.5
+    times = times[(times >= 0.0) & (times < 300.0) & ((times < 150.0) | (times >= 150.0 + hole_s))]
+    return times, (times >= 150.0).astype(np.int64)
+
+
+def _kept(times, stretch, *, artefacts=(), **rules):
+    """Whether the one window ``[0, 300)`` passes the rules, the defaults but
+    the quality check (no quality here) and what ``rules`` sets."""
+    settings = {
+        "window_length_s": 300,
+        "min_beats": prv.DEFAULT_MIN_BEATS,
+        "min_beat_coverage": prv.DEFAULT_MIN_BEAT_COVERAGE,
+        "max_artefact_fraction": prv.DEFAULT_MAX_ARTEFACT_FRACTION,
+        "hr_range_bpm": prv.DEFAULT_HR_RANGE_BPM,
+        "quality_time_s": None,
+        "quality_value": None,
+        "min_window_quality": None,
+        **rules,
+    }
+    rmssd, _ = prv._window_indices(
+        times, np.asarray(artefacts, dtype=float), [(0.0, 300.0)], stretch=stretch, **settings
+    )
+    return rmssd.size == 1
+
+
+def test_a_window_holding_a_hole_counts_the_beats_of_both_sides():
+    times, stretch = _straddling(3.0)
+    assert _kept(times, stretch, min_beats=times.size)
+    assert not _kept(times, stretch, min_beats=times.size + 1)
+
+
+def test_a_hole_adds_nothing_to_a_windows_coverage():
+    """At the default 80 %, a hole of 55 s in a five-minute window leaves it
+    covered enough and one of 65 s does not; and the share covered is the two
+    sides' intervals, the time across the hole not among them."""
+    assert _kept(*_straddling(55.0))
+    assert not _kept(*_straddling(65.0))
+
+    times, stretch = _straddling(3.0)
+    share = np.diff(times)[np.diff(stretch) == 0].sum() / 300.0
+    assert _kept(times, stretch, min_beat_coverage=share)
+    assert not _kept(times, stretch, min_beat_coverage=np.nextafter(share, 1.0))
+
+
+def test_the_pair_across_a_hole_is_neither_an_interval_nor_an_artefact():
+    """The artefact budget's share is the window's artefacts over its intervals
+    on either side of the hole. The pair across a 3 s hole implies 15 bpm;
+    counted as an implausible interval it would push the share over a budget
+    the window meets."""
+    times, stretch = _straddling(3.0)
+    artefacts = times[[10, 60, 200]]
+    n_intervals = times.size - 2  # one interval fewer than beats, on each side
+    share = artefacts.size / n_intervals
+    assert _kept(times, stretch, artefacts=artefacts, max_artefact_fraction=share)
+    assert not _kept(times, stretch, artefacts=artefacts, max_artefact_fraction=np.nextafter(share, 0.0))
+
+
+def test_a_window_holding_a_hole_measures_the_intervals_of_both_sides():
+    times, stretch = _straddling(3.0)
+    rmssd, sdnn = prv._window_indices(
+        times, np.zeros(0), [(0.0, 300.0)], stretch=stretch, window_length_s=300,
+        min_beats=prv.DEFAULT_MIN_BEATS, min_beat_coverage=prv.DEFAULT_MIN_BEAT_COVERAGE,
+        max_artefact_fraction=prv.DEFAULT_MAX_ARTEFACT_FRACTION, hr_range_bpm=prv.DEFAULT_HR_RANGE_BPM,
+        quality_time_s=None, quality_value=None, min_window_quality=None,
+    )
+    sides = [np.diff(times[stretch == k]) * 1000.0 for k in (0, 1)]
+    expected_rmssd = np.sqrt(np.mean(np.concatenate([np.diff(ms) for ms in sides]) ** 2))
+    assert rmssd.tolist() == pytest.approx([expected_rmssd], rel=1e-9)
+    assert sdnn.tolist() == pytest.approx([np.std(np.concatenate(sides), ddof=1)], rel=1e-9)
+
+
+def test_correct_beats_corrects_each_stretch_on_its_own_and_sums_the_counts():
+    """Artefacts on both sides of a 3 s hole. Unsplit, the corrector reads the
+    hole as missed beats and fills it; split, each side is corrected exactly
+    as it would be alone, and the counts add up."""
+    train = _displaced_train()
+    train[np.arange(330, 580, 25)] += 0.25
+    hole = 300.0
+    holed = train[(train <= hole) | (train > hole + 3.0)]
+
+    unsplit = prv.correct_beats(holed)
+    assert ((unsplit["time_s"] > hole) & (unsplit["time_s"] < hole + 3.0)).any()
+
+    split = prv.correct_beats(holed, breaks_s=[hole])
+    alone = [prv.correct_beats(holed[holed <= hole]), prv.correct_beats(holed[holed > hole])]
+    assert all(side["n_artefacts"] > 0 for side in alone)
+    for key in ("time_s", "artefact_time_s"):
+        np.testing.assert_array_equal(split[key], np.concatenate([side[key] for side in alone]))
+    assert split["n_artefacts"] == alone[0]["n_artefacts"] + alone[1]["n_artefacts"]
+    np.testing.assert_array_equal(
+        split["stretch"],
+        np.repeat([0, 1], [alone[0]["time_s"].size, alone[1]["time_s"].size]),
+    )
+    assert not ((split["time_s"] > hole) & (split["time_s"] < hole + 3.0)).any()
+
+
+def test_a_stretch_too_short_to_judge_passes_uncorrected():
+    """Three beats between two holes, one of them far off its rhythm: the
+    corrector needs four, so they are used as given, as a train that short
+    always was."""
+    rng = np.random.default_rng(5)
+    before = np.cumsum(1.0 + rng.normal(0, 0.02, 100))
+    island = np.array([110.0, 111.4, 112.0])
+    after = 120.0 + np.cumsum(1.0 + rng.normal(0, 0.02, 100))
+    out = prv.correct_beats(np.concatenate([before, island, after]), breaks_s=[105.0, 115.0])
+    middle = out["stretch"] == 1
+    np.testing.assert_array_equal(out["time_s"][middle], island)
+    assert not ((out["artefact_time_s"] > 105.0) & (out["artefact_time_s"] < 115.0)).any()
+
+
+def test_a_hole_that_is_no_time_is_refused_whatever_the_episode_holds():
+    with pytest.raises(ValueError, match="breaks_s must hold finite times"):
+        prv.summarise_episode(np.zeros(0), start_s=0.0, end_s=300.0, breaks_s=[np.nan])
+
+
+def test_a_peak_beside_a_hole_keeps_its_whole_sample_time():
+    """A peak on the last sample before a hole, or the first after it, was
+    placed between samples by a parabola through a sample across the hole:
+    interpolating the axis there would put the beat inside the hole. It keeps
+    its whole sample; every other peak keeps its refinement."""
+    from riseup.preprocessing.sensors import bvp
+
+    # 100 samples at 64 Hz, a hole of 2 s, 100 more: samples 99 and 100 bound it.
+    ns = np.r_[np.arange(100), 100 + 2 * DEMO_FS + np.arange(100)] * (1_000_000_000 // DEMO_FS)
+    stamps = pd.to_datetime(pd.Timestamp("2025-02-04 01:00").value + ns)
+    seconds = ns / 1e9
+    peak_index = np.array([50, 99, 100, 150])
+    refined = np.array([50.3, 99.4, 99.7, 150.2])
+
+    _, peak_s, _, breaks_s = bvp._seconds_axis(
+        stamps, refined, quality=False, breaks=np.array([99]), peak_index=peak_index
+    )
+    # Within a microsecond: the axis is interpolated in float nanoseconds since
+    # 1970, whose step is 256 ns at these dates.
+    np.testing.assert_allclose(peak_s, [seconds[50] + 0.3 / DEMO_FS, seconds[99], seconds[100],
+                                        seconds[150] + 0.2 / DEMO_FS], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(breaks_s, [seconds[99]], rtol=0, atol=1e-6)
+
+    _, unsplit, _, none = bvp._seconds_axis(stamps, refined, quality=False)
+    assert none is None
+    assert seconds[99] < unsplit[1] < seconds[100]  # inside the hole

@@ -235,14 +235,15 @@ LABELLING_MODES: tuple[str, ...] = labeling.LABEL_FILE_MODES
 UNIT_ANCHORS: tuple[str, ...] = ("calendar",)
 
 #: The target kinds built (``models.schema.TARGET_COLUMNS``, the one definition):
-#: ``classes`` (a state names a class) and ``value`` (a number, a regression task).
-#: ``order`` is reserved
+#: ``classes`` (a state names a class), ``value`` (a number, a regression task)
+#: and ``none`` (:data:`NO_TARGET`: a task with no labelling, a clustering task
+#: only, whose units carry no target). ``order`` is reserved
 #: (``models.schema.RESERVED_TARGET_COLUMNS``).
 TARGET_KINDS: tuple[str, ...] = tuple(models_schema.TARGET_COLUMNS)
 
 #: The kinds of question a task asks (module docstring): ``prediction``, the
-#: default (never written by :meth:`TaskSpec.to_dict`), and ``clustering``. Each built preset pins one
-#: (``presets.Preset.pinned``). Novelty detection and normative modelling will add their own.
+#: default (never written by :meth:`TaskSpec.to_dict`), ``clustering`` and ``novelty`` (the state task's).
+#: Each built preset pins one (``presets.Preset.pinned``). Normative modelling will add its own.
 PREDICTION: str = "prediction"
 CLUSTERING_QUESTION: str = "clustering"
 #: The state task's question:
@@ -734,8 +735,9 @@ def load(source: str | pathlib.Path | t.Mapping[str, t.Any]) -> TaskSpec:
     unknown = sorted(set(raw) - set(_REQUIRED_FIELDS) - set(_OPTIONAL_FIELDS) - set(STATE_FIELDS)
                      - set(STATE_OPTIONAL_FIELDS))
     if unknown:
-        _fail(f"unknown field(s) {unknown}; a task spec holds {sorted(_REQUIRED_FIELDS + _OPTIONAL_FIELDS)}. "
-              "Signals, rungs, protocol and metrics belong to the experiment spec")
+        _fail(f"unknown field(s) {unknown}; a task spec holds {sorted(_REQUIRED_FIELDS + _OPTIONAL_FIELDS)}, and "
+              f"the state task's also {sorted(STATE_FIELDS + STATE_OPTIONAL_FIELDS)} (its own, refused on any "
+              "other task). Signals, rungs, protocol and metrics belong to the experiment spec")
     if "task" not in raw:
         _fail("missing required field(s) ['task']: it names the preset the spec's axes are read through")
 

@@ -7,7 +7,9 @@ each with its state, its command, the recipe it ran (the page's word for a spec:
 experiment found is the **Results** tab's. A recorded experiment can be the start of a new one:
 **Start a new experiment from this one** puts its spec, as it ran, into the Study design and
 Models forms (``study_design.open_recorded``), where its label file, classes, groupings or
-models are changed and it is saved under a new name.
+models are changed and it is saved under a new name. An experiment applying kept models, which the
+Results tab does not list, says beside its recipe whom each model was scored on
+(``viz.views.results.applied_scoring_words``, from its record's ``scored_on``).
 """
 
 from __future__ import annotations
@@ -73,7 +75,11 @@ def _render_recorded(root: str, filesystem) -> None:
     picked = st.selectbox("Its recipe, as it ran", ids, index=None, key=f"{_KEY}.record.{root}",
                           format_func=options.get, placeholder="Choose an experiment")
     if picked:
-        st.code(json.dumps(cache.experiment_record(root, picked, filesystem).get("spec"), indent=2), language="json")
+        record = cache.experiment_record(root, picked, filesystem)
+        st.code(json.dumps(record.get("spec"), indent=2), language="json")
+        scored = results_view.applied_scoring_words(record)
+        if scored:
+            st.markdown(results_view.APPLIED_SCORING_HEADING + "\n\n" + "\n".join(f"- {line}" for line in scored))
         st.button("Start a new experiment from this one", key=f"{_KEY}.do.reuse.{root}", type="primary",
                   on_click=_reuse, args=(root, picked, filesystem),
                   help="Opens it on Study design and Models as it ran: change its labels, groups or models, save "

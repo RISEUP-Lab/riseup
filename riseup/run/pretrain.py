@@ -70,7 +70,8 @@ weights. The same
 command therefore names the same directory, and the runner says which state it
 found: a **complete** run is refused with exit 3 (``--overwrite-run`` discards
 it), a crashed or stopped one is **resumed** from its latest checkpoint with no
-flag, and a live one is refused with exit 4 by the run marker. ``--resume
+flag, and a live one is refused with exit 4 by the run marker, as is any run
+while another run writes the tables or the split it reads. ``--resume
 <run_id>`` is the explicit form: the configuration is read back from that run's
 manifest and must still hash to it.
 
@@ -101,7 +102,7 @@ openmp.load_torch_first()  # before riseup.preprocessing, which loads skdh
 # isort: on
 
 from riseup.preprocessing import schema
-from riseup.preprocessing.io import budget, paths, workbench
+from riseup.preprocessing.io import budget, paths, run_marker, workbench
 from riseup.run import _entry
 
 resolve = workbench.resolve_data_root
@@ -269,16 +270,15 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    refused = _entry.retired_flag_refusal(args)
-    if refused is not None:
-        print(refused, file=sys.stderr)
-        return 2
 
     try:
         root, filesystem = resolve(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
 
     from riseup.models import pretrain as verb
     from riseup.models.io import runs
@@ -347,6 +347,13 @@ def run(args: argparse.Namespace) -> int:
         planned = dataclasses.replace(
             planned, norm_shards=[int(s) for s in manifest["normalisation"]["shards"]]
         )
+    # The model, the objective, the reader and the plan must fit together; refused here, the dry run
+    # included, so a dry run never names a run the real one would refuse.
+    try:
+        verb.check_configuration(reader_config, train_config, planned)
+    except ValueError as error:
+        print(f"bad configuration: {error}", file=sys.stderr)
+        return 2
 
     entry = registry.MODELS.get(train_config.model)
     available, reason = registry.MODELS.availability(train_config.model)
@@ -358,7 +365,7 @@ def run(args: argparse.Namespace) -> int:
     def counted(n: int) -> str:
         return f"{n:,}"
 
-    print(f"store root       : {root}")
+    print(f"dataset folder   : {root}")
     print(f"reading          : {'local root' if filesystem is None else 'remote store'}")
     print(f"deployment regime: {planned.regime or '(undeclared)'}")
     scaled = ("median/IQR-scaled over the pre-training set's worn hours" if planned.statistic == "robust"
@@ -458,25 +465,29 @@ def run(args: argparse.Namespace) -> int:
         )
 
     try:
-        manifest = verb.pretrain(
-            reader_config,
-            train_config,
-            planned,
-            batch_size=batch_size,
-            num_workers=args.num_workers,
-            output_dir=args.output_dir,
-            resume_run_id=args.resume,
-            overwrite_run=args.overwrite_run,
-            overwrite_normalisation=args.overwrite,
-            tensorboard=not args.no_tensorboard,
-            wandb=wandb,
-            command=_entry.command_line("pretrain"),
-            byte_budget=budget.budget_in_force(args),
-        )
+        # Registered as reading the dataset for the whole run (io/run_marker): exit 4 while a run writes what it
+        # reads, and no such run starts meanwhile.
+        with run_marker.reading(root, command=_entry.command_line("pretrain"), run_directory=directory,
+                                reads=verb.dataset_reads(planned), filesystem=filesystem):
+            manifest = verb.pretrain(
+                reader_config,
+                train_config,
+                planned,
+                batch_size=batch_size,
+                num_workers=args.num_workers,
+                output_dir=args.output_dir,
+                resume_run_id=args.resume,
+                overwrite_run=args.overwrite_run,
+                overwrite_normalisation=args.overwrite,
+                tensorboard=not args.no_tensorboard,
+                wandb=wandb,
+                command=_entry.command_line("pretrain"),
+                byte_budget=budget.budget_in_force(args),
+            )
     except verb.RunComplete as error:  # the state changed between the check above and the run
         print(f"\n{error}", file=sys.stderr)
         return _entry.EXIT_ALREADY_COMPLETE
-    except ValueError as error:  # a refused normalisation, an incompatible objective
+    except ValueError as error:  # a refused normalisation, a resumed record that no longer hashes to its run
         print(f"\nREFUSED: {error}", file=sys.stderr)
         return 1
 
@@ -534,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     store = parser.add_argument_group("store")
     store.add_argument(
         "--data-root", required=True, type=_entry.dataset_root,
-        help="Canonical store root: a local path or a gs:// URI.",
+        help="The dataset folder: a local path or a gs:// URI.",
     )
     store.add_argument("--epoch-length-s", type=int, default=3600)
     store.add_argument(
@@ -623,7 +634,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shards the normalisation pass reads, spread across the store. 0 = all.",
     )
     norm.add_argument("--overwrite", action="store_true", help="Refit the root's normalisation file.")
-    _entry.add_retired_flags(norm, "--allow-small-cohort")
 
     model = parser.add_argument_group("model")
     model.add_argument("--model", choices=PRETRAINABLE_MODELS, default=None)

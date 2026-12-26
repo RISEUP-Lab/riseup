@@ -9,6 +9,8 @@ The hand fixture is two people over 100 days from 1 January 2022, both in ``task
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -49,8 +51,9 @@ def _scores(values: dict[str, dict[str, np.ndarray]]) -> pd.DataFrame:
             frames.append(pd.DataFrame({"participant_id": person, "date": DAY0 + pd.to_timedelta(cols, unit="D"),
                                         "output": output, "value": series[cols]}))
         cols = np.array(sorted(days), dtype="int64")
-        frames.append(pd.DataFrame({"participant_id": person, "date": DAY0 + pd.to_timedelta(cols, unit="D"),
-                                    "output": "burn_in", "value": 0.0}))
+        for flag in ("burn_in", "frozen"):
+            frames.append(pd.DataFrame({"participant_id": person, "date": DAY0 + pd.to_timedelta(cols, unit="D"),
+                                        "output": flag, "value": 0.0}))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -102,6 +105,22 @@ def _feature_rows(lay, scores, *, people=None):
         rows = rows.loc[rows["participant_id"].isin(people)]
     out = pd.concat([rows.assign(output="feature.x", value=1.0 - rows["value"]), rows.assign(output="domain.d")])
     return out.astype({"participant_id": "category", "output": "category"}).reset_index(drop=True)
+
+
+def test_a_dormant_days_feature_scores_reach_no_diagnostic():
+    """A feature or domain score stored on a dormant day is skipped, as the daily score of that day is."""
+    lay, scores = _hand()
+    dormant = np.zeros(lay.series.restart.shape, dtype=bool)
+    a = lay.people.get_loc("a")
+    dormant[a, 10:20] = True
+    told = dataclasses.replace(lay, series=dataclasses.replace(lay.series, dormant=dormant))
+    sums = diagnostics.OutputSums(told, ["feature.x", "domain.d"])
+    sums.add_rows(_feature_rows(told, scores))
+    plain = diagnostics.OutputSums(lay, ["feature.x", "domain.d"])
+    plain.add_rows(_feature_rows(lay, scores))
+    assert (plain.hot_n[:, a] - sums.hot_n[:, a]).tolist() == [10, 10]
+    b = lay.people.get_loc("b")
+    assert (plain.cold_n[:, b] == sums.cold_n[:, b]).all()
 
 
 def test_feature_rows_reduced_a_block_at_a_time_equal_one_block_and_carry_their_direction():
@@ -178,9 +197,9 @@ def test_a_configurations_readings_equal_the_readings_of_the_same_detector():
     lay = ev._fixture()
     det = ev._detector(lay)
     table = readings.read(lay, det, subset="task_evaluate", bootstrap_n=0, seed=0, alpha=0.05, surrogate=False)
-    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, refractory=det.refractory)
+    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, quiet_period=det.quiet_period)
     part = _part(lay, "task_evaluate", ("task_evaluate",))
-    found = diagnostics.read_alarms(lay, al, part, refractory=det.refractory,
+    found = diagnostics.read_alarms(lay, al, part, quiet_period=det.quiet_period,
                                     fractions=diagnostics.shift_fractions(lay, part, seed=0))
     assert found["sensitivity"] == ev._get(table, "sensitivity", lead_days=0, budget=None, stratum=None)["value"]
     assert found["false_alarm_rate"] == pytest.approx(
@@ -197,11 +216,11 @@ def test_the_shifted_alarms_are_the_series_shifted_by_the_drawn_fraction():
     """Moving each alarm by the shift equals shifting the series (``readings``' surrogate), draw by draw."""
     lay = ev._fixture()
     det = ev._detector(lay)
-    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, refractory=det.refractory)
+    al = diagnostics.alarms_on(lay, det.configuration, det.threshold, quiet_period=det.quiet_period)
     part = _part(lay, "task_evaluate", ("task_evaluate",))
     fractions = diagnostics.shift_fractions(lay, part, seed=3)
     found = diagnostics.shifted_sensitivity(al, part, fractions)
-    alarm = alarms.alarm_days(lay.series, det.configuration.policy, 1, det.threshold, refractory=det.refractory)
+    alarm = alarms.alarm_days(lay.series, det.configuration.policy, 1, det.threshold, quiet_period=det.quiet_period)
     scored = readings._scored(lay, det)
     starts = lay.starts
     expected = np.zeros(fractions.shape[0])
@@ -247,7 +266,7 @@ def test_the_null_maximum_is_small_only_with_a_signal(plant, small):
     observed, draws = [], []
     for threshold in (0.97, 0.98, 0.99, 0.995):
         configuration = Configuration(m=1, policy=THRESHOLD)
-        al = diagnostics.alarms_on(lay, configuration, threshold, refractory=56)
+        al = diagnostics.alarms_on(lay, configuration, threshold, quiet_period=56)
         observed.append(al.hit[part.starts].mean())
         draws.append(diagnostics.shifted_sensitivity(al, part, fractions))
     rows = diagnostics.null_max_rows({"r": np.array(observed)}, {"r": np.column_stack(draws)})
@@ -301,18 +320,38 @@ def test_the_replications_pick_is_the_best_test_fit_score_and_a_tie_is_drawn_wit
     drawn = {diagnostics.pick([a, b, c], seed=s, what="x")["key"] for s in range(20)}
     assert drawn == {"r2|M1", "r3|M2"}
     assert diagnostics.pick([a, b, c], seed=4, what="x") is diagnostics.pick([a, b, c], seed=4, what="x")
+    # A pick whose within-person reference is not above 1 is compared marked down and shown without the mark.
+    held_out = {**a, "task_fit_score": 0.9 - calibrate.NOT_ABOVE_1}
+    assert diagnostics.pick([a, held_out], seed=0, what="x") is a
+    reading = {k: 0.5 for k in ("sensitivity", "ci_low", "ci_high", "false_alarm_rate", "chance_analytic",
+                                "chance_time_shift", "chance_time_shift_p", "n_starts")}
+    row = diagnostics.replication_row("rung", {**held_out, "round": "r1", "configuration": "M1", "threshold": 0.9,
+                                               "task_fit_sensitivity": 0.9, "n_starts_task_fit": 3,
+                                               "task_select": reading})
+    assert row["task_fit_score"] == pytest.approx(0.9)
     none = diagnostics.replication_row("overall", None)
     assert none["chosen_round"] is None and np.isnan(none["task_select_sensitivity"])
+
+
+def test_the_replications_pick_counts_two_scores_a_rounding_error_apart_as_a_tie():
+    """Two ``task_fit_score``s a unit in the last place apart are one score (``models.schema.scores_tie``): the seed
+    draws between them, where exact equality always took the larger float."""
+    a = {"key": "r1|M1", "task_fit_score": 0.5833333333333333}
+    b = {"key": "r2|M1", "task_fit_score": 0.5833333333333334}
+    c = {"key": "r3|M2", "task_fit_score": 0.58}
+    drawn = {diagnostics.pick([a, b, c], seed=s, what="x")["key"] for s in range(20)}
+    assert drawn == {"r1|M1", "r2|M1"}
 
 
 def test_a_replication_candidate_reads_its_test_fit_choice_on_test_select():
     lay = _random_layout(120, plant=0.6, seed=2)
     downstream = calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0}, [1], [{"policy": "threshold"}],
-                                            refractory=56)
+                                            quiet_period=56)
     chosen = calibrate.select(lay, downstream, seed=0).chosen
     part = _part(lay)
-    al = diagnostics.alarms_on(lay, chosen.configuration, chosen.threshold, refractory=56)
-    read = diagnostics.read_alarms(lay, al, part, refractory=56, fractions=diagnostics.shift_fractions(lay, part, seed=0),
+    al = diagnostics.alarms_on(lay, chosen.configuration, chosen.threshold, quiet_period=56)
+    read = diagnostics.read_alarms(lay, al, part, quiet_period=56,
+                                   fractions=diagnostics.shift_fractions(lay, part, seed=0),
                                    weights=diagnostics.part_weights(lay, part, 100, seed=0, what="t"), alpha=0.1)
     row = diagnostics.replication_row("rung", diagnostics.replication_candidate("round-1", chosen, read))
     assert row["task_fit_sensitivity"] == pytest.approx(chosen.hit_rate)
@@ -327,7 +366,7 @@ def test_a_round_is_read_end_to_end_and_a_failed_round_says_so():
     grid = [diagnostics.RoundConfiguration(Configuration(m=1, policy=THRESHOLD), t) for t in (0.97, 0.99)]
     found = diagnostics.read_round({"task_fit": lay}, subsets_in, round_id="r", setting="{}",
                                    daily_outputs=["daily.m1"], feature_frames=None, feature_outputs=[], directions={},
-                                   configurations=grid, chosen=grid[1], selection_label="task_fit", refractory=56,
+                                   configurations=grid, chosen=grid[1], selection_label="task_fit", quiet_period=56,
                                    bootstrap_n=20, seed=0, alpha=0.1)
     assert found["draws"].shape == (readings.SURROGATE_DRAWS, 2) and found["observed"].shape == (2,)
     [rounds_row] = found["rows"]["rounds"]
@@ -338,7 +377,7 @@ def test_a_round_is_read_end_to_end_and_a_failed_round_says_so():
     failed = diagnostics.read_round({"task_fit": lay}, subsets_in, round_id="r", setting="{}",
                                     daily_outputs=["daily.m1"], feature_frames=None, feature_outputs=[],
                                     directions={}, configurations=[], chosen=None, selection_label="task_fit",
-                                    refractory=56, bootstrap_n=0, seed=0, alpha=0.1)
+                                    quiet_period=56, bootstrap_n=0, seed=0, alpha=0.1)
     [row] = failed["rows"]["rounds"]
     assert row["configuration"] is None and np.isnan(row["sensitivity"]) and row["n_starts"] == len(lay.starts)
     assert failed["draws"].shape == (readings.SURROGATE_DRAWS, 0)

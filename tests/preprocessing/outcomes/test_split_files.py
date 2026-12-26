@@ -186,7 +186,7 @@ def test_a_record_naming_another_file_is_refused(tmp_path):
 @pytest.mark.parametrize("bad, match", [
     (lambda f: f.assign(pretrain_set=f["pretrain_set"].replace("pretrain_select", "holdout")), "not among"),
     (lambda f: pd.concat([f, f.iloc[:1]], ignore_index=True), "appear twice"),
-    (lambda f: f.drop(columns="pretrain_set"), "lacks"),
+    (lambda f: f.drop(columns="participant_id"), r"lacks the column\(s\) \['participant_id'\]"),
 ])
 def test_a_malformed_file_is_refused(tmp_path, bad, match):
     write_split(tmp_path, bad(_frame(ROWS)), frozen=False)
@@ -350,6 +350,26 @@ def test_malformed_matched_sets_are_refused(tmp_path, rows, match):
     root = write_matched(tmp_path, _sets(rows))
     with pytest.raises(ValueError, match=match):
         split_files.read_matched_sets(split_files.read_frozen_split(root, "my_split_v1"), root)
+
+
+def test_force_full_read_lifts_the_budget_on_a_split_and_its_matched_sets(tmp_path, monkeypatch):
+    """The budget a run was given (or the default, which ``None`` means, read at call time) refuses both files, and
+    ``force_full_read`` lifts it, as on every other priced read."""
+    from riseup.preprocessing.io import budget
+
+    root = write_matched(tmp_path, _sets(SETS))
+    with pytest.raises(budget.OverBudget, match="byte budget"):
+        split_files.read_frozen_split(root, "my_split_v1", byte_budget=10)
+    frozen = split_files.read_frozen_split(root, "my_split_v1", byte_budget=10, force_full_read=True)
+    with pytest.raises(budget.OverBudget, match="byte budget"):
+        split_files.read_matched_sets(frozen, root, byte_budget=10)
+    assert len(split_files.read_matched_sets(frozen, root, byte_budget=10, force_full_read=True)) == 4
+    monkeypatch.setattr(budget, "BYTE_BUDGET_WARN", 10)
+    with pytest.raises(budget.OverBudget, match="byte budget"):
+        split_files.read_frozen_split(root, "my_split_v1")
+    with pytest.raises(budget.OverBudget, match="byte budget"):
+        split_files.read_matched_sets(frozen, root)
+    assert len(split_files.read_frozen_split(root, "my_split_v1", force_full_read=True).frame) == len(MATCH_ROWS)
 
 
 def test_a_split_without_matched_sets_says_so(root):
@@ -833,3 +853,206 @@ def test_adding_subsets_carries_an_earlier_marker_forward_unchanged(tmp_path):
     assert {k: v for k, v in record.items() if k not in added} == first
     on_disk = json.loads((tmp_path / "splits" / split_files.frozen_record_file("mine_v1")).read_text(encoding="utf-8"))
     assert on_disk == record and split_files.read_frozen_split(tmp_path, "mine_v1").subsets_frozen
+
+
+# --- a file without pretrain_set ---------------------------------------------------------
+
+
+def _every_column():
+    """A split file holding every column a split may: the three pre-training sets and one person in none, folds,
+    task sets and a study's own column."""
+    return pd.DataFrame({
+        "participant_id": ["p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08"],
+        "pretrain_set": ["pretrain_fit", "pretrain_select", None, "pretrain_held_out", "pretrain_held_out",
+                         "pretrain_held_out", "pretrain_held_out", "pretrain_held_out"],
+        "task_fold": pd.array([None, None, None, 0, 1, 2, 0, 1], dtype="Int64"),
+        "task_set": [None, None, None, "task_evaluate", "task_select", "task_fit", "task_evaluate", "task_select"],
+        "site": ["a", "b", "a", "b", "a", "b", "a", "b"],
+    })
+
+
+def _all_held_out():
+    """Everyone held out from pre-training, in three folds and the three task sets."""
+    return pd.DataFrame({
+        "participant_id": ["p01", "p02", "p03", "p04", "p05", "p06"],
+        "pretrain_set": ["pretrain_held_out"] * 6,
+        "task_fold": pd.array([0, 1, 2, 0, 1, 2], dtype="Int64"),
+        "task_set": ["task_evaluate", "task_select", "task_fit"] * 2,
+    })
+
+
+def test_a_file_with_pretrain_set_keeps_its_identity_and_its_frame(tmp_path):
+    """Pinned as the reader gave them before the column became optional: a file that has it is read as before."""
+    split_files.freeze_split(tmp_path, "pinned", _every_column(), provenance={"strategy": "supplied"})
+    read = split_files.read_frozen_split(tmp_path, "pinned")
+    assert read.assignment_hash == read.record["assignment_hash"] == "3718763d284cc40a"
+    assert read.fold_assignment_hash == "518df8ee05598f2f" and read.subset_assignment_hash == "71ef1333581b0d66"
+    assert splits.frozen_split_id(name="pinned", assignment_hash=read.assignment_hash) == "bb5734381d73a8f4"
+    assert read.parts == {"pretrain_fit": ["p01"], "pretrain_select": ["p02"],
+                          "pretrain_held_out": ["p04", "p05", "p06", "p07", "p08"]}
+    assert {c: str(t) for c, t in read.frame.dtypes.items()} == {
+        "participant_id": "string", "pretrain_set": "string", "task_fold": "Int64", "task_set": "string",
+        "site": "object"}
+    expected = _every_column()
+    assert read.frame.astype(object).where(read.frame.notna(), None).to_dict("list") == (
+        expected.astype(object).where(expected.notna(), None).to_dict("list"))
+
+
+def test_a_file_without_pretrain_set_holds_everyone_out_of_pretraining(tmp_path):
+    """Read as the column filled with pretrain_held_out: the same people in each set, fold and task set, so the
+    same fingerprints, and the column comes back after participant_id."""
+    with_column = _all_held_out()
+    write_split(tmp_path, with_column.drop(columns="pretrain_set"), frozen=False)
+    read = split_files.read_frozen_split(tmp_path, "my_split_v1", allow_unfrozen=True)
+    assert read.parts == {"pretrain_fit": [], "pretrain_select": [],
+                          "pretrain_held_out": ["p01", "p02", "p03", "p04", "p05", "p06"]}
+    assert read.assignment_hash == splits.assignment_hash(splits.parts_from_frame(with_column)) == "4fbf07007c9f1020"
+    assert read.fold_assignment_hash == splits.fold_assignment_hash(splits.folds_from_frame(with_column))
+    assert read.subset_assignment_hash == splits.subset_assignment_hash(splits.subsets_from_frame(with_column))
+    assert list(read.frame.columns) == ["participant_id", "pretrain_set", "task_fold", "task_set"]
+    assert str(read.frame["pretrain_set"].dtype) == "string"
+    assert read.frame["pretrain_set"].tolist() == ["pretrain_held_out"] * 6
+    assert read.task_sets.to_dict() == dict(zip(with_column["participant_id"], with_column["task_set"]))
+
+
+def test_a_frame_without_pretrain_set_freezes_to_the_split_with_it_and_is_written_with_it(tmp_path):
+    with_column = _all_held_out()
+    record = split_files.freeze_split(tmp_path, "mine", with_column.drop(columns="pretrain_set"),
+                                      provenance={"strategy": "supplied"})
+    assert record["assignment_hash"] == splits.assignment_hash(splits.parts_from_frame(with_column))
+    on_disk = pd.read_parquet(tmp_path / "splits" / "mine.parquet")
+    assert on_disk["pretrain_set"].tolist() == ["pretrain_held_out"] * 6
+    # The same split: freezing the frame with the column filled finds it frozen already, and writes nothing.
+    done = {}
+    again = split_files.freeze_split(tmp_path, "mine", with_column, provenance={"strategy": "other"}, report=done)
+    assert again == record and done["written"] is False
+
+
+@pytest.mark.parametrize("written", ["Pretrain_set", "pretrain_set ", "pretrain-set", "PRETRAIN SET"])
+def test_the_column_named_nearly_right_is_refused_not_read_as_absent(tmp_path, written):
+    """A column that is ``pretrain_set`` written otherwise would read as absent, so as everyone held out: refused."""
+    frame = _all_held_out()
+    frame.loc[0, "pretrain_set"] = "pretrain_fit"
+    write_split(tmp_path, frame.rename(columns={"pretrain_set": written}), frozen=False)
+    with pytest.raises(ValueError, match=f"has no column 'pretrain_set' but has {written!r}"):
+        split_files.read_frozen_split(tmp_path, "my_split_v1", allow_unfrozen=True)
+
+
+def test_a_file_naming_the_column_otherwise_is_refused_not_read_as_without_it(tmp_path):
+    """``split`` in place of ``pretrain_set`` is another tool's name for it: refused, never read as absent."""
+    renamed = _all_held_out().rename(columns={"pretrain_set": "split"})
+    write_split(tmp_path, renamed, frozen=False)
+    with pytest.raises(ValueError, match="names RISE UP does not read"):
+        split_files.read_frozen_split(tmp_path, "my_split_v1", allow_unfrozen=True)
+
+
+# --- the cut points a study's record holds ------------------------------------
+
+
+def _recorded(tmp_path, **provenance):
+    split_files.freeze_split(tmp_path, "mine_v1", _drawn(), provenance={**PROVENANCE, **provenance})
+    return split_files.read_frozen_split(tmp_path, "mine_v1")
+
+
+def test_a_records_cut_points_are_read_under_their_columns_key(tmp_path):
+    frozen = _recorded(tmp_path, height_cut_points=[1.5, 1.7], income_cut_points=[20])
+    assert split_files.CUT_POINTS_SUFFIX == "_cut_points"
+    assert split_files.recorded_cut_points(frozen, "height", groups=3) == (1.5, 1.7)
+    assert split_files.recorded_cut_points(frozen, "income", groups=2) == (20.0,)
+    # Tied cut points are a study's own (many people at one value): read as they are, a band empty between them.
+    assert split_files.recorded_cut_points(_recorded(tmp_path / "tied", height_cut_points=[1.6, 1.6]), "height",
+                                           groups=3) == (1.6, 1.6)
+
+
+@pytest.mark.parametrize("held, groups, match", [
+    ({}, 3, "holds no height_cut_points in its provenance"),
+    ({"height_cut_points": [1.5, 1.7]}, 4, r"holds 2 cut point\(s\) of 'height'.*3 band\(s\), not the 4"),
+    ({"height_cut_points": []}, 3, "holds 0 cut point"),
+    ({"height_cut_points": [1.7, 1.5]}, 3, "ascending finite numbers"),
+    ({"height_cut_points": [1.5, None]}, 3, "ascending finite numbers"),
+    ({"height_cut_points": [1.5, float("inf")]}, 3, "ascending finite numbers"),
+    ({"height_cut_points": [True, 2]}, 3, "ascending finite numbers"),
+    ({"height_cut_points": "1.5, 1.7"}, 3, "ascending finite numbers"),
+])
+def test_a_record_that_does_not_hold_the_bands_asked_for_is_refused(tmp_path, held, groups, match):
+    """Never read as none, and never cut anew: people would be banded otherwise than the study banded them."""
+    with pytest.raises(ValueError, match=match):
+        split_files.recorded_cut_points(_recorded(tmp_path, **held), "height", groups=groups)
+
+
+def test_a_split_without_a_freeze_record_holds_no_cut_points(tmp_path):
+    write_split(tmp_path, _frame(ROWS), frozen=False)
+    frozen = split_files.read_frozen_split(tmp_path, "my_split_v1", allow_unfrozen=True)
+    with pytest.raises(ValueError, match="has no freeze record"):
+        split_files.recorded_cut_points(frozen, "height", groups=3)
+
+
+# --- a cloud location -------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(lambda root, frozen: split_files.list_splits(root), id="list_splits"),
+    pytest.param(lambda root, frozen: split_files.read_frozen_split(root, "my_split_v1"), id="read_frozen_split"),
+    pytest.param(lambda root, frozen: split_files.freeze_split(root, "mine_v1", _drawn(), provenance=PROVENANCE),
+                 id="freeze_split"),
+    pytest.param(lambda root, frozen: split_files.freeze_split(root, "mine_v1", _drawn(), provenance=PROVENANCE,
+                                                               dry_run=True), id="freeze_split-dry_run"),
+    pytest.param(lambda root, frozen: split_files.add_subsets(root, "my_split_v1"), id="add_subsets"),
+    pytest.param(lambda root, frozen: split_files.record_file_in_force(root, "my_split_v1"),
+                 id="record_file_in_force"),
+    pytest.param(lambda root, frozen: split_files.read_matched_sets(frozen, root), id="read_matched_sets"),
+    pytest.param(lambda root, frozen: split_files.frozen_label_versions(root), id="frozen_label_versions"),
+])
+def test_a_cloud_location_without_its_filesystem_is_refused_by_every_split_function(tmp_path, monkeypatch, call):
+    """Taken as a path of this computer, ``gs://`` names a folder ``gs:`` in the current one, which would read as
+    empty and be written to."""
+    frozen = split_files.read_frozen_split(write_matched(tmp_path / "local", _sets(SETS)), "my_split_v1")
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.setattr(pd, "read_parquet", lambda *a, **k: pytest.fail("reached for the cloud location"))
+    with pytest.raises(ValueError, match="is a URI but no filesystem= was given"):
+        call("gs://bucket/study", frozen)
+    assert list(here.iterdir()) == []
+
+
+def test_a_cloud_location_with_its_filesystem_is_written_and_read(tmp_path, monkeypatch):
+    from pyarrow import fs
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bucket").mkdir()
+    bucket = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+    root = "gs://bucket/study"
+    record = split_files.freeze_split(root, "mine_v1", _drawn(), provenance=PROVENANCE, filesystem=bucket)
+    assert split_files.list_splits(root, filesystem=bucket) == ["mine_v1"]
+    assert split_files.read_frozen_split(root, "mine_v1", filesystem=bucket).record == record
+    assert [p.name for p in tmp_path.iterdir()] == ["bucket"]
+
+
+# --- matched sets moved aside, and another program's record -----------------------------------------------------------
+
+
+def test_matched_sets_moved_aside_are_not_listed_while_their_split_exists(tmp_path):
+    frame = _drawn(pretrain_held_out_fraction=1, pretrain_select_fraction=0)
+    folds = frame.set_index("participant_id")["task_fold"]
+    same = [p for p in folds.index if folds[p] == 0][:2]
+    split_files.freeze_split(tmp_path, "mine_v1", frame, provenance=PROVENANCE,
+                             matched_sets=_member_sets([(1, same[0], "case"), (1, same[1], "control")]))
+    split_files.freeze_split(tmp_path, "mine_v1", _drawn(pretrain_held_out_fraction=1, pretrain_select_fraction=0,
+                                                         seed=12), provenance=PROVENANCE, overwrite=True)
+    [aside] = (tmp_path / "splits").glob("mine_v1_matching.*.parquet")
+    assert split_files.list_splits(tmp_path) == ["mine_v1"]
+    # Its split gone, the file is somebody's to look at, and a name of another form was never RISE UP's.
+    (tmp_path / "splits" / "mine_v1.parquet").rename(tmp_path / "splits" / "mine_v1_matching.old.parquet")
+    assert split_files.list_splits(tmp_path) == [aside.name.removesuffix(".parquet"), "mine_v1_matching.old"]
+
+
+def test_a_record_another_program_wrote_is_refused_by_that_programs_name(tmp_path):
+    split_files.freeze_split(tmp_path, "mine_v1", _drawn(), provenance=PROVENANCE)
+    path = tmp_path / "splits" / split_files.frozen_record_file("mine_v1")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**record, split_files.FROZEN_BY_KEY: "studytools.freeze"}), encoding="utf-8",
+                    newline="\n")
+    with pytest.raises(ValueError, match="its record says it was frozen by 'studytools.freeze'") as refused:
+        split_files.freeze_split(tmp_path, "mine_v1", _drawn(seed=12), provenance=PROVENANCE, overwrite=True)
+    assert split_files.MATCHING_RECORD_KEY not in str(refused.value)

@@ -43,7 +43,8 @@ from riseup.analysis import aggregate as aggregate_mod
 from riseup.analysis.metrics import registry
 from riseup.models import schema
 
-__all__ = ["LEVELS", "person_arrays", "score", "scores", "task_classes", "value_arrays"]
+__all__ = ["LEVELS", "SYNONYMS", "canonical_level", "one_vs_rest", "person_arrays", "score", "scores",
+           "task_classes", "value_arrays"]
 
 #: The selection levels. ``"participant"`` is a synonym of ``"person"``: both
 #: reduce by the task's scoring key; the spec's own word is what is recorded.
@@ -51,6 +52,19 @@ LEVELS: tuple[str, ...] = ("unit", "person", "participant")
 
 #: The selection levels that aggregate before scoring.
 _AGGREGATING: tuple[str, ...] = ("person", "participant")
+
+#: Each synonym of a selection level, and the level it names (:func:`canonical_level`).
+SYNONYMS: dict[str, str] = {"participant": "person"}
+
+
+def canonical_level(level: str) -> str:
+    """The selection level ``level`` names: ``"person"`` for its synonym ``"participant"``, any other unchanged.
+
+    A record keeps the spec's own word. The readings that list experiments
+    (``analysis.leaderboard.task_view`` and ``experiments_view``) give levels by this, so the two words are one
+    level and one experiment reads one word.
+    """
+    return SYNONYMS.get(level, level)
 
 
 def score(
@@ -129,7 +143,10 @@ def scores(
     selection data -- the target and every tracked metric --
     in one pass: each value is **exactly** what :func:`score` gives that
     metric alone, a threshold metric at ``threshold`` and every other metric
-    as without one (a cut-off is a decision; the rest read scores). The rows'
+    as without one (a cut-off is a decision; the rest read scores). Under an
+    aggregation that decides at the threshold (``majority_vote``), every
+    metric reads it: each scoring key's score is then the share of its rows
+    at or above the threshold, whatever the metric. The rows'
     gate and their reduction to one score per scoring key run once per
     threshold in use rather than once per metric.
 
@@ -141,7 +158,9 @@ def scores(
     rows, level, task_level, task_kind, positive_class, aggregation, sample_weight
         As :func:`score`.
     threshold : float, optional
-        The cut-off a threshold metric is computed at.
+        The cut-off a threshold metric is computed at, and under
+        ``majority_vote`` the one every metric's vote is taken at (required
+        there).
 
     Returns
     -------
@@ -151,16 +170,17 @@ def scores(
     Raises
     ------
     SchemaError
-        As :func:`score`, for any metric; a metric named twice.
+        As :func:`score`, for any metric; a metric named twice
+        (``registry.check_named_once``, the rule every evaluator keeps).
     """
-    names = list(metrics)
-    if len(set(names)) != len(names):
-        raise schema.SchemaError(f"a metric is named twice in {names}")
+    names = registry.check_named_once(metrics)
     kinds = rows["output_kind"].unique() if "output_kind" in rows.columns else []
     # A clustering rung's rows carry its pair of kinds: each metric reads its own output (_cluster_scores).
     output_kind = str(kinds[0]) if len(kinds) and task_kind != schema.CLUSTERING else None
-    at = {name: threshold if registry.get_metric(name, task_kind, output_kind=output_kind).needs_threshold else None
-          for name in names}
+    # An aggregation deciding at the threshold (a vote) reduces every metric's rows at it, as score does.
+    voting = aggregate_mod.get_aggregator(aggregation).needs_threshold
+    at = {name: threshold if voting or registry.get_metric(name, task_kind, output_kind=output_kind).needs_threshold
+          else None for name in names}
     return _scores(rows, at, level=level, task_level=task_level, task_kind=task_kind,
                    positive_class=positive_class, aggregation=aggregation, sample_weight=sample_weight)
 
@@ -231,9 +251,7 @@ def _scores(rows: pd.DataFrame, at: t.Mapping[str, float | None], *, level: str,
         y, s = reduced[threshold]
         if aggregation == "majority_vote":
             threshold = aggregate_mod.MAJORITY
-        if m.one_vs_rest is not None:
-            index = classes.index(m.one_vs_rest)
-            y, s = (y == index).astype(int), s[:, index]
+        y, s = one_vs_rest(m, y, s, classes)
         _both_classes(y)
         out[name] = m.fn(y, s, threshold=threshold)
     return out
@@ -391,11 +409,42 @@ def _multiclass_unit_score(rows: pd.DataFrame, metric: registry.Metric, classes:
     y = first["target"].map(index).to_numpy()[keep].astype(int)
     s = wide.to_numpy(dtype="float64")[keep]
     w = first["_w"].to_numpy(dtype="float64")[keep] if weighted else None
-    if metric.one_vs_rest is not None:
-        k = classes.index(metric.one_vs_rest)
-        y, s = (y == k).astype(int), s[:, k]
+    y, s = one_vs_rest(metric, y, s, classes)
     _both_classes(y)
     return metric.fn(y, s, sample_weight=w, threshold=None)
+
+
+def one_vs_rest(metric: registry.Metric, y: np.ndarray, s: np.ndarray,
+                classes: t.Sequence[str] | None) -> tuple[np.ndarray, np.ndarray]:
+    """The arrays ``metric`` reads, from a task's class indices and scores.
+
+    A per-class metric of a multiclass task (``auroc_ovr:<class>``, ``Metric.one_vs_rest``) reads its class against
+    the rest: ``y`` 1 where the class index is that class's and 0 elsewhere, ``s`` that class's column of the scores.
+    Any other metric reads the arrays as they are.
+
+    Parameters
+    ----------
+    metric : registry.Metric
+    y : ndarray
+        One class index per entry (an index into ``classes``).
+    s : ndarray
+        The scores: one column per class for a multiclass task.
+    classes : sequence of str or None
+        The class names in index order (:func:`task_classes`); ``None`` where the task has none (a regression).
+
+    Raises
+    ------
+    ValueError
+        A per-class metric naming a class that is not among ``classes`` (a plain ``ValueError``, as the inline
+        reductions it replaced raised: a fitted trial records it as a failed trial).
+    """
+    if metric.one_vs_rest is None:
+        return y, s
+    if classes is None or metric.one_vs_rest not in classes:
+        raise ValueError(
+            f"{metric.name!r} names class {metric.one_vs_rest!r}, which is not among {list(classes or [])}")
+    k = list(classes).index(metric.one_vs_rest)
+    return (np.asarray(y) == k).astype(int), np.asarray(s)[:, k]
 
 
 def task_classes(rows: pd.DataFrame, task_kind: str, positive_class: str | None) -> list[str]:

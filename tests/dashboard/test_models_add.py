@@ -84,7 +84,8 @@ def test_the_trivial_baseline_is_named_and_the_others_are_under_add_a_model(tmp_
     app = _designed(root)
     texts = j.texts(app)
     assert model_view.GLOSSARY["trivial baseline"] in texts
-    assert "**Frequency of each group** (`dummy_prior`), a trivial baseline: reads no wearable data" in texts
+    assert ("**Frequency of each group** (`dummy_prior`), a trivial baseline: reads neither the wearable data nor "
+            "any other table") in texts
     # Said of the study's unit (results per recording session here), never *result*.
     said = models_view.baseline_words(["dummy_prior", "dummy_random"], ["dummy_prior"], level="session")
     assert said in texts and "and so every recording session, the same score" in said
@@ -126,7 +127,9 @@ def test_a_model_is_chosen_in_two_steps_its_kind_then_its_name(tmp_path):
     assert models_view.NOTHING_READ_WORDS in texts and models_view.NO_HYPERPARAMETERS in texts
     j.choose_model(app, root, "none", "dummy_random")
     texts = j.texts(app)
-    assert models_view.NOTHING_READ_WORDS == "Nothing: a trivial baseline reads no wearable data." and (
+    assert models_view.NOTHING_READ_WORDS == ("Nothing: a trivial baseline reads neither the wearable data nor any "
+                                             "other table. It predicts from the labels of the training set alone, "
+                                             "or at random.") and (
         models_view.NOTHING_READ_WORDS in texts)
     # Nothing a search may try: the heading names its hyperparameters alone, the question is not asked, and the YAML
     # is a toggle, opened on what the form holds.
@@ -138,7 +141,8 @@ def test_a_model_is_chosen_in_two_steps_its_kind_then_its_name(tmp_path):
     area = j.by_key(j.ok(app).text_area, f"riseup.models.set.dummy_random.yaml_text.{root}")
     assert "draw" in area.value
     j.by_key(app.button, f"riseup.models.add.do.go.{root}").click().run()
-    assert "**Random scores** (`dummy_random`), a trivial baseline: reads no wearable data" in j.texts(j.ok(app))
+    assert ("**Random scores** (`dummy_random`), a trivial baseline: reads neither the wearable data nor any other "
+            "table") in j.texts(j.ok(app))
 
 
 def test_that_no_other_kind_is_built_is_a_caption_under_the_kinds_and_never_an_answer(tmp_path):
@@ -155,6 +159,14 @@ def test_that_no_other_kind_is_built_is_a_caption_under_the_kinds_and_never_an_a
         offered = [o for w in (*app.radio, *app.selectbox, *app.multiselect) for o in w.options]
         assert not [o for o in offered if planned.search(str(o))], offered
         assert models_view.PLANNED_KINDS_WORDS in [c.value for c in app.caption]
+
+
+def test_the_models_tabs_step_list_names_every_kind_the_form_offers():
+    """The tab's docstring lists the kinds a model is added by, the foundation models among them."""
+    from riseup.dashboard.tabs import models as models_tab
+
+    step = " ".join(models_tab.__doc__.split()).split("2. **The models**")[1].split("3. ")[0]
+    assert "classical machine learning, deep learning, or a foundation model for time series" in step
 
 
 def test_a_feature_set_offers_only_the_families_it_can_compute_and_none_picked_is_still_to_choose(tmp_path):
@@ -184,6 +196,31 @@ def test_a_feature_set_offers_only_the_families_it_can_compute_and_none_picked_i
     assert not j.by_key(app.button, f"riseup.models.add.do.go.{root}").disabled
     j.by_key(app.button, f"riseup.models.add.do.go.{root}").click().run()
     assert f"**Gradient boosting** (`hgb`): reads the feature set `{ONE_DAY}` (descriptive)" in j.texts(j.ok(app))
+
+
+def test_a_feature_set_from_an_earlier_build_is_listed_marked_and_refused_once_chosen(tmp_path):
+    """Marked, not hidden (``compose.refused_feature_sets``): chosen, the set says why, adds nothing and leaves a
+    feature set models can read still to choose."""
+    from riseup.preprocessing.io import canonical
+    from riseup.viz.views import study_design as study_design_view
+
+    root = j.labelled_root(tmp_path)
+    _sweep_one_day_set(root)
+    path = root / "features" / ONE_DAY / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "canonical_build_id": "older"}),
+                    encoding="utf-8", newline="\n")
+    canonical.finish_build(root, canonical.start_build(root, command="test", overwrite=True))
+    app = _designed(root)
+    j.choose_model(app, root, "table", "hgb")
+    a = lambda name: j.models_key(f"add.{name}", root)  # noqa: E731
+    picker = j.by_key(app.selectbox, a("store.hgb"))
+    assert list(picker.options) == [models_view.store_option(ONE_DAY, compose.REFUSED_EARLIER_BUILD)]
+    picker.select(ONE_DAY).run()
+    assert j.by_key(j.ok(app).selectbox, a("store.hgb")).value == ONE_DAY
+    assert study_design_view.refused_set_words(compose.REFUSED_EARLIER_BUILD) in [w.value for w in app.warning]
+    still = [line for line in j.texts(app).splitlines() if line.startswith("Still to choose:")]
+    assert still and models_view.REFUSED_SET_MISSING in still[0], still
+    assert j.by_key(app.button, f"riseup.models.add.do.go.{root}").disabled
 
 
 def test_age_and_sex_alone_make_a_demographic_baseline_that_composes_passes_the_checks_and_is_planned(tmp_path):
@@ -471,10 +508,10 @@ def _set(model: str, name: str, root) -> str:
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2] / "riseup"
 
-#: The tabs the Models and Results pages are drawn by, and the viz modules holding their words.
+#: The tabs the Models, Results and Explain pages are drawn by, and the viz modules holding their words.
 _TABS = ("models.py", "models_add.py", "models_launch.py", "models_runs.py", "models_settings.py", "results.py",
-         "results_clusters.py", "results_explain.py")
-_WORDS = ("models_view.py", "results.py", "model.py")
+         "results_clusters.py", "explain.py")
+_WORDS = ("models_view.py", "results.py", "model.py", "explain.py")
 
 
 def _sentences(path: pathlib.Path) -> list[str]:

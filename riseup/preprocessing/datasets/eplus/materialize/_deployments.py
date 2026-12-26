@@ -174,9 +174,9 @@ def cut_deployments(
     if duplicated.any():
         clashing = sorted(set(pd.Index(ids)[duplicated]))
         raise ValueError(
-            f"{len(clashing)} deployment ids collide at minute resolution: "
-            f"{clashing[:5]} -- two deployments of one device began within the "
-            "same minute, which the id format cannot express"
+            f"{len(clashing)} session names collide at minute resolution: "
+            f"{', '.join(clashing[:5])} -- two sessions of one device began within the "
+            "same minute, which the name format cannot express"
         )
 
     deployments = pd.DataFrame(

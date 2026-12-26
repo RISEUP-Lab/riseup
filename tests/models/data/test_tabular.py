@@ -217,14 +217,21 @@ def test_an_absent_store_names_the_stores_there_are(root_and_units):
         tabular.check_store(root, "E3600_L7_S7_hr_avg", UNIT)
 
 
-def _build(root, build_id: str | None) -> None:
-    """Record ``build_id`` as the root's complete build (``None``: no record, the build unknown)."""
+def _build(root, build_id: str | None, *, complete: bool = True) -> None:
+    """Record ``build_id`` as the root's last build, finished or, with ``complete`` false, never recorded as finished
+    (``None``: no record, the build unknown)."""
     path = canonical.build_record_path(root)
     if build_id is None:
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"build_id": build_id, "complete": True}), encoding="utf-8", newline="\n")
+    path.write_text(json.dumps({"build_id": build_id, "complete": complete}), encoding="utf-8", newline="\n")
+
+
+#: A build that never recorded itself as finished: ``(its id, False)``, for the root; for a store, swept from it
+#: (``features.UNFINISHED_BUILD_KEY``, beside a null ``canonical_build_id``).
+def _unfinished(build_id: str) -> tuple[str, bool]:
+    return build_id, False
 
 
 @pytest.mark.parametrize("swept_from, root_build, refused", [
@@ -232,19 +239,34 @@ def _build(root, build_id: str | None) -> None:
     ("a" * 32, "a" * 32, False),
     (None, "b" * 32, False),  # swept before build records existed: unknown, accepted
     ("a" * 32, None, False),  # a root with no build record: unknown, accepted
+    # A build that never recorded itself as finished is a build, on either side.
+    ("a" * 32, _unfinished("b" * 32), True),  # a rebuild begun since the sweep, its record left open
+    (_unfinished("a" * 32), "b" * 32, True),
+    (_unfinished("a" * 32), _unfinished("b" * 32), True),
+    (_unfinished("a" * 32), _unfinished("a" * 32), False),
+    (_unfinished("a" * 32), "a" * 32, False),  # the same build, finished since
 ])
 def test_a_store_swept_from_another_build_is_refused_naming_both(root_and_units, swept_from, root_build, refused):
     """Gap 1: the units come from the current tables, so the features must too."""
     root, units = root_and_units
-    slug = _store(root, units, **({} if swept_from is None else {"canonical_build_id": swept_from}))
-    _build(root, root_build)
+    if isinstance(swept_from, tuple):
+        swept_from = swept_from[0]
+        slug = _store(root, units, canonical_build_id=None, **{features.UNFINISHED_BUILD_KEY: swept_from})
+    else:
+        slug = _store(root, units, **({} if swept_from is None else {"canonical_build_id": swept_from}))
+    complete = True
+    if isinstance(root_build, tuple):
+        root_build, complete = root_build
+    _build(root, root_build, complete=complete)
     if not refused:
         assert tabular.check_store(root, slug, UNIT)["signal_column"] == "steps"
         tabular.assemble(units[OBS], [f"features:{slug}"], root, unit=UNIT)
         return
-    with pytest.raises(ValueError, match=f"build {swept_from}.*rebuilt \\(build {root_build}\\).*--overwrite"):
+    # Rebuilt where the root's build finished; started (the sweep's words) where it has not.
+    since = "the tables have since been rebuilt" if complete else "another build of the tables has been started since"
+    with pytest.raises(ValueError, match=f"build {swept_from}.*{since} \\(build {root_build}\\).*--overwrite"):
         tabular.check_store(root, slug, UNIT)
-    with pytest.raises(ValueError, match="rebuilt"):  # assembly reads through the same gate
+    with pytest.raises(ValueError, match=since):  # assembly reads through the same gate
         tabular.assemble(units[OBS], [f"features:{slug}"], root, unit=UNIT)
 
 
@@ -483,7 +505,7 @@ def test_a_demographics_column_failing_its_dictionary_entry_is_refused(tmp_path)
                                       "sex": pd.array(["X"], dtype="string")}))
     units = _units_of([("a", None, "2022-01-03")])
     (root / "participants.json").write_text(json.dumps({"sex": {"Levels": {"F": "Female", "M": "Male"}}}), encoding="utf-8", newline="\n")
-    with pytest.raises(ValueError, match=r"'sex' holds value\(s\) \['X'\] that its Levels do not list"):
+    with pytest.raises(ValueError, match=r"'sex' holds value\(s\) 'X' that its Levels do not list"):
         _demo(root, units)
     (root / "participants.json").write_text(json.dumps({"sex": {"Levels": {"F": "Female", "M": "Male", "X": "?"}}}), encoding="utf-8", newline="\n")
     out, _ = _demo(root, units)

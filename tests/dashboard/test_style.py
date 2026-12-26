@@ -637,18 +637,37 @@ def test_every_animation_waits_for_a_reader_who_has_not_asked_for_less_motion():
     assert not re.search(r"\banimation\s*:[^;]*\b(backwards|both)\b", rules)
 
 
+#: What marks a tab panel that is not the open one. Streamlit draws only the open tab, so every other
+#: panel is empty; the React Aria panels Streamlit uses carry ``inert`` and ``data-inert`` while not
+#: selected, and ``hidden`` and ``aria-hidden`` are the other ways a page marks a panel it does not show.
+CLOSED_PANEL_MARKS: tuple[str, ...] = (":not([inert])", ":not([data-inert])", ":not([hidden])",
+                                       ':not([aria-hidden="true"])')
+
+
 def test_the_colophon_is_hidden_only_while_the_open_page_holds_nothing():
     """The funders' acknowledgement is a grant condition. The sheet may hide it for the instant between a tab's
-    click and its first line (so it does not flash under the tab strip), and on no page with anything on it."""
+    click and its first line (so it does not flash under the tab strip), and on no page with anything on it.
+
+    Only the open top-level panel may hide it: every other panel is empty (only the open tab is drawn), and a strip
+    of tabs inside a page is part of a page that holds something. Should a release of Streamlit mark a closed panel
+    in one of these ways and not drop its ``role``, the selector still matches the open panel alone."""
     rules = re.sub(r"/\*.*?\*/", "", style.stylesheet(), flags=re.DOTALL)
     hiding = [
-        selector
+        " ".join(selector.split())
         for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", rules)
         if ".riseup-footer" in selector and re.search(r"visibility\s*:\s*hidden|display\s*:\s*none|opacity\s*:\s*0\b", body)
     ]
     assert hiding, "the rule keeping the colophon out of an empty page is gone"
     for selector in hiding:
-        assert ':has(' in selector and '[role="tabpanel"] > [data-testid="stVerticalBlock"]:empty' in selector, selector
+        assert ':has(' in selector, selector
+        panel = re.search(r'\[data-testid="stTabPanel"\]\[role="tabpanel"\](.*?) > \[data-testid="stVerticalBlock"\]:empty',
+                          selector)
+        assert panel, f"the colophon may be hidden only by an empty tab panel: {selector}"
+        scope = panel.group(1)
+        for mark in CLOSED_PANEL_MARKS:
+            assert mark in scope, f"a closed panel ({mark}) must not hide the colophon: {selector}"
+        assert ':not(.stTabs .stTabs [data-testid="stTabPanel"])' in scope, \
+            f"a panel of a strip inside a page must not hide the colophon: {selector}"
 
 
 def test_the_wordmark_carries_a_text_alternative():

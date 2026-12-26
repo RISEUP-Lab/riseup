@@ -403,6 +403,11 @@ def _check_coverage(
                "; it holds no epochs table at all")
         )
     state = states[epoch_length_s]
+    if state != canonical.STATE_COMPLETE:
+        # Coverage is derived from the epochs, so it can only be finished once they are whole.
+        unfinished = canonical.unfinished_epochs(root, epoch_length_s=epoch_length_s, filesystem=filesystem)
+        if unfinished is not None:
+            raise NotSupported(unfinished)
     if state == canonical.STATE_ABSENT:
         raise NotSupported(
             f"the store has no coverage table at {epoch_length_s} s: derive it from its epochs with "
@@ -455,10 +460,11 @@ def _read_labelling(root, spec, *, filesystem, byte_budget, force_full_read) -> 
     return labelling
 
 
-def _read_split(root, spec, *, filesystem, byte_budget) -> split_files.FrozenSplit:
+def _read_split(root, spec, *, filesystem, byte_budget, force_full_read) -> split_files.FrozenSplit:
     try:
         frozen = split_files.read_frozen_split(
-            root, spec.split, filesystem=filesystem, byte_budget=byte_budget, allow_unfrozen=True)
+            root, spec.split, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read,
+            allow_unfrozen=True)
     except FileNotFoundError as error:
         raise NotSupported(f"no frozen split {spec.split!r}: {error}") from error
     if frozen.record is None:
@@ -491,6 +497,24 @@ def _read_split(root, spec, *, filesystem, byte_budget) -> split_files.FrozenSpl
             raise NotSupported(
                 f"split {spec.split!r}'s column {spec.representative.column!r} holds none of {absent}")
     return frozen
+
+
+def _check_label_version(frozen: split_files.FrozenSplit, labelling: labels.Labelling, name: str) -> None:
+    """Refuse a task one of whose label files was rewritten after its split was frozen on it.
+
+    A split's freeze record may name the version of each labelling its cases and controls were drawn from
+    (``split_files.LABEL_VERSIONS_KEY``); a label file of the task's, read at another version, would score other
+    starts against those roles, or put the detectors' records on other days (``split_files.check_label_versions``). A
+    record that names no version, or not this labelling, passes. A refusal only: it enters no identity.
+
+    Raises
+    ------
+    NotSupported
+    """
+    try:
+        split_files.check_label_versions(frozen, {name: labelling.label_source_version})
+    except ValueError as error:
+        raise NotSupported(str(error)) from error
 
 
 def frozen_split_names(root: paths.StorePath, *, filesystem=None) -> list[str]:
@@ -632,7 +656,8 @@ def build_task(
     key = None if shared is None else _shared_key(root, spec, filesystem=filesystem, byte_budget=byte_budget,
                                                   force_full_read=force_full_read)
     held = None if shared is None else shared.take(key)
-    frozen = held["frozen"] if held else _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget)
+    frozen = held["frozen"] if held else _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget,
+                                                     force_full_read=force_full_read)
     has_parts = frozen.fold_assignment_hash is not None
     if has_parts:
         task_folds = frozen.task_folds
@@ -646,13 +671,15 @@ def build_task(
     task_sets = frozen.task_sets if frozen.subset_assignment_hash is not None else None
     labelling = held["labelling"] if held else _read_labelling(
         root, spec, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
+    _check_label_version(frozen, labelling, spec.labelling)
     matched_sets = None
     matching_hash = None
     sets_labelling = None
     if spec.matched:
         try:
             matched_sets = split_files.read_matched_sets(
-                frozen, root, filesystem=filesystem, byte_budget=byte_budget, allow_unfrozen=True)
+                frozen, root, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read,
+                allow_unfrozen=True)
         except FileNotFoundError as error:
             raise NotSupported(f"{error}; drop 'matched' to run the unmatched analysis") from error
         if not frozen.matching_frozen:
@@ -822,6 +849,40 @@ def _check_day_start_hour(entry: t.Mapping[str, t.Any] | None, name: str, spec: 
             f"unit.day_start_hour to {hour}")
 
 
+#: The detector rules a labelling's catalogue entry may record under ``parameters``, and the task field each must equal.
+DETECTOR_RULE_FIELDS: tuple[tuple[str, str], ...] = (("burn_in_valid_days", "min_history_days"),
+                                                     ("silence_days", "unit.reset_after_days"))
+
+
+def _check_detector_rules(entry: t.Mapping[str, t.Any] | None, name: str, spec: task_spec.TaskSpec) -> None:
+    """Refuse the task's labelling when its day labels were made under other detector rules than the task's.
+
+    The day labels follow a detector's states: its burn-in (``parameters.burn_in_valid_days``) and the day without
+    data, in a row, on which it goes dormant (``parameters.silence_days``). The task steps its detectors by
+    ``min_history_days`` and ``unit.reset_after_days``; where they differ, a run would score labels made for another
+    detector. Compared only where the entry records the value: an entry that records neither is read as before.
+
+    Raises
+    ------
+    NotSupported
+        A recorded value other than the task's, naming the file, both fields and both values.
+    """
+    parameters = (entry or {}).get("parameters")
+    if not isinstance(parameters, t.Mapping):
+        return
+    of_task = {"min_history_days": spec.min_history_days, "unit.reset_after_days": spec.unit.reset_after_days}
+    for recorded, field in DETECTOR_RULE_FIELDS:
+        value, mine = parameters.get(recorded), of_task[field]
+        if value is None or mine is None or isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if int(value) != int(mine):
+            raise NotSupported(
+                f"the label file {name!r} was made with {recorded} {value} (its catalogue entry's "
+                f"parameters.{recorded}), and the task's {field} is {mine}: the day labels follow a detector under "
+                f"other rules than the one the task runs. Set the task's {field} to {value}, or name a label file "
+                "made under the task's rules")
+
+
 def _read_state_labelling(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget,
                           force_full_read) -> tuple[labels.Labelling, tuple[str, ...]]:
     """The state task's labelling, every state, and the hot states it lists that the file lacks.
@@ -866,7 +927,7 @@ def _build_state(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget, for
     entry records no hour). Builds ``units.state_units`` for the ``pretrain_held_out`` people; under
     ``spec.hot_runs`` each hot span is a run, anchored on the ``anchors`` rows (``units.state_runs``).
     """
-    frozen = _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget)
+    frozen = _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
     has_parts = frozen.fold_assignment_hash is not None
     held_out_ids = frozen.frame.loc[split_rules.in_set(frozen.frame, split_rules.PRETRAIN_HELD_OUT),
                                 "participant_id"].astype(str)
@@ -879,7 +940,9 @@ def _build_state(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget, for
     task_sets = frozen.task_sets if frozen.subset_assignment_hash is not None else None
     labelling, absent = _read_state_labelling(root, spec, filesystem=filesystem, byte_budget=byte_budget,
                                               force_full_read=force_full_read)
+    _check_label_version(frozen, labelling, spec.labelling)
     _check_day_start_hour(labelling.entry, spec.labelling, spec, role="the task's labelling")
+    _check_detector_rules(labelling.entry, spec.labelling, spec)
     window = hot_window(labelling.entry, spec.labelling)
     cold_states = set(dict(spec.classes)[spec.cold_class])
     cold_rows, cold_versions = {}, {spec.labelling: labelling.label_source_version}
@@ -897,6 +960,7 @@ def _build_state(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget, for
         if not cold_states & set(other.kept_states):
             raise NotSupported(f"cold_in names {name!r}, which holds none of the task's cold states "
                                f"{sorted(cold_states)}: a day is cold for the participant when it is cold in every one")
+        _check_label_version(frozen, other, name)
         _check_day_start_hour(other.entry, name, spec, role="cold_in")
         cold_rows[name] = other.rows
         cold_versions[name] = other.label_source_version
@@ -910,6 +974,7 @@ def _build_state(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget, for
             raise NotSupported(f"{role} names {name!r}, and there is no such label file: {error}") from error
         except ValueError as error:
             raise NotSupported(str(error)) from error
+        _check_label_version(frozen, read, name)
         _check_day_start_hour(read.entry, name, spec, role=role)
         rows = read.rows
         events[role] = rows.loc[rows["participant_id"].astype(str).isin(set(held_out_ids))].reset_index(drop=True)
@@ -949,6 +1014,19 @@ def _build_state(root, spec: task_spec.TaskSpec, *, filesystem, byte_budget, for
         split_record=frozen.record,
         state=state,
     )
+
+
+def family_anchors(listing: pd.DataFrame, family: t.Any) -> list[str]:
+    """The ``anchors`` events files of ``family`` in a root's label listing (``labels.list_labellings``), by name.
+
+    The files :func:`reading_starts` takes a reading's known events from, and so the files a run with that reading
+    declares it reads (``models.experiment.dataset_reads``). None for a missing family.
+    """
+    if family is None or (not isinstance(family, str) and pd.isna(family)):
+        return []
+    anchors = listing.loc[(listing[labels.EVENTS_ROLE_KEY].astype("string") == "anchors").fillna(False)
+                          & (listing["family"].astype("string") == str(family)).fillna(False)]
+    return [str(n) for n in anchors["name"]]
 
 
 def reading_starts(root, task: TaskUnits, labelling: str, *, classes: t.Mapping[str, t.Sequence[str]] | None = None,
@@ -1012,10 +1090,7 @@ def reading_starts(root, task: TaskUnits, labelling: str, *, classes: t.Mapping[
     family = (read.entry or {}).get("family")
     known = None
     if family is not None:
-        listing = labels.list_labellings(root, filesystem=filesystem)
-        anchors = listing.loc[(listing[labels.EVENTS_ROLE_KEY].astype("string") == "anchors").fillna(False)
-                              & (listing["family"].astype("string") == family).fillna(False)]
-        names = [str(n) for n in anchors["name"]]
+        names = family_anchors(labels.list_labellings(root, filesystem=filesystem), family)
         if runs and len(names) > 1:
             # Runs are anchored on these events, so which file is read must be unambiguous: the task's own, when
             # it is of this family, else the family's only one.
@@ -1072,7 +1147,8 @@ def _build_unlabelled_or_unsplit(root, spec: task_spec.TaskSpec, *, filesystem, 
                 f"frozen split(s) {held}: name one (\"split\": \"{held[0]}\"), so the people it holds out from "
                 "pre-training are the ones clustered and pre-training's never are")
     else:
-        frozen = _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget)
+        frozen = _read_split(root, spec, filesystem=filesystem, byte_budget=byte_budget,
+                             force_full_read=force_full_read)
     task_sets = None
     if frozen is None:
         coverage = read_coverage(root, spec.unit.epoch_length_s, filesystem=filesystem, byte_budget=byte_budget,
@@ -1098,6 +1174,8 @@ def _build_unlabelled_or_unsplit(root, spec: task_spec.TaskSpec, *, filesystem, 
     if spec.labelled:
         labelling = _read_labelling(root, spec, filesystem=filesystem, byte_budget=byte_budget,
                                     force_full_read=force_full_read)
+        if frozen is not None:
+            _check_label_version(frozen, labelling, spec.labelling)
     regime = canonical.dataset_deployment_regime(root, filesystem=filesystem)
     first_rows = first_day_rows(coverage)
     try:
@@ -1250,8 +1328,9 @@ def _read_root(root: paths.StorePath, *, filesystem) -> _RootReads:
 
 
 def _entry(reads: _RootReads, name: str) -> dict:
-    """A label file's catalogue entry, ``{}`` where the catalogue has none."""
-    return reads.catalogue.get("files", {}).get(f"{name}.parquet") or {}
+    """A label file's catalogue entry, ``{}`` where the catalogue has none; ``ValueError`` where it is no entry
+    (``labels.catalogue_entry``)."""
+    return labels.catalogue_entry(reads.catalogue, name) or {}
 
 
 def _label_file_report(reads: _RootReads) -> pd.DataFrame:
@@ -1262,7 +1341,13 @@ def _label_file_report(reads: _RootReads) -> pd.DataFrame:
     for name in names:
         # A catalogue entry may list the file's states; without one the file is
         # not read here, and the state count is checked when a spec is built.
-        entry = {} if pd.isna(name) else _entry(reads, name)
+        entry, unreadable = {}, None
+        if not pd.isna(name):
+            try:
+                entry = _entry(reads, name)
+                labels.selections_of(entry)
+            except ValueError as error:  # this file's row says why; the others are answered as ever
+                entry, unreadable = {}, f"its catalogue entry cannot be read as it stands: {error}"
         states = entry.get("states")
         controls = entry.get("control_states")
         no_case = states is not None and controls is not None and not (set(states) - set(controls))
@@ -1273,6 +1358,8 @@ def _label_file_report(reads: _RootReads) -> pd.DataFrame:
                 reason = f"the {task} task is not built yet"
             elif pd.isna(name):
                 reason = "the root has no label file under labels/"
+            elif unreadable is not None:
+                reason = unreadable
             elif events_role is not None:
                 # An events labelling is read beside a task's labelling, in its role, never as it.
                 reason = (f"an events labelling (its catalogue entry's {labels.EVENTS_ROLE_KEY} is {events_role!r}): a "
@@ -1357,8 +1444,11 @@ def _label_kind(root: paths.StorePath, name: str, entry: t.Mapping[str, t.Any], 
     Raises
     ------
     ValueError
-        The footer cannot be read, or the columns make no kind or both.
+        The footer cannot be read, the columns make no kind or both, or the entry is not an object of keys and
+        values.
     """
+    if not isinstance(entry, t.Mapping):
+        raise ValueError(f"its {labels.CATALOGUE_FILENAME} entry is not an object of keys and values")
     if entry.get("states") is not None:
         return "state"
     import pyarrow.parquet as pq

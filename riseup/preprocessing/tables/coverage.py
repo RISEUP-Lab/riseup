@@ -121,12 +121,12 @@ def build_coverage_table(epochs: pd.DataFrame, epoch_length_s: int) -> pd.DataFr
     epoch_length_s = int(epoch_length_s)
     missing = [c for c in (schema.PARTICIPANT_ID_COLUMN, "timestamp") if c not in epochs.columns]
     if missing:
-        raise ValueError(f"epochs is missing required column(s) {missing}")
+        raise ValueError(f"epochs is missing required column(s) {schema.listed(missing)}")
     if "epoch_length_s" in epochs.columns and not epochs.empty:
         found = sorted(int(x) for x in epochs["epoch_length_s"].dropna().unique())
         if found != [epoch_length_s]:
             raise ValueError(
-                f"epochs carries epoch_length_s {found}, but the coverage table was asked for "
+                f"epochs carries epoch_length_s {schema.listed(found)}, but the coverage table was asked for "
                 f"{epoch_length_s} s: one resolution per table"
             )
 

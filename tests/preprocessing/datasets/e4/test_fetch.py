@@ -157,6 +157,35 @@ def test_a_header_only_stream_measures_zero_hours(tmp_path):
     assert fetch.measure_duration_hours(session) == 0.0
 
 
+def test_an_empty_stream_file_measures_zero_hours(tmp_path):
+    session = fx.write_session(tmp_path / "1000001", hours=0.05)
+    (session / "ACC.csv").write_bytes(b"")
+    assert fetch.measure_duration_hours(session) == 0.0
+
+
+@pytest.mark.parametrize("stream, shape", [("ACC", (0, 3)), ("TEMP", (0,)), ("EDA", (0,)), ("BVP", (0,))])
+@pytest.mark.parametrize("window", [None, (0.0, 60.0)])
+def test_an_empty_stream_file_reads_as_a_stream_with_no_samples(tmp_path, stream, shape, window):
+    """An empty file (0 bytes) is read as one holding a header alone is, with no start or rate to state, rather than
+    stopping pandas with "No columns to parse from file"."""
+    session = fx.write_session(tmp_path / "1000001", hours=0.05)
+    (session / f"{stream}.csv").write_bytes(b"")
+    start, duration = window if window else (None, None)
+    read = fetch.read_stream(session, stream, start=start, duration=duration)
+    assert read["n_samples"] == 0 and read["values"].shape == shape
+    assert read["t0_unix"] is None and read["fs"] is None
+
+
+def test_the_files_holding_no_samples_are_listed_with_which_kind_each_is(tmp_path):
+    session = fx.write_session(tmp_path / "1000001", hours=0.05, names=fx.NAMES_LOWER)
+    assert fetch.files_without_samples(session) == {}
+    (session / "temp.csv").write_bytes(b"")
+    (session / "eda.csv").write_text("1632742200.000000\n4.000000\n", encoding="utf-8", newline="\n")
+    (session / "bvp.csv").write_text("1632742200.000000\n", encoding="utf-8", newline="\n")  # its header cut short
+    assert fetch.files_without_samples(session) == {
+        "bvp.csv": fetch.HEADER_ONLY, "eda.csv": fetch.HEADER_ONLY, "temp.csv": fetch.NO_BYTES}
+
+
 def test_a_stream_with_no_trailing_newline_still_counts_its_last_sample(tmp_path):
     session = fx.write_session(tmp_path / "1000001", hours=0.05)
     (session / "ACC.csv").write_text(

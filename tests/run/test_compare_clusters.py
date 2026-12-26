@@ -176,6 +176,12 @@ def test_a_comparison_recorded_by_another_launch_meanwhile_exits_3(made, tmp_pat
                 monkeypatch=monkeypatch) == _entry.EXIT_ALREADY_COMPLETE
     assert _outcome(outcome)["state"] == "complete"
     assert "REFUSED" not in capsys.readouterr().err
+    # What the command's help and the writer's docstring say of a race, as it happens: the second stops with 3.
+    from riseup.analysis.io import results
+
+    for said in (runner.__doc__, results.write_cluster_comparison.__doc__):
+        flat = " ".join(said.split())
+        assert "the later one standing" not in flat and "exits 3" in flat, flat
 
 
 def test_force_full_read_lifts_the_budget_on_the_clusterings_sources(made):

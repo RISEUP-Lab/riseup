@@ -90,7 +90,7 @@ UNKNOWN_TRY: str = ("The details name what was refused. If they do not say what 
 # of them and what follows it.
 _MARKER = re.compile(
     r"^(?:REFUSED|FAILED|NOT SCORED|OUT OF MEMORY|PAUSED|bad experiment spec|bad configuration"
-    r"|could not resolve a store root):[ \t]*", re.MULTILINE)
+    r"|could not resolve (?:the dataset folder|a store root)):[ \t]*", re.MULTILINE)
 
 # A traceback's last line: ``ValueError: …``, ``riseup.experiments.specs.SpecsRefused: …``.
 _TRACEBACK_LAST = re.compile(r"^(?:[A-Za-z_][\w.]*\.)?[A-Z]\w*(?:Error|Exception|Refused|Failed|Scored): (.+)$",
@@ -515,7 +515,8 @@ def _schedule_follows_score(m: re.Match, who: str | None) -> tuple[str, str, str
         _the_models(who, _listed(m["names"]), "deep-learning"),
         "Its learning rate follows the score on the model-selection set as it trains (the 'plateau' schedule). "
         "Under nested cross-validation the final model is trained on everyone, with no model-selection set to "
-        "follow, and which round's schedule it would repeat is not decided.",
+        "follow: it would repeat the median of the rounds' learning rates, a rule that is settled but not built "
+        "yet.",
         "Choose another learning-rate schedule in its hyperparameters on Models ②; or use Hold-out on Study "
         "design ⑤.",
     )
@@ -587,6 +588,18 @@ def _out_of_memory(m: re.Match, who: str | None) -> tuple[str, str, str]:
 
 
 def _read_too_large(m: re.Match, who: str | None) -> tuple[str, str, str]:
+    if m["size"] and m["verb"] == "write":
+        # The same budget prices what a reader writes: the numbers a foundation model gives each window.
+        what = (f"Reading the windows with this model would write about {m['size']} of numbers to the dataset "
+                f"folder, more than RISE UP writes unless it is asked to ({m['budget']}), so it did not start.")
+        try_ = ("Have the model read fewer measures. Nothing on this page lifts the limit; it is lifted when the "
+                "reading is run from a terminal (the details say how).")
+        return "how much reading the windows with this model writes", what, try_
+    if m["unpriced_write"]:
+        what = ("RISE UP could not tell how much reading the windows with this model would write, so it did not "
+                "start.")
+        try_ = "Check on the Dataset tab that the dataset's tables are complete; the details say what is missing."
+        return "how much reading the windows with this model writes", what, try_
     if m["size"]:
         what = (f"This experiment would read about {m['size']} of the dataset, more than RISE UP reads unless it is "
                 f"asked to ({m['budget']}), so it did not start.")
@@ -722,8 +735,10 @@ CATALOGUE: tuple[Entry, ...] = (
     Entry("out_of_memory", "computer",
           re.compile(r"ran out of memory"), _out_of_memory),
     Entry("read_too_large", "computer",
-          re.compile(r"this run (?:would read about (?P<size>.+?)(?: through the VM)? \(budget (?P<budget>[^)]+)\)"
-                     r"|could not be priced)"), _read_too_large),
+          re.compile(r"this run (?:would (?P<verb>read|write) about (?P<size>.+?)(?: through the VM)? "
+                     r"\(budget (?P<budget>[^)]+)\)"
+                     r"|could not be priced(?: through the VM)?(?P<unpriced_write>: how much it would write)?)"),
+          _read_too_large),
     Entry("set_lacks_group", "study",
           re.compile(r"protocol 'single_split' needs every class in every task set .*? -- and (?P<lacking>.+?)\. "
                      r"Give the split other task sets", re.DOTALL), _set_lacks_group),

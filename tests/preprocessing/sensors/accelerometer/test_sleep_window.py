@@ -263,7 +263,7 @@ def test_real_skdh_detects_tso_and_minute_sleep_matches_duration():
 from skdh.preprocessing import GetDayWindowIndices  # noqa: E402
 
 from riseup.preprocessing import timebase  # noqa: E402
-from riseup.preprocessing.sensors.accelerometer import staging  # noqa: E402
+from riseup.preprocessing.sensors.accelerometer import sleep_episodes, staging  # noqa: E402
 
 from .test_staging import _epochs  # noqa: E402
 
@@ -407,3 +407,171 @@ def test_detect_sleep_silences_only_that_notice_from_that_module(monkeypatch):
         warnings.warn_explicit(_GENERIC_TIMEDELTA, DeprecationWarning, "window_days.py", 6,
                                module="skdh.preprocessing.window_days")
     assert sorted(w.lineno for w in record) == [2, 3, 4, 5, 6]
+
+
+# --- the settings and the inputs, refused before any work ------------------------------------------
+
+import inspect  # noqa: E402
+
+from riseup.preprocessing.sensors.accelerometer import nonwear  # noqa: E402
+
+
+class _MustNotRun:
+    """A stand-in for skdh's day windowing that fails the test if it is reached."""
+
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("the day windowing ran before the settings were checked")
+
+
+def _short_signal(n=10):
+    return (pd.date_range("2026-01-01", periods=n, freq="1s"), np.tile([0.0, 0.0, 1.0], (n, 1)),
+            np.ones(n, dtype=bool))
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, match",
+    [
+        ({"sleep_kwargs": {"min_rest_blok": 15}}, TypeError, r"sleep_kwargs holds \['min_rest_blok'\]"),
+        ({"sleep_kwargs": {"day_window": (0, 24)}}, TypeError, "must not hold"),
+        ({"sleep_kwargs": {"save_per_minute_results": False}}, TypeError, "must not hold"),
+        ({"sleep_kwargs": [("min_rest_block", 15)]}, TypeError, "sleep_kwargs must be a dict"),
+        ({"fs": 0}, ValueError, "fs must be above 0"),
+        ({"fs": float("nan")}, ValueError, "fs must be a finite number"),
+        ({"fs": "20"}, TypeError, "fs must be a number"),
+        ({"day_window": (24, 24)}, ValueError, "start hour"),
+    ],
+)
+def test_a_bad_setting_is_refused_before_the_day_windowing(monkeypatch, kwargs, error, match):
+    monkeypatch.setattr(sleep_window, "GetDayWindowIndices", _MustNotRun)
+    with pytest.raises(error, match=match):
+        sleep_window.detect_sleep(*_short_signal(), **kwargs)
+
+
+def test_an_unknown_name_is_refused_with_the_names_the_library_takes():
+    with pytest.raises(TypeError, match="it takes .*'min_rest_block'"):
+        sleep_window.check_settings(sleep_kwargs={"min_rest_blok": 15})
+    sleep_window.check_settings(sleep_kwargs={"min_rest_block": 15, "internal_wear_temp_thresh": 25.0})
+
+
+def test_check_settings_takes_the_step_s_own_names_and_defaults():
+    step = inspect.signature(sleep_window.detect_sleep).parameters
+    for name, parameter in inspect.signature(sleep_window.check_settings).parameters.items():
+        assert parameter.kind is parameter.KEYWORD_ONLY
+        assert step[name].default == parameter.default
+
+
+def test_zone_aware_times_are_refused_not_converted(monkeypatch):
+    monkeypatch.setattr(sleep_window, "GetDayWindowIndices", _MustNotRun)
+    time, accel, wear = _short_signal()
+    with pytest.raises(ValueError, match="time zone"):
+        sleep_window.detect_sleep(time.tz_localize("Europe/London"), accel, wear)
+
+
+@pytest.mark.parametrize("which", ["wear_short", "wear_long", "accel", "temperature"])
+def test_arrays_that_do_not_line_up_with_the_times_are_refused_by_name(monkeypatch, which):
+    monkeypatch.setattr(sleep_window, "GetDayWindowIndices", _MustNotRun)
+    time, accel, wear = _short_signal()
+    temperature = None
+    if which == "wear_short":
+        wear = wear[:-1]
+    elif which == "wear_long":
+        wear = np.ones(11, dtype=bool)
+    elif which == "accel":
+        accel = accel[:-1]
+    else:
+        temperature = np.ones(9)
+    name = which.split("_")[0]
+    with pytest.raises(ValueError, match=f"{name} must"):
+        sleep_window.detect_sleep(time, accel, wear, temperature=temperature)
+
+
+# --- a hole in the times is warned of, and the pipeline's gap filling leaves none ---------------------
+
+
+def _holed(fs=4.0, hours=2.0, hole_s=600.0):
+    n = int(hours * 3600 * fs)
+    time = pd.date_range("2026-01-01 20:00:00", periods=n, freq=pd.Timedelta(1 / fs, unit="s")).to_numpy()
+    keep = np.ones(n, dtype=bool)
+    keep[int(1800 * fs):int((1800 + hole_s) * fs)] = False
+    rng = np.random.default_rng(0)
+    accel = np.array([0.0, 0.0, 1.0]) + rng.normal(0, 0.05, (keep.sum(), 3))
+    return time[keep], accel
+
+
+@pytest.mark.parametrize("fs", [4.0, None])
+def test_a_hole_is_warned_of_with_its_count_and_its_length(fake_skdh, fs):
+    time, accel = _holed()
+    with pytest.warns(UserWarning, match=r"time has 1 hole\(s\) .* the longest 600\.2 s"):
+        sleep_window.detect_sleep(time, accel, np.ones(len(time), dtype=bool), fs=fs)
+
+
+def test_times_without_a_hole_give_no_warning(fake_skdh):
+    time, accel, wear = _short_signal(100)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sleep_window.detect_sleep(time, accel, wear, fs=1.0)
+
+
+def test_the_pipeline_s_gap_filling_leaves_no_hole_to_warn_of(fake_skdh):
+    """The non-wear step fills each hole before sleep detection, so the chain never warns."""
+    time, accel = _holed()
+    filled = nonwear.process(time, accel, fs=4.0, wear_kwargs={"window_length": 15, "window_skip": 5})
+    assert filled["filled"].any()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="time has")
+        sleep_window.detect_sleep(filled["time"], filled["accel"], filled["wear_flag"], fs=4.0)
+
+
+# --- exact times, and how near an edge the method can place a sleep period -------------------------------
+
+
+def _still_between(start, hours, still, hz):
+    """A recording of ``hours`` from ``start``: the arm still between the two times of ``still``, moving outside."""
+    time = _axis(start, hours / 24, hz=hz)
+    rng = np.random.default_rng(3)
+    accel = np.zeros((len(time), 3))
+    accel[:, 2] = 1.0
+    moving = ~((time >= np.datetime64(still[0])) & (time < np.datetime64(still[1])))
+    accel[moving] += rng.normal(0, 0.4, size=(int(moving.sum()), 3))
+    return time, accel
+
+
+@pytest.mark.parametrize("hz", [12.5, 25, 32, 64])
+def test_the_sleep_times_lie_exactly_on_the_steps_of_the_recordings_own_clock(hz):
+    # The start is off a whole second by an amount no float of unix seconds holds.
+    start = "2026-01-05 18:00:31.123456789"
+    time, accel = _still_between(start, 16, ("2026-01-05T23:10", "2026-01-06T06:40"), hz)
+    nightly = sleep_window.detect_sleep(time, accel, np.ones(len(time), dtype=bool), fs=hz)["nightly"]
+    night = nightly.iloc[0]
+    for edge in (night["tso_start"], night["tso_end"]):
+        since_start = edge.value - pd.Timestamp(start).value
+        assert since_start % 5_000_000_000 == 0  # HDCZA's five-second steps, to the nanosecond
+    assert night["tso_end"] - night["tso_start"] == pd.Timedelta(round(night["tso_duration_min"] * 60), "s")
+    assert nightly["tso_start"].dtype == nightly["tso_end"].dtype == "datetime64[ns]"
+
+
+def test_a_night_says_when_its_day_window_opens_recorded_or_not():
+    time, accel = _still_between("2026-01-05 18:00", 16, ("2026-01-05T23:10", "2026-01-06T06:40"), 12.5)
+    worn = np.ones(len(time), dtype=bool)
+    noon = sleep_window.detect_sleep(time, accel, worn, fs=12.5)["nightly"]
+    assert noon["day_window_start"].tolist() == [pd.Timestamp("2026-01-05 12:00")]
+    assert noon["day_window_start"].dtype == "datetime64[ns]"
+    evening = sleep_window.detect_sleep(time, accel, worn, fs=12.5, day_window=(15, 24))["nightly"]
+    assert evening["day_window_start"].tolist() == [pd.Timestamp("2026-01-05 15:00")]
+
+
+@pytest.mark.parametrize("extra_s", [0, 2.4, 4.96])
+def test_rest_at_either_edge_of_the_data_is_placed_within_the_reach_the_night_check_allows(extra_s):
+    """``sleep_episodes.SLEEP_EDGE_REACH`` against the library: an upgrade that moved it would fail here."""
+    reach, step = sleep_episodes.SLEEP_EDGE_REACH, pd.Timedelta(5, "s")
+    hours = 15 + extra_s / 3600
+    time, accel = _still_between("2026-01-05 23:00:31.16", hours, ("2026-01-05T00:00", "2026-01-06T07:00"), 12.5)
+    night = sleep_window.detect_sleep(time, accel, np.ones(len(time), dtype=bool), fs=12.5)["nightly"].iloc[0]
+    onset_gap = night["tso_start"] - pd.Timestamp(night["day_start_timestamp"])
+    assert reach - step <= onset_gap < reach
+
+    time, accel = _still_between("2026-01-05 16:00:31.16", hours, ("2026-01-05T23:00", "2026-01-07T00:00"), 12.5)
+    night = sleep_window.detect_sleep(time, accel, np.ones(len(time), dtype=bool), fs=12.5)["nightly"].iloc[0]
+    wake_gap = pd.Timestamp(night["day_end_timestamp"]) - night["tso_end"]
+    # One sample of skdh's 20 Hz clock less than a whole step, where the last block is just complete.
+    assert reach - step - pd.Timedelta(50, "ms") <= wake_gap < reach

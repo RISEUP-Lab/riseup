@@ -187,6 +187,8 @@ def test_a_root_laid_out_from_it_passes_the_input_gate(tmp_path):
         "session_id": ["ses-01", "ses-01"],
         "timezone": ["Europe/London", "Europe/London"],
     }).to_csv(tmp_path / "participants.tsv", sep="\t", index=False, lineterminator="\n")
+    (tmp_path / "dataset_description.json").write_text(
+        '{"Acronym": "demo", "TabularFileFormat": "parquet"}', encoding="utf-8", newline="\n")
     report = compliance.check_root(tmp_path)
     assert report.ok, report.format()
     assert {check.status for check in report.checks} == {compliance_base.PASS}, report.format()

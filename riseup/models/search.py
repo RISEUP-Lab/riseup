@@ -67,7 +67,10 @@ not above 0; a fixed ``params`` value outside its domain; an early-stopping
 switch (:data:`SWITCHES`) in the space; a setting fixed or searched that its
 choice does not read (``domains.unread``: a network's ``momentum`` beside
 ``optimiser: adamw``, or beside an ``optimiser`` drawn from ``[adamw, sgd]`` --
-each choice with its own settings goes in its own ``one_of`` alternative). A
+each choice with its own settings goes in its own ``one_of`` alternative); a
+setting its count never lets be read (``domains.unread_by_count``: an LSTM's
+``dropout`` above 0 with ``n_layers`` held at 1, where a search drawing the two
+together passes). A
 dotted name reaching into the generic rung's ``estimator_params`` is checked as
 a name only: its values' domains are scikit-learn's own validation.
 :func:`check_search` is what an experiment calls: the file, the domains, and the
@@ -107,8 +110,14 @@ a log-uniform draw on ``[min, max + 1)``, not W&B's rounding: only the syntax is
 W&B's, never its controller.
 
 Scikit-learn's ``GridSearchCV`` / ``RandomizedSearchCV`` are deliberately not
-used: their cross-validation splits rows, where every split here is a split of
-people, and they score rows rather than people.
+used. By default they split rows and score rows, where every split here is a
+split of people and a score may be read per person; given ``cv=GroupKFold(...)``
+and the groups they split people, and ``cv=PredefinedSplit(...)`` could hold out
+a round's select part, so the split alone is no reason. The reasons are the
+rest: one service serves table and array rungs alike (a network is no
+scikit-learn estimator), records each trial before the next begins so that a
+stopped search resumes (below), and draws by the ``bayes`` method as well as
+``grid`` and ``random``.
 
 The search service
 ------------------
@@ -162,9 +171,11 @@ failed. The service knows nothing of tasks, sets or models.
   always one of them; the service renames nothing.
 
 **A tie is flagged and drawn at random**:
-when several successful trials share the best score exactly, one of
-them is drawn with the rung's seed, so a rerun draws the same, and the tied trials
-are recorded (``chosen.tied``, :attr:`SearchResult.tied`). :func:`choose` is that
+when several successful trials share the best score, equal up to rounding
+(``models.schema.scores_tie``), one of them is drawn with the rung's seed, so a
+rerun draws the same, and the tied trials are recorded (``chosen.tied``,
+:attr:`SearchResult.tied`). A finished record keeps its choice on a replay while
+it is still one of the best; only a fresh record draws anew. :func:`choose` is that
 rule's one definition; :func:`better` (strictly better) is how a running best is
 tracked.
 """
@@ -185,7 +196,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError, model_validator
 
-from riseup.models import domains
+from riseup.models import domains, schema
 
 __all__ = [
     "ALTERNATIVE",
@@ -809,7 +820,8 @@ def check_domains(search: t.Any, *, model: str, params: t.Mapping[str, t.Any] | 
         value or range end outside its domain, a draw of the wrong kind, a log
         scale not above 0, a fixed value outside its domain, a switch searched,
         a setting fixed or searched that its choice does not read
-        (``domains.unread``). The task-kind and metric checks, and
+        (``domains.unread``) or that its count never lets be read
+        (``domains.unread_by_count``). The task-kind and metric checks, and
         scikit-learn's own validation of the generic rung's
         ``estimator_params``, are the gate's other parts.
     """
@@ -846,18 +858,25 @@ def check_domains(search: t.Any, *, model: str, params: t.Mapping[str, t.Any] | 
                        "search" + (f" (one_of[{i}])" if len(space) > 1 else ""))
 
 
+def _possible(entry: t.Mapping[str, t.Any]) -> list[t.Any]:
+    """The values a normalised search entry may take: a list's values, a constant's value, a range's two ends."""
+    if entry["kind"] == "choice":
+        return list(entry["values"])
+    if entry["kind"] == "constant":
+        return [entry.get("value")]
+    return [entry["low"], entry["high"]]
+
+
 def _refuse_unread(params_model: type[BaseModel], params: t.Mapping[str, t.Any],
                    alternative: t.Mapping[str, t.Mapping[str, t.Any]], where: str) -> None:
     """Refuse a setting fixed in ``params`` or searched in ``alternative`` that its choice does not read
-    (``domains.unread``), each choosing parameter taking its fixed value, its searched values, or its default."""
-    values: dict[str, list[t.Any]] = {}
-    for name in domains.NETWORK_CHOICES:
-        if name in alternative:
-            entry = alternative[name]
-            values[name] = list(entry["values"]) if entry["kind"] == "choice" else [entry.get("value")]
-        elif name in params:
-            values[name] = [params[name]]
-    refusals = domains.unread(params_model, [*params, *(n.split(".")[0] for n in alternative)], values)
+    (``domains.unread``), each choosing parameter taking its fixed value, its searched values, or its default; or
+    whose count never lets it be read (``domains.unread_by_count``), on the same values."""
+    values: dict[str, list[t.Any]] = {name: [value] for name, value in params.items()}
+    values.update({name: _possible(entry) for name, entry in alternative.items()})
+    choosing = {name: values[name] for name in domains.NETWORK_CHOICES if name in values}
+    refusals = domains.unread(params_model, [*params, *(n.split(".")[0] for n in alternative)], choosing)
+    refusals += domains.unread_by_count(params_model, values)
     if refusals:
         _fail(f"{where}: " + "; ".join(refusals))
 
@@ -967,18 +986,24 @@ def n_candidates(search: t.Any) -> int:
 
 
 def better(score: float, best: float | None, *, greater_is_better: bool) -> bool:
-    """Whether ``score`` beats ``best`` -- strictly: a tie is not better, and :func:`choose` settles it."""
+    """Whether ``score`` beats ``best`` -- strictly: a tie (:func:`riseup.models.schema.scores_tie`, the rule
+    :func:`choose` applies) is not better, and :func:`choose` settles it."""
     if best is None:
         return True
+    if schema.scores_tie(score, best):
+        return False
     return score > best if greater_is_better else score < best
 
 
 def choose(scores: t.Sequence[float], *, greater_is_better: bool, seed: int) -> tuple[int, tuple[int, ...]]:
     """The chosen trial among ``scores``, and every trial tied at the best score (the chosen one included).
 
-    A tie is exact equality of the scores, with no tolerance. Several tied
-    trials are drawn among with ``numpy.random.default_rng(seed)``, the rung's
-    seed, so a rerun draws the same one.
+    A tie is two scores within ``schema.SCORE_TIE_TOLERANCE`` of each other
+    (:func:`riseup.models.schema.scores_tie`): the same exact score can be
+    stored as two floats a unit in the last place apart, by the order its sums
+    were taken in, and exact equality would miss it. Several tied trials are
+    drawn among with ``numpy.random.default_rng(seed)``, the rung's seed, so a
+    rerun draws the same one.
 
     Raises
     ------
@@ -989,7 +1014,7 @@ def choose(scores: t.Sequence[float], *, greater_is_better: bool, seed: int) -> 
     if not values or any(math.isnan(v) for v in values):
         raise ValueError("choosing a trial needs every trial's score, and none may be NaN")
     best = max(values) if greater_is_better else min(values)
-    tied = tuple(i for i, v in enumerate(values) if v == best)
+    tied = tuple(i for i, v in enumerate(values) if schema.scores_tie(v, best))
     if len(tied) == 1:
         return tied[0], tied
     return int(tied[int(np.random.default_rng(int(seed)).integers(len(tied)))]), tied
@@ -1182,7 +1207,10 @@ class SearchFailed(ValueError):
 
 class SearchPaused(Exception):
     """A search paused by its deadline (``--search-hours``): its record says ``stopped_by:
-    "paused"``, and running the same command again continues it. Not an error."""
+    "paused"``, and running the same command again continues it. Not an error.
+
+    Public as ``riseup.experiments.SearchPaused``, which ``riseup.experiments.run`` raises with
+    ``ExperimentOptions(search_hours=...)``."""
 
     def __init__(self, path: t.Any, n_visits: int) -> None:
         self.path, self.n_visits = path, int(n_visits)
@@ -1584,8 +1612,18 @@ def run_search(
     chosen_in_ok, tied_in_ok = choose([v["score"] for v in ok], greater_is_better=greater, seed=seed)
     chosen_trial = int(ok[chosen_in_ok]["trial"])
     tied = tuple(int(ok[i]["trial"]) for i in tied_in_ok)
-    chosen = {"setting": ok[chosen_in_ok]["setting"], "trial": chosen_trial, "score": float(ok[chosen_in_ok]["score"]),
-              "tied": sorted(tied) if len(tied) > 1 else []}
+    recorded = None if existing is None else existing["chosen"]
+    if (recorded is not None and existing["stopped_by"] == stopped_by and len(existing["visits"]) == len(visits)
+            and int(recorded["trial"]) in tied):
+        # A finished record keeps its choice while it is still one of the best: the rounds after it were fitted
+        # under that setting, so a rule that widens a tie (scores equal up to rounding) moves it only when the
+        # search runs afresh (``--overwrite``), never on a replay or a rescore.
+        chosen_trial = int(recorded["trial"])
+        tied = tuple(int(i) for i in recorded.get("tied") or ()) or (chosen_trial,)
+        chosen = recorded
+    else:
+        chosen = {"setting": ok[chosen_in_ok]["setting"], "trial": chosen_trial,
+                  "score": float(ok[chosen_in_ok]["score"]), "tied": sorted(tied) if len(tied) > 1 else []}
     if existing is None or existing["stopped_by"] != stopped_by or existing["chosen"] != chosen \
             or len(existing["visits"]) != len(visits):
         write(stopped_by, chosen)

@@ -27,6 +27,7 @@ import pandas as pd
 import pytest
 
 from riseup.viz.views import refusals
+from tests._requires import symlink_or_skip
 
 pytest.importorskip("sklearn")
 
@@ -111,7 +112,7 @@ def _linked(ctx: Context, name: str, description: dict) -> pathlib.Path:
     directory.mkdir()
     for entry in ctx.root.iterdir():
         if entry.name not in ("dataset_description.json", "runs", "analysis"):
-            (directory / entry.name).symlink_to(entry)
+            symlink_or_skip(directory / entry.name, entry)
     body = json.loads((ctx.root / "dataset_description.json").read_text(encoding="utf-8"))
     (directory / "dataset_description.json").write_text(json.dumps({**body, **description}), encoding="utf-8",
                                                         newline="\n")
@@ -387,7 +388,10 @@ def _read_too_large(ctx, monkeypatch, capsys) -> list[str]:
 
     hint = "run fewer models"
     return [budget.refusal(5 * 1024**3, force=False, hint=hint, budget=3 * 1024**3, root=ctx.root),
-            budget.refusal(None, force=False, hint=hint, root=ctx.root)]
+            budget.refusal(None, force=False, hint=hint, root=ctx.root),
+            # What a reader writes, priced by the same budget (riseup.run.embed's tables).
+            budget.refusal(5 * 1024**3, force=False, hint=hint, budget=3 * 1024**3, root=ctx.root, writes=True),
+            budget.refusal(None, force=False, hint=hint, root=ctx.root, writes=True)]
 
 
 def _path_too_long(ctx, monkeypatch, capsys) -> list[str]:
@@ -497,10 +501,12 @@ def _output_kind(ctx, monkeypatch, capsys) -> list[str]:
 
 
 def _unreported_search_target(ctx, monkeypatch, capsys) -> list[str]:
-    floor = {"model": "dummy_cluster", "params": {}, "search": _GRID}
-    by_target = _loaded(_clustering_spec(ctx, "searched", {"floor": floor, "km": _kmeans()}))
-    own = {"floor": {**floor, "selection": {"metric": "silhouette"}}, "km": _kmeans()}
-    return [by_target, _loaded(_clustering_spec(ctx, "own", own, metric="ami"))]
+    """k-means searched by the experiment's target, the mean log-likelihood, which only a Gaussian mixture gives."""
+    from tests.models import _kept_root
+
+    searched = _kmeans(params={}, search=_GRID)
+    mixture = {"model": "gaussian_mixture", "sources": [_kept_root.FEATURES], "params": {"n_clusters": 2}}
+    return [_loaded(_clustering_spec(ctx, "searched", {"km": searched, "gmm": mixture}, metric="log_likelihood"))]
 
 
 def _no_competing_scored(ctx, monkeypatch, capsys) -> list[str]:
@@ -596,6 +602,27 @@ def test_each_entry_says_the_real_message(ctx, monkeypatch, capsys, name):
 # --- what the words say -----------------------------------------------------------------------------------------------
 
 
+def test_a_write_over_the_budget_is_said_as_a_write(ctx, monkeypatch, capsys):
+    """A reader's table over the budget is said as what the reading would write, never as a read of the dataset."""
+    read, _, write, unpriced_write = _read_too_large(ctx, monkeypatch, capsys)
+    said = refusals.plain(write)
+    assert "would write about 5.00 GiB" in said.what and "read about" not in said.what
+    assert said.where == "how much reading the windows with this model writes"
+    assert "would read about 5.00 GiB of the dataset" in refusals.plain(read).what
+    # a write that could not be priced is said as a write too, never as a table missing from a read
+    unpriced = refusals.plain(unpriced_write)
+    assert unpriced.where == said.where and "would write" in unpriced.what and "would read" not in unpriced.what
+    # ... on a bucket, or on a root of unknown kind, where the refusal speaks of the VM, as on a local folder
+    from riseup.preprocessing.io import budget
+
+    for root in ("gs://bucket/study", None):
+        governed = budget.refusal(None, writes=True, root=root, force=False, hint="rerun with fewer measures")
+        assert governed.startswith("error: this run could not be priced through the VM: how much it would write")
+        said_there = refusals.plain(governed)
+        assert said_there.where == said.where and "would write" in said_there.what, root
+    assert "would read" in refusals.plain(budget.refusal(None, root="gs://bucket/study", force=False, hint="h")).what
+
+
 def test_a_malformed_description_met_through_a_model_is_the_dataset_s(ctx, monkeypatch, capsys):
     """A malformed description met through a model: the planner names the model, and the page the dataset."""
     texts = _description_malformed(ctx, monkeypatch, capsys)
@@ -660,8 +687,8 @@ def test_a_score_that_scores_no_model_and_a_round_that_chose_nothing_are_the_exp
     assert refusals.plain(several).what.startswith("In rounds 0, 1 and 2, no model")
     assert refusals.plain(printed).part == "settings" and refusals.plain(printed).details == printed
     searched = refusals.plain(_unreported_search_target(ctx, monkeypatch, capsys)[0])
-    assert searched.part == "model" and searched.where == "the hyperparameters of the model 'floor'"
-    assert "by the silhouette" in searched.what and "one value for each hyperparameter" in searched.try_
+    assert searched.part == "model" and searched.where == "the hyperparameters of the model 'km'"
+    assert "by the mean log-likelihood" in searched.what and "one value for each hyperparameter" in searched.try_
     tracked, target, own, _ = _output_kind(ctx, monkeypatch, capsys)
     assert refusals.plain(tracked).where == "the model 'svc'" and "reports" in refusals.plain(tracked).what
     assert "not a probability" in refusals.plain(tracked).what and "Models ③" not in refusals.plain(tracked).try_

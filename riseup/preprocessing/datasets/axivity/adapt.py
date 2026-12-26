@@ -24,10 +24,10 @@ The folder's identifier IS the canonical one
 The time axis is recorded, never reconstructed
 ----------------------------------------------
 The reader hands back the timestamps the device actually recorded, and this
-module moves that index into a ``time`` column unchanged. A real Axivity's
-sampling interval wanders, so no scalar rate describes it -- reconstructing
-``StartTime + arange(n)/fs`` was measured wrong by minutes mid-recording on
-real Axivity recordings.
+module moves that index into a ``time`` column unchanged. A device's sampling
+interval can wander, so no single rate describes it, and
+``StartTime + arange(n)/fs`` then drifts from the times the device recorded
+over a long recording.
 
 On this direct path that failure mode **cannot occur at all**: there is no
 serialize-and-reload step between the device read and the pipeline, so nothing
@@ -48,6 +48,7 @@ from ...rawsignal import SESSION_COLUMN as _SESSION_COLUMN
 from ...rawsignal import TIME_COLUMN as _TIME_COLUMN
 from ...rawsignal import accel_rails as _accel_rails
 from ...rawsignal import time_ordered as _time_ordered
+from ...provenance import ParticipantRefused
 from ...provenance import agreed_value as _single_or_none
 from ...provenance import compose_source as _compose_source
 from ...provenance import value_by_session as _value_by_session
@@ -77,6 +78,11 @@ IGNORED_CHANNELS: tuple[str, ...] = ("light",)
 
 #: Declared on the direct path unconditionally -- see the module docstring.
 TIME_AXIS: str = "recorded"
+
+#: What an Axivity's temperature channel measures (``calibration.TEMPERATURE_KINDS``): the device's own, the
+#: quantity van Hees autocalibration's temperature term models. Device knowledge, declared once: the metadata
+#: carries it, and a build records the ``temp_avg`` range it resolves to (``run._entry.device_settings``).
+TEMPERATURE_KIND: str = "device"
 
 #: Bits per axis of an AX3's *packed* data: Open Movement's AX3 FAQ, "AX3
 #: packed data uses the sensor in a 10-bits per axis mode", whatever the range.
@@ -168,7 +174,9 @@ def derive_metadata(data: pd.DataFrame, info: dict) -> dict:
 
     The rails come from the file's own fields, never from ``meta.json``'s
     ``accelRange``: the file records the range each block was recorded at and
-    how its counts are stored, which a sidecar can only restate.
+    how its counts are stored, which a sidecar can only restate. A sidecar
+    that contradicts the file's range is refused
+    (:func:`refuse_a_contradicted_range`).
     """
     if data.empty:
         raise ValueError("cannot derive metadata from an empty signal frame")
@@ -224,6 +232,45 @@ def reconcile_metadata(device_meta: dict, sidecar_meta: dict) -> dict:
     return merged
 
 
+def refuse_a_contradicted_range(sidecar: dict, info: dict, *, session: str) -> None:
+    """Refuse a session whose ``meta.json`` declares a range its file contradicts.
+
+    ``accelRange`` (+/-g) in ``meta.json`` is compared with the range the
+    file records (``info["AccelRange"]``, from the blocks' rate codes,
+    ``cwa_reader.read_cwa``). The two must be the same number. A gate does not
+    repair: which one is wrong is the study's to find out, so the participant
+    is refused rather than one value chosen. Nothing is compared when either is
+    absent (the sidecar does not declare one, or the file's blocks disagree).
+
+    Parameters
+    ----------
+    sidecar : dict
+        The session's ``meta.json``.
+    info : dict
+        The read's summary.
+    session : str
+        The session, named in the message.
+
+    Raises
+    ------
+    riseup.preprocessing.provenance.ParticipantRefused
+        The values differ, or ``accelRange`` is not a number.
+    """
+    declared, recorded = sidecar.get("accelRange"), info.get("AccelRange")
+    if declared is None or recorded is None:
+        return
+    try:
+        agrees = float(declared) == float(recorded)
+    except (TypeError, ValueError):
+        agrees = False
+    if not agrees:
+        raise ParticipantRefused(
+            f"{session}: meta.json declares accelRange {declared!r}, and the file records a range of "
+            f"+/-{float(recorded):g} g. Correct accelRange in meta.json (or the file, if it is the "
+            "wrong recording), then build again with --overwrite."
+        )
+
+
 def _session_column(session_id, n: int) -> pd.api.extensions.ExtensionArray:
     """``session_id`` on each of ``n`` rows, as the ``string`` column the raw signal table carries.
 
@@ -251,9 +298,18 @@ def adapt_session(session: dict) -> dict:
         ``{"signal": pd.DataFrame, "sidecar": dict, "session_id": str | None}``.
         ``signal`` has a ``time`` column first, :data:`SESSION_COLUMN` second,
         then whichever of :data:`KNOWN_CHANNELS` the device provided.
+
+    Raises
+    ------
+    riseup.preprocessing.provenance.ParticipantRefused
+        ``meta.json``'s ``accelRange`` differs from the range the file
+        records (:func:`refuse_a_contradicted_range`).
     """
     data, info = session["data"], session["info"]
     sidecar = session.get("sidecar") or {}
+    refuse_a_contradicted_range(
+        sidecar, info, session=str(info.get("Filename") or session.get("session_id") or "the session")
+    )
 
     extra = [c for c in data.columns if c not in KNOWN_CHANNELS and c not in IGNORED_CHANNELS]
     if extra:
@@ -412,7 +468,7 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
         # Device knowledge: an Axivity's temperature is the device's own, the
         # quantity van Hees autocalibration's temperature term models
         # (calibration.TEMPERATURE_KINDS).
-        "temperature_kind": "device",
+        "temperature_kind": TEMPERATURE_KIND,
         "accel_range_g": None if accel_range is None else float(accel_range),
         # The accelerometer's rails, from each .cwa's own fields
         # (accel_rails_of): the one value every session agrees on, else None,
@@ -427,7 +483,7 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
             None if any(e is None for e in read_errors) else int(np.sum(read_errors))
         ),
         # How the reader converted the device's temperature reading to degC
-        # (readers.CWA_TEMPERATURE_CONVERSION), for the QC record.
+        # (readers.CWA_TEMPERATURE_CONVERSION), for the quality record.
         "temperature_conversion": _single_or_none(sidecars, "TemperatureConversion"),
     }
     return combined, metadata

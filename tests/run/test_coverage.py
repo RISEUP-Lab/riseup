@@ -74,6 +74,20 @@ def test_it_never_runs_beside_another_run(tmp_path, capsys):
     assert _state(tmp_path) == canonical.STATE_ABSENT
 
 
+def test_it_never_runs_while_a_model_run_reads_the_folder(tmp_path, capsys):
+    _store_without_coverage(tmp_path)
+    command = "python -m riseup.run.experiment --data-root d --experiment e.json"
+    reads = run_marker.parts(tables=True, labels=["depression"], features=["classical_7d"])
+    with run_marker.reading(tmp_path, command=command, run_directory=tmp_path / "runs", reads=reads):
+        assert main(["--data-root", str(tmp_path), "--apply"]) == 4
+    err = capsys.readouterr().err
+    assert ("REFUSING TO START: A model run is reading the canonical tables, which this run would write, so it may "
+            "not start now: ") in err
+    assert f"`{command}`, which writes to {tmp_path / 'runs'}" in err
+    assert _state(tmp_path) == canonical.STATE_ABSENT
+    assert main(["--data-root", str(tmp_path), "--apply"]) == 0  # once it has ended
+
+
 def test_verify_reports_a_coverage_file_that_disagrees(tmp_path, capsys):
     _store_without_coverage(tmp_path)
     main(["--data-root", str(tmp_path), "--apply"])
@@ -157,3 +171,73 @@ def test_a_stale_epochs_table_is_refused_in_every_mode(tmp_path, capsys):
     assert main(["--data-root", str(tmp_path), "--apply"]) == 0
     back = canonical.read_canonical_tables(tmp_path, tables=["coverage"], epoch_length_s=60)["coverage"]
     pd.testing.assert_frame_equal(back, coverage.build_coverage_table(epochs, 60))
+
+
+# --- plain refusals: one line, never a traceback --------------------------------------------------------------------
+
+
+def test_a_folder_that_does_not_exist_is_refused(tmp_path, capsys):
+    """A local folder that does not exist is a usage error, answered as every command answers it."""
+    assert main(["--data-root", str(tmp_path / "absent")]) == 2
+    err = capsys.readouterr().err
+    assert err == f"error: no such dataset folder: {tmp_path / 'absent'}\n"
+
+
+def test_a_folder_without_its_description_is_refused(tmp_path, capsys):
+    _store_without_coverage(tmp_path)
+    (tmp_path / "dataset_description.json").unlink()
+    assert main(["--data-root", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("REFUSED: ") and "has no dataset_description.json, so it is not a dataset folder" in err
+
+
+def test_a_description_that_declares_no_format_is_refused_as_the_folder_check_says_it(tmp_path, capsys):
+    _store_without_coverage(tmp_path)
+    (tmp_path / "dataset_description.json").write_text("{}", encoding="utf-8", newline="\n")
+    assert main(["--data-root", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("REFUSED: dataset_description.json: declares no TabularFileFormat") and "None" not in err
+
+
+def test_an_epoch_length_the_folder_does_not_hold_is_refused_as_bad_arguments(tmp_path, capsys):
+    _store_without_coverage(tmp_path)
+    assert main(["--data-root", str(tmp_path), "--epoch-length-s", "3600", "--apply"]) == 2
+    assert "REFUSED: the dataset folder holds no epochs at 3600 s; it holds them at 60 s" in capsys.readouterr().err
+    assert _state(tmp_path) == canonical.STATE_ABSENT
+
+
+@pytest.mark.parametrize("value", ["0", "-60"])
+def test_an_epoch_length_that_is_not_above_0_is_refused_as_bad_arguments(tmp_path, capsys, value):
+    """``0`` once read as "not given", planning every epoch length the folder holds, and exited 0."""
+    _store_without_coverage(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        main(["--data-root", str(tmp_path), f"--epoch-length-s={value}", "--apply"])
+    assert raised.value.code == 2
+    err = capsys.readouterr().err
+    assert f"argument --epoch-length-s: must be a whole number of seconds, 1 or more, not {value}" in err
+    assert _state(tmp_path) == canonical.STATE_ABSENT
+
+
+def test_epochs_without_a_key_column_are_refused_before_anything_is_read(tmp_path, capsys):
+    _store_without_coverage(tmp_path)
+    path = canonical.canonical_path(tmp_path, "epochs", epoch_length_s=60)
+    pd.read_parquet(path).drop(columns="session_id").to_parquet(path, index=False)
+    assert main(["--data-root", str(tmp_path)]) == 1
+    assert "REFUSED: the epochs table at 60 s has no session_id column" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault", ["off the clock", "repeated"])
+def test_apply_refuses_epochs_that_break_a_rule_and_writes_nothing_for_them(tmp_path, capsys, fault):
+    _store_without_coverage(tmp_path)
+    path = canonical.canonical_path(tmp_path, "epochs", epoch_length_s=60)
+    epochs = pd.read_parquet(path)
+    if fault == "off the clock":
+        epochs.loc[epochs.index[10], "timestamp"] += pd.Timedelta(seconds=30)
+    else:
+        epochs = pd.concat([epochs, epochs.iloc[[30]]]).sort_values(["participant_id", "timestamp"], kind="stable")
+    epochs.to_parquet(path, index=False)
+    assert main(["--data-root", str(tmp_path), "--apply"]) == 1
+    err = capsys.readouterr().err
+    assert "\nREFUSED: the epochs table at 60 s breaks a rule of the canonical tables" in err  # its own line
+    assert ("epoch grid" if fault == "off the clock" else "must be unique") in err and "Traceback" not in err
+    assert _state(tmp_path) == canonical.STATE_ABSENT

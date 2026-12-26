@@ -7,13 +7,14 @@
 Person A (a case) is recorded on 1 March 2023: her hot window is 1 December 2022 to 28 February 2023, and
 after a silence her hot days are 1 December to 14 January (45 days). Person D, her control, is cold throughout.
 Person E has the same window, all 90 days hot, also matched to D. Alarms are placed as daily scores of 0.95 (0.3
-elsewhere), read by the ``threshold`` policy at 0.9 with a refractory period of one day, so a run of alarm days is
+elsewhere), read by the ``threshold`` policy at 0.9 with a quiet period of one day, so a run of alarm days is
 possible.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 import typing as t
 
 import numpy as np
@@ -52,8 +53,9 @@ def _scores(alarm_dates: dict[str, list[str]], missing: dict[str, tuple[str, str
         frames.append(pd.DataFrame({"participant_id": person, "date": dates_all, "output": "daily.m1",
                                     "value": values}))
         valid = ~np.isnan(values)
-        frames.append(pd.DataFrame({"participant_id": person, "date": dates_all[valid], "output": "burn_in",
-                                    "value": 0.0}))
+        for flag in ("burn_in", "frozen"):
+            frames.append(pd.DataFrame({"participant_id": person, "date": dates_all[valid], "output": flag,
+                                        "value": 0.0}))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -114,13 +116,13 @@ def _person_a_and_d(a_alarms: list[str], d_alarms: list[str]) -> layout.Layout:
                    [(1, "A", "2023-03-01", ["D"])])
 
 
-def _detector(threshold: float = 0.9, lenient: float | None = 0.9, refractory: int = 1) -> readings.Detector:
-    return readings.Detector(configuration=CONFIGURATION, threshold=threshold, refractory=refractory, budget=1.0,
+def _detector(threshold: float = 0.9, lenient: float | None = 0.9, quiet_period: int = 1) -> readings.Detector:
+    return readings.Detector(configuration=CONFIGURATION, threshold=threshold, quiet_period=quiet_period, budget=1.0,
                              grid=np.array([threshold]), secondary={} if lenient is None else {2.0: lenient})
 
 
 def _alarm(lay: layout.Layout) -> np.ndarray:
-    return alarms.alarm_days(lay.series, POLICY, 1, 0.9, refractory=1)
+    return alarms.alarm_days(lay.series, POLICY, 1, 0.9, quiet_period=1)
 
 
 def _row(table: pd.DataFrame, metric: str, **where) -> pd.Series:
@@ -263,6 +265,9 @@ def test_a_control_not_cold_on_the_pseudo_episode_is_refused_and_counted():
     assert d_only.pairs.refused_start.size == 0
     a_only = lay.take(np.asarray(lay.people.astype(str)) == "A")
     assert a_only.pairs.refused_start.tolist() == [0] and a_only.pairs.refused_reason.tolist() == ["control_not_cold"]
+    # The refused pair names its control's row, so a reading can keep her cold days; -1 once she is not on the layout.
+    assert lay.people[lay.pairs.refused_control].astype(str).tolist() == ["D"]
+    assert a_only.pairs.refused_control.tolist() == [-1]
 
 
 def test_match_episodes_reads_a_whole_hot_window_and_refuses_one_of_another_length():
@@ -338,10 +343,10 @@ def test_the_streaming_count_of_run_policy_equals_alarm_runs_on_random_grids():
                               restart=rng.random((n_people, n_days)) < 0.02)
     mask = rng.random((n_people, n_days)) < 0.6
     grid = np.array([0.2, 0.4, 0.6, 0.8, 0.95])
-    for refractory in (1, 2):
-        run = alarms.run_policy(series, POLICY, 1, grid, refractory=refractory, count_mask=mask)
+    for quiet_period in (1, 2):
+        run = alarms.run_policy(series, POLICY, 1, grid, quiet_period=quiet_period, count_mask=mask)
         for k, threshold in enumerate(grid):
-            alarm = alarms.alarm_days(series, POLICY, 1, threshold, refractory=refractory)
+            alarm = alarms.alarm_days(series, POLICY, 1, threshold, quiet_period=quiet_period)
             np.testing.assert_array_equal(run.counted[:, k], episodes.alarm_runs(alarm, mask).counted)
 
 
@@ -563,10 +568,43 @@ def test_measures_read_the_pairs_at_both_budgets():
     assert set(got.draws) == {1.0, 2.0} and got.draws[1.0].shape == (50,)
 
 
+def test_the_measures_and_readings_are_written_at_every_secondary_budget():
+    """A secondary budget is read as the condition's own are: both references, where each interval lies
+    (``beats_chance``, ``above_1``) and the readings' sensitivity are written at it, each row carrying its value, and
+    no conclusion, even for the main detector; a
+    secondary budget no candidate keeps has its one row, NaN with ``calibrate.UNREACHED_NOTE``. Through the parser
+    and ``readings.detector``, at a quiet period of 7 days: the three controls' three false alarms over 3.3 cold
+    person-years keep 0.95 within the strict budget of 1 and within a secondary 0.95, and no candidate within a
+    secondary 0.5."""
+    lay = _three_pairs(a_alarms=["2023-02-10"], d_alarms=["2022-07-01"], g_alarms=["2022-08-01", "2022-09-01"])
+    budget = {"strict": 1, "lenient": 2, "secondary": {"tight": 0.5, "near": 0.95}}
+    downstream = calibrate.parse_downstream(budget, [1], [{"policy": "threshold"}], quiet_period=7)
+    det = readings.detector(calibrate.select(lay, downstream, seed=0), downstream)
+    assert det.thresholds() == {1.0: 0.95, 2.0: 0.95, 0.5: None, 0.95: 0.95}
+    got = measures.read(lay, det, subset="task_select", bootstrap_n=50, seed=0, alpha=0.05, main=True)
+    table = got.rows
+    for at in (1.0, 2.0, 0.95):
+        assert _row(table, "improvement_over_chance", budget=at)["value"] == pytest.approx(0.5)
+        assert len(table.loc[((table["metric"] == "within_person_ratio") & (table["budget"] == at)
+                              & table["stratum"].isna()).to_numpy(dtype=bool)]) == 1
+        for metric in ("beats_chance", "above_1"):
+            assert _row(table, metric, budget=at)["value"] in (0.0, 1.0)
+    assert table.loc[table["metric"] == "warns", "budget"].tolist() == [1.0]
+    assert set(got.draws) == {1.0, 2.0, 0.95}
+    gain = _row(table, "improvement_over_chance", budget=0.5)
+    assert np.isnan(gain["value"]) and gain["note"] == calibrate.UNREACHED_NOTE
+    assert set(table.loc[table["budget"] == 0.5, "metric"]) == {"improvement_over_chance"}
+    # The readings: the sensitivity at each budget beyond the strict one, the unreached one saying so.
+    found = readings.read(lay, det, subset="task_select", bootstrap_n=0, seed=0, alpha=0.05, surrogate=False)
+    assert _row(found, "sensitivity", budget=0.95, lead_days=0)["value"] == pytest.approx(0.5)
+    unreached = _row(found, "sensitivity", budget=0.5, lead_days=0)
+    assert np.isnan(unreached["value"]) and unreached["note"] == readings.UNREACHED_NOTE
+
+
 def test_swapping_each_pair_flips_the_sign_of_the_improvement():
     # The case's and the control's scores swapped on every pair negate the improvement.
     first = _three_pairs(a_alarms=["2023-02-10"], d_alarms=[], f_alarms=["2022-12-20"])
-    swapped = _three_pairs(a_alarms=[], d_alarms=["2023-02-10"], f_alarms=[])
+    # Swapped pair by pair: A's alarm goes to her control D, and F's to the case he is matched to, E.
     swapped = _layout({"A": [], "E": ["2022-12-20"], "D": ["2023-02-10"], "F": [], "G": []},
                       [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
                        ("A", "cold", "2022-06-01", "2022-11-30", None, False),
@@ -578,6 +616,9 @@ def test_swapping_each_pair_flips_the_sign_of_the_improvement():
     b = measures.read(swapped, _detector(), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
     value = _row(a, "improvement_over_chance", budget=1.0)["value"]
     assert value == pytest.approx(0.0)                                    # one case hit, one control hit
+    assert _row(b, "improvement_over_chance", budget=1.0)["value"] == pytest.approx(-value)
+    assert _row(a, "hit_rate", budget=1.0)["value"] == _row(b, "chance_reference", budget=1.0)["value"] == 0.5
+    assert _row(b, "hit_rate", budget=1.0)["value"] == _row(a, "chance_reference", budget=1.0)["value"] == 0.5
     first = _three_pairs(a_alarms=["2023-02-10"], f_alarms=[])
     a = measures.read(first, _detector(), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
     swapped = _three_pairs(d_alarms=["2023-02-10"])
@@ -627,7 +668,9 @@ def test_the_improvement_within_the_last_d_days():
 
 
 def test_the_cases_false_alarms_and_the_within_person_ratio():
-    lay = _layout({"A": ["2022-07-01", "2023-01-05"], "D": []},
+    # A is valid from 1 June 2022: her hot days have 183 to 272 days learned, and of her 183 cold days the last three
+    # (28 to 30 November) have 180 or more.
+    lay = _layout({"A": ["2022-11-29", "2023-01-05"], "D": []},
                   [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
                    ("A", "cold", "2022-06-01", "2022-11-30", None, False),
                    ("D", "cold", *ALL_COLD, None, True)],
@@ -638,7 +681,7 @@ def test_the_cases_false_alarms_and_the_within_person_ratio():
     controls = _row(table, "false_alarms_per_person_year", population="controls", budget=1.0, stratum=None)
     assert controls["value"] == 0.0
     ratio = _row(table, "within_person_ratio", budget=1.0)["value"]
-    n1, n0 = 90, 183
+    n1, n0 = 90, 3
     assert ratio == pytest.approx((1 * n0 / (n1 + n0)) / (1 * n1 / (n1 + n0)))
 
 
@@ -648,6 +691,210 @@ def test_the_burden():
                           population=(10_000.0, 500)).rows
     rate = 1 / (3 * N_DAYS / episodes.PERSON_YEAR_DAYS)
     assert _row(table, "burden", budget=1.0)["value"] == pytest.approx(rate * 10_000 / (0.5 * 500))
+
+
+def _pairs_of(hit: int, missed: int, chance_hits: int, *, false_alarms: int = 0) -> layout.Layout:
+    """``hit`` cases with an alarm 19 days before their record and ``missed`` with none, each with a control of their
+    own; the first ``chance_hits`` controls in alarm on their pseudo-episode, and the first ``false_alarms`` on 1 August
+    2022, outside it."""
+    n = hit + missed
+    days = {f"K{i:02d}": ["2023-02-10"] if i < hit else [] for i in range(n)}
+    days |= {f"L{i:02d}": ["2022-08-01"] * (i < false_alarms) + ["2023-01-10"] * (i < chance_hits) for i in range(n)}
+    return _layout(days, [(f"K{i:02d}", "hot", *MARCH, False) for i in range(n)]
+                   + [(f"L{i:02d}", "cold", *ALL_COLD, None, True) for i in range(n)],
+                   [(i + 1, f"K{i:02d}", MARCH[2], [f"L{i:02d}"]) for i in range(n)])
+
+
+def test_the_false_alarms_per_start_hit_beyond_chance():
+    """Of 10 starts 7 are hit, and 2 of their controls' pseudo-episodes: 5 in 10 are the detector's. Two false alarms in
+    all over ten controls' 400 cold days are 0.183 a person-year, over 10,000 person-years 1,826; among 500 starts, 350
+    are hit and 250 hit beyond chance, so 5.2 false alarms a start hit and 7.3 a start hit beyond chance."""
+    lay = _pairs_of(7, 3, 2)
+    got = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=500, seed=0, alpha=0.05,
+                        population=(10_000.0, 500))
+    rate = 2 / (10 * N_DAYS / episodes.PERSON_YEAR_DAYS)
+    assert _row(got.rows, "burden", budget=1.0)["value"] == pytest.approx(rate * 10_000 / (0.7 * 500))
+    beyond = _row(got.rows, "burden_beyond_chance", budget=1.0)
+    assert beyond["value"] == pytest.approx(rate * 10_000 / ((0.7 - 0.2) * 500)) and beyond["n"] == 10
+    assert beyond["value"] == pytest.approx(7.305, abs=1e-3)
+    # Its interval: the same draws of the cases as the improvement's, whose own lies above zero, and of the controls;
+    # the few draws in which no start is hit beyond chance are the worst ones, at the top of the interval, and counted.
+    assert _row(got.rows, "beats_chance", budget=1.0)["value"] == 1.0
+    people = np.asarray(lay.people.astype(str))
+    weights = measures._draws(people, lay.controls, 500, 0, measures.CONTROL_DRAWS, "s", "primary")
+    false = episodes.alarm_runs(_alarm(lay), lay.cold).counted.astype("float64")
+    rates = weights @ false / (weights @ lay.cold_days) * episodes.PERSON_YEAR_DAYS
+    gains = got.draws[1.0]
+    some = gains > 0
+    assert 0 < (~some).sum() < 0.025 * 500
+    assert beyond["note"] == measures.UNLIMITED_NOTE.format(n=int((~some).sum()), of=500)
+    numbers = np.full(500, 1e12)                                             # any number above every other draw's
+    numbers[some] = rates[some] * 10_000 / (gains[some] * 500)
+    assert (beyond["ci_low"], beyond["ci_high"]) == pytest.approx(bootstrap.percentile_interval(numbers, 0.05))
+    # Left out, they would lower its upper end.
+    assert beyond["ci_high"] > bootstrap.percentile_interval(numbers[some], 0.05)[1]
+
+
+def test_an_interval_that_reaches_the_unlimited_draws_has_no_upper_bound():
+    draws = np.array([*range(1, 96), *[np.inf] * 5], dtype="float64")
+    low, high = measures._interval_with_unlimited(draws, 0.05, True)
+    assert low == pytest.approx(3.475) and high == np.inf
+    # None unlimited: the percentile interval of every other measure. A draw without a value is still left out.
+    plain = np.arange(100.0)
+    assert measures._interval_with_unlimited(np.append(plain, np.nan), 0.05, True) == pytest.approx(
+        bootstrap.percentile_interval(plain, 0.05))
+    assert np.isnan(measures._interval_with_unlimited(plain, 0.05, False)).all()
+
+
+def test_no_burden_beyond_chance_where_the_improvement_is_not_above_zero_and_no_interval_where_its_own_is_not():
+    # As many controls hit as cases: nothing is hit beyond chance, while the burden still has a value.
+    even = measures.read(_pairs_of(2, 2, 2), _detector(lenient=None), subset="s", bootstrap_n=200, seed=0, alpha=0.05,
+                         population=(10_000.0, 500)).rows
+    row = _row(even, "burden_beyond_chance", budget=1.0)
+    assert np.isnan(row["value"]) and np.isnan(row["ci_low"]) and row["note"] == measures.NO_GAIN_NOTE
+    assert np.isfinite(_row(even, "burden", budget=1.0)["value"])
+    # One start more hit than by chance, in four: a value, and no interval, since the improvement's own reaches zero.
+    slight = measures.read(_pairs_of(2, 2, 1), _detector(lenient=None), subset="s", bootstrap_n=200, seed=0, alpha=0.05,
+                           population=(10_000.0, 500)).rows
+    assert _row(slight, "improvement_over_chance", budget=1.0)["ci_low"] <= 0
+    row = _row(slight, "burden_beyond_chance", budget=1.0)
+    assert np.isfinite(row["value"]) and np.isnan(row["ci_low"]) and row["note"] == measures.NO_GAIN_INTERVAL_NOTE
+    # No start with a control: no chance reference to go beyond.
+    alone = measures.read(dataclasses.replace(_pairs_of(2, 2, 1), pairs=None), _detector(lenient=None), subset="s",
+                          bootstrap_n=0, seed=0, alpha=0.05, population=(10_000.0, 500)).rows
+    row = _row(alone, "burden_beyond_chance", budget=1.0)
+    assert np.isnan(row["value"]) and row["note"] == measures.NO_PAIR_NOTE
+
+
+def test_a_bootstrap_sample_in_which_a_ratio_has_no_value_is_left_out_and_counted():
+    """Cases A and E, each with a control of their own. Only A is hit, and only A has an alarm on a cold day with as
+    many days learned as the hot days: a sample of E twice has no start hit and no cold day in alarm, so neither the
+    burden nor the within-person ratio has a value in it. Both rows count those samples, and take their intervals over
+    the others."""
+    lay = _layout({"A": ["2022-11-29", "2023-02-10"], "E": [], "D": ["2022-07-01"], "F": []},
+                  [("A", "hot", *MARCH, False), ("A", "cold", "2022-06-01", "2022-11-30", None, False),
+                   ("E", "hot", *MARCH, False), ("E", "cold", "2022-06-01", "2022-11-30", None, False),
+                   ("D", "cold", *ALL_COLD, None, True), ("F", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", MARCH[2], ["D"]), (2, "E", MARCH[2], ["F"])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=200, seed=0, alpha=0.05,
+                          population=(10_000.0, 500)).rows
+    people = np.asarray(lay.people.astype(str))
+    weights = measures._draws(people, lay.has_start, 200, 0, measures.CASE_DRAWS, "s", "primary")
+    without = int((weights[:, list(people).index("A")] == 0).sum())
+    assert 20 < without < 80                                                   # about one sample in four
+    said = measures.LEFT_OUT_NOTE.format(n=without, of=200)
+    for metric in ("within_person_ratio", "burden"):
+        row = _row(table, metric, budget=1.0)
+        assert np.isfinite(row["ci_low"]) and row["note"] == said, metric
+    assert _row(table, "within_person_ratio", budget=1.0, stratum=measures.SCORED_DAYS)["note"] == said
+    # A share always has a value: nothing is said of it.
+    assert pd.isna(_row(table, "hit_rate", budget=1.0)["note"])
+    assert pd.isna(_row(table, "improvement_over_chance", budget=1.0)["note"])
+
+
+def test_a_sample_without_a_paired_start_is_left_out_of_the_burden_beyond_chance_and_counted():
+    """Cases A and B have a control each and are hit where neither control is; case E is hit and has no control. A
+    sample of E alone holds no improvement over chance, so the false alarms per start hit beyond chance have no value in
+    it: it is left out and counted, unlike a sample with no gain."""
+    lay = _layout({"A": ["2023-02-10"], "B": ["2023-02-10"], "E": ["2023-02-10"], "D": ["2022-07-01"], "F": []},
+                  [(p, "hot", *MARCH, False) for p in "ABE"]
+                  + [("D", "cold", *ALL_COLD, None, True), ("F", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", MARCH[2], ["D"]), (2, "B", MARCH[2], ["F"])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=400, seed=0, alpha=0.05,
+                          population=(10_000.0, 500)).rows
+    people = np.asarray(lay.people.astype(str))
+    weights = measures._draws(people, lay.has_start, 400, 0, measures.CASE_DRAWS, "s", "primary")
+    without = int((weights[:, [list(people).index(p) for p in "AB"]].sum(axis=1) == 0).sum())
+    assert without > 0
+    row = _row(table, "burden_beyond_chance", budget=1.0)
+    assert np.isfinite(row["ci_high"]) and row["note"] == measures.LEFT_OUT_NOTE.format(n=without, of=400)
+
+
+def test_the_curve_and_the_thresholds_find_the_lowest_kept_candidate_by_one_rule():
+    """The rule at its edges: a dip below larger candidates that are not kept, one kept to the end, and none."""
+    assert calibrate.lowest_kept(np.array([False, True, False, True, True])) == 3
+    assert calibrate.lowest_kept(np.array([True, True])) == 0
+    assert calibrate.lowest_kept(np.array([True, False])) is None
+
+
+def test_the_rows_over_the_paired_starts_ask_whether_those_starts_can_vary():
+    """A has a control and E has none: the two are two groups, so the hit rate over both starts has an interval, while
+    every row over the paired starts rests on A alone, and says why it has none."""
+    lay = _layout({"A": ["2023-02-10"], "E": [], "D": []},
+                  [("A", "hot", *MARCH, False), ("E", "hot", *MARCH, False), ("D", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", MARCH[2], ["D"])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=100, seed=0, alpha=0.05).rows
+    every = _row(table, "hit_rate", budget=1.0)
+    assert (every["ci_low"], every["ci_high"]) == (0.0, 1.0) and pd.isna(every["note"])
+    for metric, where in [("hit_rate_paired", {}), ("chance_reference", {}), ("improvement_over_chance", {}),
+                          ("improvement_within", {"lead_days": 90})]:
+        row = _case_side(table, metric, where)
+        assert np.isnan(row["ci_low"]) and row["note"] == measures.FEW_GROUPS_NOTE, metric
+
+
+def test_the_scored_days_readings_set_the_same_alarms_against_the_days_with_a_score():
+    """Cases A and E, hot from 1 December to 28 February, cold from 1 June to 30 November: with 180 or more days
+    learned, 90 hot days each and three cold ones (28 to 30 November). A has no score from 10 January to 8 February, 30
+    of her hot days; E none on 29 and 30 November, two of the three cold days. Each has one alarm on a cold day of the
+    three and one on a hot day. D, a control, has no score on 40 of 400 cold days, and one false alarm; F has none."""
+    lay = _layout({"A": ["2022-11-29", "2023-01-05"], "E": ["2022-11-28", "2023-01-05"], "D": ["2022-07-01"], "F": []},
+                  [("A", "hot", *MARCH, False), ("A", "cold", "2022-06-01", "2022-11-30", None, False),
+                   ("E", "hot", *MARCH, False), ("E", "cold", "2022-06-01", "2022-11-30", None, False),
+                   ("D", "cold", *ALL_COLD, None, True), ("F", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", MARCH[2], ["D"]), (2, "E", MARCH[2], ["F"])],
+                  missing={"A": ("2023-01-10", "2023-02-08"), "E": ("2022-11-29", "2022-11-30"),
+                           "D": ("2023-04-01", "2023-05-10")})
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=50, seed=0, alpha=0.05).rows
+    ratio = _row(table, "within_person_ratio", budget=1.0)
+    assert ratio["value"] == pytest.approx(2 * (1 * 3 / 93) / (2 * (1 * 90 / 93)))
+    scored = _row(table, "within_person_ratio", budget=1.0, stratum=measures.SCORED_DAYS)
+    assert scored["value"] == pytest.approx((1 * 3 / 63 + 1 * 1 / 91) / (1 * 60 / 63 + 1 * 90 / 91))
+    assert scored["n"] == ratio["n"] == 2 and np.isfinite(scored["ci_low"])
+    rate = _row(table, "false_alarms_per_person_year", population="controls", budget=1.0)
+    assert rate["value"] == pytest.approx(365.25 * 1 / 800)
+    rate = _row(table, "false_alarms_per_person_year", population="controls", budget=1.0, stratum=measures.SCORED_DAYS)
+    assert rate["value"] == pytest.approx(365.25 * 1 / 760) and rate["n"] == 2 and np.isfinite(rate["ci_low"])
+    # With a score on every day the second readings are the first.
+    every = measures.read(_three_pairs(a_alarms=["2022-11-29", "2023-02-10"], g_alarms=["2022-08-01"]),
+                          _detector(lenient=None), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
+    for metric, population in (("within_person_ratio", None), ("false_alarms_per_person_year", "controls")):
+        where = {"budget": 1.0} | ({} if population is None else {"population": population})
+        assert _row(every, metric, stratum=measures.SCORED_DAYS, **where)["value"] == pytest.approx(
+            _row(every, metric, **where)["value"])
+
+
+def test_a_budget_whose_false_alarms_lie_wholly_above_it_is_said_not_to_be_kept_and_read_off_the_curve():
+    """Six controls with four or five false alarms each in 400 days are about 4 a person-year: at a budget of 1 the
+    whole interval lies above it; at 4 it reaches below. At 1, the hit rate and the chance reference are the curve's at
+    the lowest threshold from which every higher one keeps within 1 a year, here the fourth: the second also keeps
+    within it, but the third does not."""
+    days = {f"K{i}": ["2023-02-10"] * (i < 3) for i in range(6)}
+    days |= {f"L{i}": [f"2022-{month:02d}-15" for month in range(7, 11 + i % 2)] for i in range(6)}
+    lay = _layout(days, [(f"K{i}", "hot", *MARCH, False) for i in range(6)]
+                  + [(f"L{i}", "cold", *ALL_COLD, None, True) for i in range(6)],
+                  [(i + 1, f"K{i}", MARCH[2], [f"L{i}"]) for i in range(6)])
+    det = dataclasses.replace(_detector(), secondary={4.0: 0.9, 0.5: None})
+    rows = measures.read(lay, det, subset="s", bootstrap_n=200, seed=0, alpha=0.05).rows
+    rate = _row(rows, "false_alarms_per_person_year", population="controls", budget=1.0)
+    assert rate["value"] == pytest.approx(27 / (6 * N_DAYS / 365.25)) and 1 < rate["ci_low"] < 4 < rate["ci_high"]
+    grid = np.array([0.5, 0.6, 0.7, 0.8, 0.9])
+    curve = pd.DataFrame({"threshold": grid, "false_alarms_per_person_year": [6.0, 0.9, 1.4, 0.8, 0.1],
+                          "hit_rate": [0.9, 0.8, 0.7, 0.4, 0.2], "chance_reference": [0.5, 0.4, 0.3, 0.1, 0.0]})
+    found = measures.budgets_kept(rows, curve, det)
+    assert list(found.columns) == measures.MEASURE_COLUMNS
+    assert set(found["budget"]) == {1.0, 4.0}                                  # 0.5 has no threshold to judge
+    not_kept = _row(found, "budget_not_kept", budget=1.0)
+    assert not_kept["value"] == 1.0 and not_kept["n"] == 6 and not_kept["population"] == "controls"
+    hit = _row(found, "hit_rate", budget=1.0, stratum=measures.CURVE_AT_BUDGET)
+    chance = _row(found, "chance_reference", budget=1.0, stratum=measures.CURVE_AT_BUDGET)
+    assert (hit["value"], chance["value"]) == (0.4, 0.1) and np.isnan(hit["ci_low"])
+    assert "the threshold 0.8, where the controls' false alarms are 0.8 a person-year" in hit["note"]
+    # At 4 the interval is not wholly above the budget: nothing more is said.
+    assert _row(found, "budget_not_kept", budget=4.0)["value"] == 0.0 and (found["budget"] == 4.0).sum() == 1
+    # A curve on which no threshold keeps the budget: the rows are there, and say so.
+    none = measures.budgets_kept(rows, curve.assign(false_alarms_per_person_year=2.0), det)
+    hit = _row(none, "hit_rate", budget=1.0, stratum=measures.CURVE_AT_BUDGET)
+    assert np.isnan(hit["value"]) and hit["note"] == measures.UNREACHED_ON_CURVE_NOTE
 
 
 def test_compare_takes_differences_over_the_same_case_draws():
@@ -824,6 +1071,7 @@ def test_with_no_shared_control_the_case_draws_are_each_case_on_their_own():
 #: stratum, the lead-time curve at its full lead).
 CASE_SIDE = [("hit_rate", {}), ("hit_rate_paired", {}), ("chance_reference", {}), ("improvement_over_chance", {}),
              ("beats_chance", {}), ("within_person_ratio", {}), ("above_1", {}), ("burden", {}),
+             ("burden_beyond_chance", {}), ("within_person_ratio", {"stratum": measures.SCORED_DAYS}),
              ("improvement_within", {"lead_days": 90}), ("hit_rate", {"stratum": measures.VALID_DAYS_PAIRS}),
              ("chance_reference", {"stratum": measures.VALID_DAYS_PAIRS}),
              ("improvement_over_chance", {"stratum": measures.VALID_DAYS_PAIRS})]
@@ -841,28 +1089,33 @@ def _case_side(table: pd.DataFrame, metric: str, where: dict) -> pd.Series:
 def test_a_case_side_row_without_an_interval_says_its_cases_form_fewer_than_two_groups():
     # A and E share D: one group. Every case-side row has no interval and says why; beats_chance and above_1 read 0,
     # with the note. The cases' false alarms, drawn person by person, have an interval and no note.
-    one_group = _layout({"A": ["2022-07-01", "2023-02-10"], "E": ["2022-08-01", "2022-09-01"], "D": []},
+    one_group = _layout({"A": ["2022-11-29", "2023-02-10"], "E": ["2022-08-01", "2022-09-01"], "D": []},
                         [("A", "hot", *MARCH, False), ("A", "cold", "2022-06-01", "2022-11-30", None, False),
                          ("E", "hot", *MARCH, False), ("E", "cold", "2022-06-01", "2022-11-30", None, False),
                          ("D", "cold", *ALL_COLD, None, True)],
                         [(1, "A", MARCH[2], ["D"]), (2, "E", MARCH[2], ["D"])])
     table = measures.read(one_group, _detector(lenient=None), subset="s", bootstrap_n=100, seed=0, alpha=0.05,
-                          population=(10_000.0, 500)).rows
+                          population=(10_000.0, 500), main=True).rows
     for metric, where in CASE_SIDE:
         row = _case_side(table, metric, where)
         assert np.isnan(row["ci_low"]) and measures.FEW_GROUPS_NOTE in str(row["note"]), (metric, where)
     assert _row(table, "beats_chance", budget=1.0)["value"] == 0.0
     assert _row(table, "above_1", budget=1.0)["value"] == 0.0
+    # The conclusion reads 0 too, and keeps the reason, once though both references lack an interval for it.
+    warns = _row(table, "warns", budget=1.0)
+    assert warns["value"] == 0.0 and warns["note"] == measures.FEW_GROUPS_NOTE
     cases = _row(table, "false_alarms_per_person_year", population="cases", budget=1.0)
     assert np.isfinite(cases["ci_low"]) and pd.isna(cases["note"])
     # One case alone: no interval, and the same note.
     alone = measures.read(_person_a_and_d(["2023-02-10"], []), _detector(lenient=None), subset="s", bootstrap_n=100,
                           seed=0, alpha=0.05).rows
     assert _row(alone, "beats_chance", budget=1.0)["note"] == measures.FEW_GROUPS_NOTE
-    # Two groups: an interval, and no such note anywhere.
+    # Two groups: an interval, and no such note but on the one row that compares a single case: E, without a cold day,
+    # has no ordinary window of her own.
     two = measures.read(_three_pairs(a_alarms=["2023-02-10"]), _detector(lenient=None), subset="s", bootstrap_n=100,
                         seed=0, alpha=0.05).rows
-    assert not two["note"].astype(str).str.contains(measures.FEW_GROUPS_NOTE, regex=False).any()
+    few = two["note"].astype(str).str.contains(measures.FEW_GROUPS_NOTE, regex=False)
+    assert two.loc[few, "metric"].tolist() == ["separation_own_windows"] and two.loc[few, "n"].tolist() == [1]
 
 
 def test_compare_pairs_two_rungs_over_the_same_linked_groups():
@@ -927,7 +1180,7 @@ def test_the_choice_reads_the_improvement_not_the_hit_rate():
 def test_calibrate_sets_both_thresholds_on_the_controls_and_needs_pairs():
     lay = _three_pairs(a_alarms=["2023-02-10"], d_alarms=["2022-07-01"], g_alarms=["2022-08-01", "2022-09-01"])
     downstream = calibrate.parse_downstream({"strict": 1, "lenient": 2}, [1], [{"policy": "threshold"}],
-                                            refractory=1)
+                                            quiet_period=1)
     cal = calibrate.calibrate(lay, CONFIGURATION, downstream)
     assert cal.reachable and cal.lenient_index is not None and cal.lenient_threshold <= cal.threshold
     assert cal.counts.n_paired == 2
@@ -939,11 +1192,11 @@ def test_calibrate_sets_both_thresholds_on_the_controls_and_needs_pairs():
 
 
 def test_two_budgets_parsed_and_checked():
-    ok = calibrate.parse_downstream({"strict": 1, "lenient": 2}, [1], [{"policy": "threshold"}], refractory=1)
+    ok = calibrate.parse_downstream({"strict": 1, "lenient": 2}, [1], [{"policy": "threshold"}], quiet_period=1)
     assert ok.budgets == {"strict": 1.0, "lenient": 2.0}
     for bad in ({"strict": 2, "lenient": 1}, {"strict": 0, "lenient": 1}, {"false_alarms_per_person_year": 1}):
         with pytest.raises(ValueError):
-            calibrate.parse_downstream(bad, [1], [{"policy": "threshold"}], refractory=1)
+            calibrate.parse_downstream(bad, [1], [{"policy": "threshold"}], quiet_period=1)
 
 
 def test_the_valid_days_pairs_keep_both_sides_watched_on_half_the_hot_days():
@@ -1046,13 +1299,14 @@ def test_a_start_of_two_runs_is_one_start_through_the_layout_the_pairs_and_the_c
     assert _row(table, "improvement_over_chance", budget=1.0)["value"] == 1.0
 
 
-def _person_g(alarm_dates: list[str]) -> layout.Layout:
-    """Person G, a control cold on 730 days from 1 January 2022, her detector scored every day."""
-    dates = pd.date_range("2022-01-01", periods=730, freq="D")
-    values = np.full(730, 0.3)
+def _person_g(alarm_dates: list[str], scored_days: int = 730) -> layout.Layout:
+    """Person G, a control cold on 730 days from 1 January 2022, her detector scored on the first ``scored_days``."""
+    dates = pd.date_range("2022-01-01", periods=scored_days, freq="D")
+    values = np.full(scored_days, 0.3)
     values[[dates.get_loc(pd.Timestamp(d)) for d in alarm_dates]] = 0.95
     scores = pd.concat([pd.DataFrame({"participant_id": "G", "date": dates, "output": "daily.m1", "value": values}),
-                        pd.DataFrame({"participant_id": "G", "date": dates, "output": "burn_in", "value": 0.0})],
+                        pd.DataFrame({"participant_id": "G", "date": dates, "output": "burn_in", "value": 0.0}),
+                        pd.DataFrame({"participant_id": "G", "date": dates, "output": "frozen", "value": 0.0})],
                        ignore_index=True)
     units = _units([("G", "cold", "2022-01-01", "2023-12-31", None, True)])
     return layout.build(scores, units, None, people=["G"])
@@ -1086,17 +1340,51 @@ def test_the_alarms_around_other_events_of_person_g():
     assert _row(table, "false_alarms_per_person_year", stratum="kind=injection;inside", budget=1.0)["value"] == 0
 
 
+def test_a_cold_day_after_the_last_score_is_placed_inside_an_event_like_any_other():
+    """G's scores end on 6 June 2022 (157 days), in the middle of her window of 1 to 12 June, and her cold days go on to
+    the end of 2023. All 12 days of the window are inside, 6 with a score and 6 without, and 718 days are outside; two
+    windows over the same days count them once. On 9 June she is cold and not in alarm."""
+    lay = _person_g(["2022-06-03", "2022-02-01"], scored_days=157)
+    assert lay.cold.shape[1] == 157 and lay.cold_days.tolist() == [730]
+    for events in (_injection(), pd.concat([_injection(), _injection().assign(
+            window_start=pd.Timestamp("2022-06-05"), window_end=pd.Timestamp("2022-06-10"))], ignore_index=True)):
+        table = measures.around_events(lay, _detector(lenient=None), events, subset="s", bootstrap_n=0, seed=0,
+                                       alpha=0.05)
+        rate = {where: _row(table, "false_alarms_per_person_year", stratum=f"kind=injection;{where}", budget=1.0)["value"]
+                for where in ("inside", "outside")}
+        assert rate["inside"] == pytest.approx(1 / (12 / 365.25))
+        assert rate["outside"] == pytest.approx(1 / (718 / 365.25))
+    share = _row(table, "share_in_alarm", stratum="kind=injection;offset=8", budget=1.0)
+    assert share["value"] == 0.0 and share["n"] == 2                                       # once per event
+
+
+def test_the_rate_ratio_around_other_events_counts_the_samples_without_a_false_alarm_outside():
+    """Two controls, D with one false alarm inside an event's window and one outside, F with none: a bootstrap sample of
+    F twice has no false alarm outside any window, so no ratio, and the row counts such samples."""
+    lay = _layout({"A": [], "D": ["2022-06-09", "2022-10-01"], "F": []},
+                  [("A", "hot", *MARCH, False), ("D", "cold", *ALL_COLD, None, True),
+                   ("F", "cold", *ALL_COLD, None, True)], [(1, "A", MARCH[2], ["D"])])
+    table = measures.around_events(lay, _detector(lenient=None), _injection().assign(participant_id="D"), subset="s",
+                                   bootstrap_n=200, seed=0, alpha=0.05)
+    people = np.asarray(lay.people.astype(str))
+    weights = measures._draws(people, lay.controls, 200, 0, measures.CONTROL_DRAWS, "s", measures.OTHER_EVENTS)
+    without = int((weights[:, list(people).index("D")] == 0).sum())
+    row = _row(table, "rate_ratio", stratum="kind=injection", budget=1.0)
+    assert 20 < without < 80 and row["note"] == measures.LEFT_OUT_NOTE.format(n=without, of=200)
+    assert np.isfinite(row["ci_low"])
+
+
 def test_the_random_alarm_check_reads_the_hot_days_at_the_quiet_period_and_the_poisson_form_beside():
     """With D's one false alarm in 400 cold days, λ = 365.25/400, A's 45 hot days at R = 90 give
     λd/365.25 = 45/400, whether her calendar window is 90 days or 180 (the hot days decide); at R = 30 they outlast the
     quiet period and give the renewal share, 0.11175 (μ = 0.0025 / 0.925); the Poisson figure 1 - exp(-45/400) stands
     beside it in every case. The curve reads the same at the detector's threshold."""
     expected_poisson = -np.expm1(-45 / 400)
-    for hot_pre, refractory, expected in ((H, 90, 45 / 400), (180, 90, 45 / 400), (H, 30, 0.11175)):
+    for hot_pre, quiet_period, expected in ((H, 90, 45 / 400), (180, 90, 45 / 400), (H, 30, 0.11175)):
         lay = _person_a_and_d(["2022-07-01"], ["2022-07-01"])
         lay = dataclasses.replace(lay, starts=lay.starts.assign(
             lo=lay.starts["anchor_col"] - hot_pre, hi=lay.starts["anchor_col"] - 1))
-        det = _detector(lenient=None, refractory=refractory)
+        det = _detector(lenient=None, quiet_period=quiet_period)
         table = measures.read(lay, det, subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
         quiet = _row(table, "chance_random", budget=1.0)
         poisson = _row(table, "chance_random_poisson", budget=1.0)
@@ -1120,7 +1408,7 @@ def test_the_random_alarm_check_counts_the_starts_whose_hot_days_fall_in_more_th
                      ("D", "cold", *ALL_COLD, None, True)],
                     [(1, "A", "2023-03-01", ["D"]), (2, "E", "2023-03-01", ["D"])])
     assert split.hot.one_run().tolist() == [False, True] and split.hot.counts.tolist() == [70, 90]
-    det = _detector(lenient=None, refractory=90)
+    det = _detector(lenient=None, quiet_period=90)
     row = _row(measures.read(split, det, subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows, "chance_random",
                budget=1.0)
     assert row["note"] == measures.SPLIT_HOT_DAYS_NOTE.format(n=1)
@@ -1140,7 +1428,7 @@ def test_the_random_alarm_check_has_no_number_at_a_rate_the_quiet_period_cannot_
     note); the Poisson figure stands. Any other refusal of the check is a fault, and propagates."""
     d_alarms = [str((DAY0 + pd.Timedelta(90 * k, "D")).date()) for k in range(5)]
     lay = _person_a_and_d(["2022-07-01"], d_alarms)
-    det = _detector(lenient=None, refractory=90)
+    det = _detector(lenient=None, quiet_period=90)
     table = measures.read(lay, det, subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
     assert _row(table, "false_alarms_per_person_year", population="controls", budget=1.0)["value"] == pytest.approx(
         5 * 365.25 / 400)
@@ -1152,3 +1440,141 @@ def test_the_random_alarm_check_has_no_number_at_a_rate_the_quiet_period_cannot_
     assert "note" not in curve.columns
     with pytest.raises(ValueError, match="non-negative"):                       # not caught: a fault, not a reading
         measures._chance_random(np.array([90]), -1.0, 90)
+
+
+# --- rules pinned at their edges -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("low, beats", [(0.0, 0.0), (1e-12, 1.0), (-1e-12, 0.0), (0.25, 1.0)])
+def test_beating_chance_means_the_interval_lies_strictly_above_zero(monkeypatch, low, beats):
+    """An interval whose lower end is exactly zero does not lie above zero: the detector does not beat chance."""
+    lay = _three_pairs(a_alarms=["2023-02-10"])
+    monkeypatch.setattr(measures, "_interval", lambda values, alpha, can_vary: (low, 0.9))
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=20, seed=0, alpha=0.05).rows
+    assert _row(table, "improvement_over_chance", budget=1.0)["ci_low"] == low
+    assert _row(table, "beats_chance", budget=1.0)["value"] == beats
+
+
+@pytest.mark.parametrize("beats, above", [(True, True), (True, False), (False, True), (False, False)])
+def test_a_detector_warns_only_where_it_beats_both_references(monkeypatch, beats, above):
+    """``warns`` is 1 only where the improvement over chance lies above 0 and the within-person reference above 1 at
+    the same budget: the improvement above 0 with the ratio's interval not above 1 is no warning, nor the other way
+    round. Its ``n`` is the paired starts, the improvement's. (A's alarm on one of her cold days with as many days
+    learned as her hot days gives the ratio a value and an interval, so neither reference has a reason to note.)"""
+    lay = _three_pairs(a_alarms=["2023-02-10", "2022-11-29"])
+    monkeypatch.setattr(measures, "lies_above", lambda interval, bound: {0.0: beats, 1.0: above}[bound])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=20, seed=0, alpha=0.05, main=True).rows
+    assert _row(table, "beats_chance", budget=1.0)["value"] == float(beats)
+    assert _row(table, "above_1", budget=1.0)["value"] == float(above)
+    warns = _row(table, "warns", budget=1.0)
+    assert warns["value"] == float(beats and above) and pd.isna(warns["note"])
+    assert warns["n"] == _row(table, "improvement_over_chance", budget=1.0)["n"] == _row(table, "beats_chance",
+                                                                                          budget=1.0)["n"]
+
+
+@pytest.mark.parametrize("low, warns", [(1.0, 0.0), (1.5, 1.0)])
+def test_a_ratio_interval_reaching_1_is_no_warning_though_the_improvements_lies_above_0(monkeypatch, low, warns):
+    """With every interval from ``low`` to 2: from 1, the improvement's lies above 0 and the ratio's touches 1, so
+    the detector beats chance and does not warn; from 1.5 it beats both and warns."""
+    lay = _three_pairs(a_alarms=["2023-02-10", "2022-11-29"])
+    monkeypatch.setattr(measures, "_interval", lambda values, alpha, can_vary: (low, 2.0))
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=20, seed=0, alpha=0.05, main=True).rows
+    assert _row(table, "beats_chance", budget=1.0)["value"] == 1.0
+    assert _row(table, "above_1", budget=1.0)["value"] == warns
+    assert _row(table, "warns", budget=1.0)["value"] == warns
+
+
+def test_only_the_main_detector_has_a_conclusion_and_only_at_the_strict_budget():
+    """A study draws one conclusion: the main detector's ``warns`` row, at the strict budget. The same detector read
+    without being named has the same rows but that one, and so has the main one on another labelling's starts, where
+    asking for a conclusion is refused."""
+    lay = _three_pairs(a_alarms=["2023-02-10", "2022-11-29"])
+    det, boot = _detector(), {"subset": "s", "bootstrap_n": 20, "seed": 0, "alpha": 0.05}
+    named, other = measures.read(lay, det, main=True, **boot).rows, measures.read(lay, det, **boot).rows
+    assert named.loc[named["metric"] == "warns", "budget"].tolist() == [1.0] and set(named["budget"].dropna()) == {1, 2}
+    assert not (other["metric"] == "warns").any()
+    pd.testing.assert_frame_equal(named.loc[named["metric"] != "warns"].reset_index(drop=True), other)
+    with pytest.raises(ValueError, match="on the task's own starts, not on the reading 'any_record'"):
+        measures.read(lay, det, main=True, reading="any_record", **boot)
+
+
+def test_an_interval_lies_above_a_bound_only_strictly_and_never_without_an_interval():
+    assert measures.lies_above((0.0, 0.5), 0.0) is False and measures.lies_above((1e-9, 0.5), 0.0) is True
+    assert measures.lies_above((1.0, 2.0), 1.0) is False and measures.lies_above((1.01, 2.0), 1.0) is True
+    assert measures.lies_above((float("nan"), float("nan")), 0.0) is False
+
+
+def test_the_spread_is_the_nine_deciles_of_the_controls_rates_and_the_share_with_none():
+    """Five controls with a person-year of cold days and 0, 0, 1, 2 and 4 false alarms; a sixth, with 200 cold days
+    and three false alarms, is left out of the spread and stays in the pooled rate."""
+    alarms_of = {"D": [], "F": [], "G": ["2022-08-01"], "H": ["2022-08-01", "2022-10-01"],
+                 "I": ["2022-07-01", "2022-08-01", "2022-10-01", "2023-06-01"],
+                 "J": ["2022-07-01", "2022-08-01", "2022-10-01"]}
+    lay = _layout({"A": [], **alarms_of},
+                  [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
+                   *[(p, "cold", *ALL_COLD, None, True) for p in "DFGHI"],
+                   ("J", "cold", "2022-06-01", "2022-12-17", None, True)],
+                  [(1, "A", "2023-03-01", ["D"])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
+    spread = table.loc[(table["metric"] == "false_alarms_per_person_year")
+                       & table["stratum"].astype("string").str.startswith("decile=").fillna(False)]
+    assert spread["stratum"].tolist() == [f"decile=0.{k}" for k in range(1, 10)]
+    assert set(spread["n"]) == {5} and set(spread["population"]) == {"controls"}
+    a_year = N_DAYS / episodes.PERSON_YEAR_DAYS                           # each of the five has 400 cold days
+    assert spread["value"].to_numpy() == pytest.approx(np.array([0, 0, 0.2, 0.6, 1, 1.4, 1.8, 2.4, 3.2]) / a_year)
+    none = _row(table, "share_without_false_alarm", budget=1.0)
+    assert none["value"] == pytest.approx(2 / 5) and none["n"] == 5
+    pooled = _row(table, "false_alarms_per_person_year", budget=1.0, population="controls")
+    assert pooled["n"] == 6
+    assert pooled["value"] == pytest.approx(10 / ((5 * N_DAYS + 200) / episodes.PERSON_YEAR_DAYS))
+
+
+def test_the_spread_is_written_empty_with_its_reason_where_no_control_has_a_person_year():
+    """J, the only control, has 200 cold days: no control's own rate is read, and the ten rows say so."""
+    lay = _layout({"A": [], "J": ["2022-07-01"]},
+                  [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
+                   ("J", "cold", "2022-06-01", "2022-12-17", None, True)],
+                  [(1, "A", "2023-03-01", ["J"])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
+    spread = table.loc[(table["metric"] == "false_alarms_per_person_year")
+                       & table["stratum"].astype("string").str.startswith("decile=").fillna(False)]
+    assert spread["stratum"].tolist() == [f"decile=0.{k}" for k in range(1, 10)]
+    none = _row(table, "share_without_false_alarm", budget=1.0)
+    for row in [*spread.to_dict("records"), none]:
+        assert math.isnan(row["value"]) and row["n"] == 0 and row["note"] == measures.NO_STEADY_CONTROL_NOTE
+    assert math.isfinite(_row(table, "false_alarms_per_person_year", budget=1.0, population="controls")["value"])
+
+
+def test_the_per_day_shares_in_alarm_are_over_the_starts_holding_a_placed_control():
+    """E has no control, and is in alarm 19 days before her record; A, paired with D, is not. The starts' share on
+    that day is over A alone, as the pseudo-episodes' share and the improvement are."""
+    lay = _layout({"A": [], "E": ["2023-02-10"], "D": ["2022-12-20"]},
+                  [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
+                   ("E", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
+                   ("D", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", "2023-03-01", ["D"]), (2, "E", "2023-03-01", [])])
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=0, seed=0, alpha=0.05).rows
+    assert _row(table, "unpaired_starts", budget=1.0)["value"] == 1
+    assert _row(table, "hit_rate", budget=1.0)["value"] == 0.5             # E's hit still counts in the hit rate
+    starts = table.loc[table["metric"] == "share_in_alarm_starts"].set_index("lead_days")
+    pseudo = table.loc[table["metric"] == "share_in_alarm_pseudo"].set_index("lead_days")
+    within = table.loc[table["metric"] == "improvement_within"].set_index("lead_days")
+    assert starts.loc[19, "value"] == 0.0 and starts.loc[19, "n"] == 1     # E, unpaired, is not in the share
+    assert pseudo.loc[71, "value"] == 1.0 and pseudo.loc[71, "n"] == 1
+    assert (starts["n"] == pseudo["n"]).all() and (starts["n"] == within["n"]).all()
+
+
+def test_a_reading_with_no_control_has_no_false_alarm_rate_and_still_reads_its_starts():
+    """A reading none of whose starts holds a pair has no control: the controls' rows hold no value, the hit rate
+    stays."""
+    lay = _layout({"A": ["2023-02-10"], "D": ["2022-12-20"]},
+                  [("A", "hot", "2022-12-01", "2023-02-28", "2023-03-01", False),
+                   ("D", "cold", *ALL_COLD, None, True)],
+                  [(1, "A", "2023-03-01", [])])
+    lay = dataclasses.replace(lay, controls=np.zeros(lay.n_people, dtype=bool))
+    table = measures.read(lay, _detector(lenient=None), subset="s", bootstrap_n=20, seed=0, alpha=0.05).rows
+    rate = _row(table, "false_alarms_per_person_year", budget=1.0, population="controls")
+    assert math.isnan(rate["value"]) and rate["n"] == 0
+    assert math.isnan(_row(table, "time_in_warning", budget=1.0, population="controls")["value"])
+    assert _row(table, "share_without_false_alarm", budget=1.0)["note"] == measures.NO_STEADY_CONTROL_NOTE
+    assert _row(table, "hit_rate", budget=1.0)["value"] == 1.0

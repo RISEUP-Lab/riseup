@@ -18,6 +18,7 @@ from riseup.demo import longitudinal, write
 from riseup.preprocessing.io import processes, run_marker
 from riseup.run import _entry
 from riseup.run import demo as runner
+from tests._requires import symlink_or_skip
 
 SMALL = ["--kind", "longitudinal", "--participants", "8"]
 MAX = riseup.demo.MAX_PARTICIPANTS
@@ -160,7 +161,7 @@ def test_other_files_are_refused(tmp_path, capsys, no_build):
 
 def test_a_link_to_nothing_is_refused_plainly(tmp_path, capsys, no_build):
     link = tmp_path / "link"
-    link.symlink_to(tmp_path / "nowhere")
+    symlink_or_skip(link, tmp_path / "nowhere")
     assert _main(link, *SMALL) == 1
     assert "does not exist" in capsys.readouterr().err
     assert not (tmp_path / "nowhere").exists()

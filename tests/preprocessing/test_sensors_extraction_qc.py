@@ -112,6 +112,29 @@ def test_wear_temperature_counts_sum_across_sessions():
     assert rolled["skin_temperature_range_c"] == [30.0, 40.0]
 
 
+def test_temperature_entries_come_from_the_sessions_that_have_one():
+    """A session without temperature reports its temperature entries as None; the subject's come from the
+    sessions that have one, and are None only when none has, beside the count of those without."""
+    with_temperature = {
+        **sensors_extraction._wear_temperature_counts(
+            _epochs_with(wear=[False, True], temp=[35.0, 25.0]), (30.0, 40.0)),
+        "has_temperature": True, "frac_temperature_out_of_range": 0.5,
+    }
+    without = {**dict.fromkeys(sensors_extraction.WEAR_TEMPERATURE_KEYS), "has_temperature": False,
+               "frac_temperature_out_of_range": None}
+    rolled = sensors_extraction._aggregate_qc(
+        [{"qc": with_temperature, "n_samples": 10}, {"qc": without, "n_samples": 30}])
+    assert rolled["n_epochs_worn_cold"] == 1 and rolled["n_epochs_nonwear_warm"] == 1
+    assert rolled["frac_temperature_out_of_range"] == 0.5
+    assert rolled["skin_temperature_range_c"] == [30.0, 40.0]
+    assert rolled["has_temperature"] is True and rolled["n_sessions_without_temperature"] == 1
+    keys = list(rolled)
+    assert keys.index("n_sessions_without_temperature") == keys.index("has_temperature") + 1
+    alone = sensors_extraction._aggregate_qc([{"qc": without, "n_samples": 30}])
+    assert alone["n_epochs_worn_cold"] is None and alone["frac_temperature_out_of_range"] is None
+    assert alone["n_sessions_without_temperature"] == 1
+
+
 def test_clean_signal_reports_no_violations():
     time, accel, temperature = _signal()
 

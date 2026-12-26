@@ -32,9 +32,9 @@ stays computable, but comparing E4 ENMO to Axivity ENMO naively is a mistake.
 The time axis is reconstructed, and says so
 -------------------------------------------
 
-The dataset-root contract forbids ``StartTime + arange(n)/fs``, because a real
-Axivity's sampling interval *wanders* and that reconstruction was measured
-wrong by minutes mid-recording.
+The dataset-root contract forbids ``StartTime + arange(n)/fs``, because a
+device's sampling interval can *wander*, and that reconstruction then drifts
+from the times the device recorded.
 
 **E4 is the sanctioned exception**: its CSVs contain no time column at all, so
 the reconstruction is not a discarding of a recorded axis -- it is the only
@@ -91,6 +91,9 @@ from ...rawsignal import EDA_COLUMN as _EDA_COLUMN
 from ...rawsignal import MODALITY_ACCELEROMETER as _MODALITY_ACCELEROMETER
 from ...rawsignal import MODALITY_BVP as _MODALITY_BVP
 from ...rawsignal import MODALITY_EDA as _MODALITY_EDA
+from ...rawsignal import NO_FILE as _NO_FILE
+from ...rawsignal import NO_SAMPLE_REASONS_KEY as _NO_SAMPLE_REASONS_KEY
+from ...rawsignal import NO_SAMPLES as _NO_SAMPLES
 from ...rawsignal import SESSION_COLUMN as _SESSION_COLUMN
 from ...rawsignal import TEMPERATURE_COLUMN as _TEMPERATURE_COLUMN
 from ...rawsignal import TIME_COLUMN as _TIME_COLUMN
@@ -125,12 +128,34 @@ ACCEL_RANGE_G: float = 2.0
 ACC_COUNT_MIN: int = -128
 ACC_COUNT_MAX: int = 127
 
-#: ``ManufacturersModelName``. Constant, because ``info.txt`` is byte-identical
-#: across every session and names no device.
+#: ``ManufacturersModelName``. Constant, because ``info.txt`` describes the
+#: files' format and names no device.
 DEVICE_MODEL: str = "E4"
+
+#: Each raw stream's sampling rate, in Hz: fixed on the E4, the same on every
+#: device, and what row 1 of the stream's file states. Device knowledge,
+#: declared once, as ``datasets/eplus/adapt.ADMISSIBLE_RATES_HZ`` declares the
+#: EmbracePlus's: ``synthetic`` writes each file at its rate, and the ``e4``
+#: command reads the skin conductance rate before any file is opened, so that a
+#: setting no session at that rate can use is refused as the command is parsed
+#: (``riseup.run._entry.refuse_unbuildable``). A session is still processed at
+#: the rate its own file states, and checked against that rate once it is read.
+RATES_HZ: dict[str, float] = {"ACC": 32.0, "BVP": 64.0, "EDA": 4.0, "TEMP": 4.0}
+
+#: The stream each sensor other than the accelerometer is read from, and the
+#: signal and columns a session without it lacks, in the words of the warning.
+OTHER_STREAMS: dict[str, tuple[str, str, str]] = {
+    MODALITY_EDA: ("EDA", "skin conductance", "eda_* columns are"),
+    MODALITY_BVP: ("BVP", "its pulse wave", "hr_avg, bvp_quality_mean and prv_* are"),
+}
 
 #: The one honest value: E4 CSVs carry no time column. See the module docstring.
 TIME_AXIS: str = "reconstructed"
+
+#: What the E4's temperature channel measures (``calibration.TEMPERATURE_KINDS``): an infrared thermopile on the
+#: skin, not the accelerometer's own. Device knowledge, declared once: the metadata carries it to the calibration
+#: and to ``temp_avg``'s plausible range, and a build records the range it resolves to (``run._entry.device_settings``).
+TEMPERATURE_KIND: str = "skin"
 
 
 def build_time_axis(t0_unix: float, n_samples: int, fs: float, timezone: str) -> np.ndarray:
@@ -255,7 +280,9 @@ def derive_metadata(session: dict) -> dict:
         error count, and ``None`` means unknown, never zero),
         ``ManufacturersModelName``, ``RecordingTimezone``, ``accelRange``, plus
         the E4-specific ``SessionCode``, ``ParticipantId``, ``DurationHours``,
-        ``StreamEndOffsetsS`` and ``TemperatureResampling``.
+        ``StreamEndOffsetsS``, ``TemperatureResampling``, ``EmptyStreams``
+        (streams read that hold no sample) and ``MissingStreams`` (streams
+        asked for whose file the session lacks: ``TEMP``, ``EDA`` or ``BVP``).
 
     Raises
     ------
@@ -272,9 +299,9 @@ def derive_metadata(session: dict) -> dict:
     acc = streams["ACC"]
     if acc["n_samples"] == 0:
         raise ValueError(
-            f"session {session.get('session_id')!r}: ACC.csv holds a header and no "
-            "samples. An empty recording is reported, never emitted as zero rows "
-            "that would read downstream as a participant who wore nothing."
+            f"{_session_label(session)}: ACC.csv holds no samples, so the session has no "
+            "recording to process. An empty recording is reported, never emitted as zero "
+            "rows that would read downstream as a participant who wore nothing."
         )
 
     timezone = meta.get("timezone")
@@ -285,7 +312,7 @@ def derive_metadata(session: dict) -> dict:
     # honestly say about the device's clock.
     end_offsets = {}
     for name, stream in streams.items():
-        if stream["n_samples"] == 0:
+        if stream is None or stream["n_samples"] == 0:
             end_offsets[name] = None
             continue
         end = stream["t0_unix"] + stream["n_samples"] / stream["fs"]
@@ -301,8 +328,8 @@ def derive_metadata(session: dict) -> dict:
         # signal instead.
         "AchievedSamplingFrequency": None,
         "TimeAxis": TIME_AXIS,
-        # No E4 file records a device id -- info.txt is byte-identical across
-        # every session -- so this is the study's own serial.
+        # No E4 file records a device id -- info.txt describes the files'
+        # format only -- so this is the study's own serial.
         "DeviceID": meta.get("device_sn"),
         "ReadErrors": None,
         "ManufacturersModelName": DEVICE_MODEL,
@@ -323,15 +350,26 @@ def derive_metadata(session: dict) -> dict:
         # Different from a stream not read at all (rate None above) and from
         # one with samples; `adapt_session` fills it.
         "EmptyStreams": sorted(
-            name for name, stream in streams.items() if stream["n_samples"] == 0
+            name
+            for name, stream in streams.items()
+            if stream is not None and stream["n_samples"] == 0
         ),
+        # Streams asked for whose file the session does not have: only
+        # optional ones reach here (fetch.OPTIONAL_STREAMS: TEMP, EDA, BVP),
+        # since a missing ACC.csv fails the read.
+        "MissingStreams": sorted(name for name, stream in streams.items() if stream is None),
     }
 
 
 def _stream_rate(streams: dict, name: str) -> float | None:
-    """A stream's declared sample rate, or ``None`` if it was not read."""
+    """A stream's declared sample rate, or ``None`` if it was not read, its file is missing or states none (0 bytes)."""
     stream = streams.get(name)
-    return None if stream is None else float(stream["fs"])
+    return None if stream is None or stream["fs"] is None else float(stream["fs"])
+
+
+def _session_label(session: dict) -> str:
+    """``participant/session``, as the processing's messages name a session: E4 session names repeat across people."""
+    return f"{session.get('participant_id')}/{session.get('session_id')}"
 
 
 def adapt_session(session: dict) -> dict:
@@ -350,15 +388,21 @@ def adapt_session(session: dict) -> dict:
         "session_id": str}``.
 
         ``signal`` is the **accelerometer** frame -- ``time``, ``session_id``,
-        ``x``, ``y``, ``z`` and, when the session carried a ``TEMP`` stream,
-        ``temperature`` held onto the ACC axis -- in that order.
+        ``x``, ``y``, ``z`` and, when the session's ``TEMP.csv`` holds samples,
+        ``temperature`` held onto the ACC axis -- in that order. A session
+        whose ``TEMP.csv`` is missing or holds no samples (a header alone, or
+        no bytes at all) has no ``temperature`` column, with a warning naming
+        the participant, the session and which of the two it was.
 
         ``extra`` holds one frame per additional modality that this session
         carried, keyed by ``rawsignal.MODALITY_*``: ``"eda"`` (``time``,
         ``session_id``, ``eda``, and ``temperature`` **on the EDA axis** where
         TEMP was read) and ``"bvp"`` (``time``, ``session_id``, ``bvp``). Each
         is on its own axis at its own rate; see ``rawsignal``'s multi-rate
-        contract for why they are not merged.
+        contract for why they are not merged. A session whose ``EDA.csv`` or
+        ``BVP.csv`` is missing or holds no samples has no frame for that
+        modality, with a warning naming the participant, the session and
+        which of the two it was.
 
     Raises
     ------
@@ -407,9 +451,12 @@ def adapt_session(session: dict) -> dict:
         sidecar["TemperatureResampling"] = resampling
     elif temp is not None:
         warnings.warn(
-            f"session {session.get('session_id')!r}: TEMP.csv holds no samples; "
-            "continuing without a temperature channel rather than emitting an "
-            "all-null column that would read downstream as present.",
+            f"{_session_label(session)}: TEMP.csv holds no samples, so the session has no temperature.",
+            stacklevel=2,
+        )
+    elif "TEMP" in streams:
+        warnings.warn(
+            f"{_session_label(session)}: no TEMP.csv, so the session has no temperature.",
             stacklevel=2,
         )
 
@@ -439,13 +486,9 @@ def adapt_session(session: dict) -> dict:
             eda_frame[TEMPERATURE_COLUMN] = aligned_eda_temp
             sidecar["EdaTemperatureResampling"] = eda_temp_resampling
         extra[MODALITY_EDA] = eda_frame
-    elif eda is not None:
-        warnings.warn(
-            f"session {session.get('session_id')!r}: EDA.csv holds no samples; "
-            "continuing without an EDA channel rather than emitting an all-null "
-            "column that would read downstream as present.",
-            stacklevel=2,
-        )
+    elif "EDA" in streams:
+        # No all-null column, which would read downstream as a signal present.
+        _warn_without(session, MODALITY_EDA, missing=eda is None)
 
     bvp = streams.get("BVP")
     if bvp is not None and bvp["n_samples"] > 0:
@@ -455,13 +498,8 @@ def adapt_session(session: dict) -> dict:
         extra[MODALITY_BVP] = _scalar_frame(
             bvp_time, np.asarray(bvp["values"], dtype="float64"), BVP_COLUMN, session
         )
-    elif bvp is not None:
-        warnings.warn(
-            f"session {session.get('session_id')!r}: BVP.csv holds no samples; "
-            "continuing without a BVP channel rather than emitting an all-null "
-            "column that would read downstream as present.",
-            stacklevel=2,
-        )
+    elif "BVP" in streams:
+        _warn_without(session, MODALITY_BVP, missing=bvp is None)
 
     return {
         "signal": signal,
@@ -469,6 +507,46 @@ def adapt_session(session: dict) -> dict:
         "sidecar": sidecar,
         "session_id": session.get("session_id"),
     }
+
+
+def _warn_without(session: dict, modality: str, *, missing: bool) -> None:
+    """Warn that the session is processed without ``modality``'s signal: its file is missing, or holds no samples."""
+    stream, words, columns = OTHER_STREAMS[modality]
+    why = f"no {stream}.csv" if missing else f"{stream}.csv holds no samples"
+    warnings.warn(
+        f"{_session_label(session)}: {why}, so the session is processed without {words}: its {columns} empty.",
+        stacklevel=3,
+    )
+
+
+def no_sample_reasons(sidecars: list[dict]) -> dict[str, dict[str, str]]:
+    """Why each session holds no sample of skin conductance or the pulse wave, read from its sidecar. **Pure.**
+
+    The adapter's half of ``rawsignal.NO_SAMPLE_REASONS_KEY``: a stream asked for whose file the session lacks
+    (``MissingStreams``) is ``rawsignal.NO_FILE``, one whose file holds no sample (``EmptyStreams``)
+    ``rawsignal.NO_SAMPLES``. A stream not read (a sensor left out of the run) is in neither, and says nothing.
+
+    Parameters
+    ----------
+    sidecars : list of dict
+        Each session's sidecar (:func:`derive_metadata`).
+
+    Returns
+    -------
+    dict
+        ``{session_id: {modality: reason}}``, naming only the sessions without a sensor's samples.
+    """
+    reasons: dict[str, dict[str, str]] = {}
+    for sidecar in sidecars:
+        said = {}
+        for modality, (stream, _, _) in OTHER_STREAMS.items():
+            if stream in sidecar.get("MissingStreams", ()):
+                said[modality] = _NO_FILE
+            elif stream in sidecar.get("EmptyStreams", ()):
+                said[modality] = _NO_SAMPLES
+        if said:
+            reasons[str(sidecar.get("SessionCode"))] = said
+    return reasons
 
 
 def _scalar_frame(time: np.ndarray, values: np.ndarray, column: str, session: dict):
@@ -520,8 +598,9 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
         from its ``ACC.csv``, keyed by ``session_id``), ``time_axis``,
         ``accel_range_g``, ``accel_rails_g`` and ``accel_lsb_g`` (the
         device's rails, :data:`ACC_COUNT_MIN` and :data:`ACC_COUNT_MAX` in g,
-        and one count), ``timezone``, ``read_errors`` and
-        ``stream_sampling_frequency``.
+        and one count), ``timezone``, ``read_errors``,
+        ``stream_sampling_frequency`` and ``no_sample_reasons``
+        (:func:`no_sample_reasons`).
 
     Raises
     ------
@@ -537,7 +616,7 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
     each is localised in its own. ``timebase.py``'s assumption is one zone per *recording*, and it holds. The
     participant's ``timezone`` is then ``None`` (``_single_or_none``: the
     sessions disagree), so the window sweep's daylight-saving check, which needs
-    one zone, is not run for that participant, and its QC record says
+    one zone, is not run for that participant, and its quality record says
     ``single_timezone_assumed`` false.
     """
     if not sessions:
@@ -546,39 +625,24 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
     adapted = [adapt_session(s) for s in sessions]
     sidecars = [a["sidecar"] for a in adapted]
 
-    # An optional channel only SOME sessions carry cannot survive the concat
-    # honestly: pd.concat pads the rest with NaN and the result then claims a
-    # channel it half-has. Downstream that is worse than not having it --
-    # `"temperature" in raw.columns` reads True, so extract_epochs takes the
-    # temperature path and qc.flag_out_of_range scores the half-missing column
-    # as 0.0 out of range, i.e. perfectly clean. Resolved the way disagreeing
-    # metadata is: no single answer means the channel is dropped, loudly.
-    carrying = [TEMPERATURE_COLUMN in a["signal"].columns for a in adapted]
-    if any(carrying) and not all(carrying):
-        warnings.warn(
-            f"sessions disagree on the {TEMPERATURE_COLUMN!r} channel "
-            f"({sum(carrying)} of {len(carrying)} carry it); dropping it for this "
-            "participant rather than emitting a partly-NaN column that would read "
-            "as present. Processing continues without it.",
-            stacklevel=2,
-        )
-        for a in adapted:
-            a["signal"] = a["signal"].drop(columns=[TEMPERATURE_COLUMN], errors="ignore")
-
+    # A session's temperature is that session's file alone. Where only some
+    # sessions carry it, pd.concat pads the others' rows with NaN, and the
+    # pipeline reads a session whose temperature holds no value as a session
+    # without temperature (sensors_extraction._session_signal): its temp_avg
+    # and its quality record's temperature entries are empty, and the other
+    # sessions keep theirs. `adapt_session` has already warned, per session.
     combined = _time_ordered(pd.concat([a["signal"] for a in adapted], ignore_index=True))
 
     # The extra modalities are concatenated in chronological order, each row
-    # keeping its session_id -- and, unlike temperature above, a stream one
-    # session lacks is KEPT for the sessions that carry it. The two cases
-    # differ in shape: a half-present column on the accelerometer frame is a
-    # column of NaN that reads as present, whereas a modality frame simply has
-    # no rows for that session, `sensors_extraction._session_slice` hands the
+    # keeping its session_id -- and, as for temperature above, a stream one
+    # session lacks is KEPT for the sessions that carry it. Here the session
+    # simply has no rows: `sensors_extraction._session_slice` hands the
     # pipeline an empty chunk, and that session's channels stay null with its
-    # QC saying why. Dropping the stream for the whole participant, as
-    # temperature is dropped above, would let one header-only EDA.csv cost a
-    # participant every deployment, accelerometer included: `extract_epochs`
-    # refuses a requested modality absent from every session. Which sessions
-    # lacked the stream is on each sidecar as `EmptyStreams`.
+    # QC saying why. A stream no session carries is left out, and
+    # `extract_epochs` gives every session an empty chunk of it, so the
+    # participant is built without that signal. Which sessions lacked the
+    # stream, and why, is on each sidecar as `MissingStreams` or `EmptyStreams`.
+    participant_id = _single_or_none(sessions, "participant_id")
     extra: dict[str, pd.DataFrame] = {}
     for modality in (MODALITY_EDA, MODALITY_BVP):
         carrying_modality = [modality in a["extra"] for a in adapted]
@@ -587,7 +651,7 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
         if not all(carrying_modality):
             lacking = [a["session_id"] for a, c in zip(adapted, carrying_modality) if not c]
             warnings.warn(
-                f"{len(lacking)} of {len(carrying_modality)} session(s) carry no "
+                f"{participant_id}: {len(lacking)} of {len(carrying_modality)} session(s) carry no "
                 f"{modality!r} samples ({lacking}); their {modality!r} channels stay "
                 "null and the stream is kept for the rest.",
                 stacklevel=2,
@@ -602,7 +666,6 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
     zone = _single_or_none(sidecars, "RecordingTimezone")
     device_model = _single_or_none(sidecars, "ManufacturersModelName")
     acronym = _single_or_none(sessions, "dataset_acronym")
-    participant_id = _single_or_none(sessions, "participant_id")
 
     metadata = {
         "sessions": sidecars,
@@ -624,7 +687,7 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
         # Device knowledge: the E4's temperature is an infrared thermopile on
         # the skin, not the accelerometer's own, so calibration drops its
         # temperature term (calibration.TEMPERATURE_KINDS).
-        "temperature_kind": "skin",
+        "temperature_kind": TEMPERATURE_KIND,
         "accel_range_g": None if accel_range is None else float(accel_range),
         # Device knowledge: the 8-bit reading's extreme counts, the same on
         # every E4, so no session can disagree.
@@ -637,6 +700,9 @@ def adapt_subject(sessions: list[dict]) -> tuple[pd.DataFrame, dict]:
         # descriptive summary. What `resample_hz="nominal"` grids onto is
         # `sampling_frequency_by_session` above, never this.
         "stream_sampling_frequency": _stream_rates(sidecars),
+        # Why a session holds no sample of a sensor asked for: its file missing, or holding none. The pipeline
+        # writes it into the session's quality record (rawsignal.NO_SAMPLE_REASONS_KEY).
+        _NO_SAMPLE_REASONS_KEY: no_sample_reasons(sidecars),
     }
     if not extra:
         # One clock, so hand back the single frame -- the shape every

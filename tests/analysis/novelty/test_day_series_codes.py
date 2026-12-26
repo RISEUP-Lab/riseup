@@ -47,7 +47,16 @@ def _reference_day_series(scores: pd.DataFrame, outputs, *, people=None) -> alar
     if (output == "burn_in").any():
         valid = np.zeros((len(ids), n_days), dtype=bool)
         valid[codes[output == "burn_in"], col[output == "burn_in"]] = True
-    return alarms.DaySeries(people=ids, first_day=first, values=values, restart=restart, valid=valid)
+    dormant = None
+    if (output == "burn_in").any() or (output == "frozen").any():
+        dormant = np.zeros((len(ids), n_days), dtype=bool)
+        here = (output == "frozen") & (value == 1.0)
+        dormant[codes[here], col[here]] = True
+        for name in values:
+            if name not in ("joined", "frozen", "burn_in"):
+                values[name][dormant] = np.nan                # a dormant day's score is withheld
+    return alarms.DaySeries(people=ids, first_day=first, values=values, restart=restart, valid=valid,
+                            dormant=dormant)
 
 
 def _rows(seed: int, *, categorical: bool) -> pd.DataFrame:
@@ -59,12 +68,13 @@ def _rows(seed: int, *, categorical: bool) -> pd.DataFrame:
         start = pd.Timestamp("2021-01-01") + pd.Timedelta(int(rng.integers(0, 200)), "D")
         n = int(rng.integers(5, 300))
         dates = start + pd.to_timedelta(np.sort(rng.choice(400, n, replace=False)), unit="D")
-        for output in ("burn_in", "daily.m1", "z.m1", "domain.activity", "joined"):
-            if i == 7 and output != "burn_in":
+        for output in ("burn_in", "daily.m1", "z.m1", "domain.activity", "joined", "frozen"):
+            if i == 7 and output not in ("burn_in", "frozen"):
                 continue
             keep = rng.random(n) < 0.8
-            keep |= output == "burn_in"
-            value = (rng.random(n) < 0.1).astype(float) if output in ("burn_in", "joined") else rng.uniform(0.01, 0.99, n)
+            keep |= output in ("burn_in", "frozen")           # both flags on every window, as a round writes them
+            value = (rng.random(n) < 0.1).astype(float) if output in ("burn_in", "joined", "frozen") \
+                else rng.uniform(0.01, 0.99, n)
             out.append(pd.DataFrame({"participant_id": f"p{i:02d}", "date": dates[keep], "output": output,
                                      "value": value[keep]}))
     frame = pd.concat(out, ignore_index=True).sample(frac=1.0, random_state=seed).reset_index(drop=True)
@@ -85,6 +95,9 @@ def _same(a: alarms.DaySeries, b: alarms.DaySeries) -> None:
     assert (a.valid is None) == (b.valid is None)
     if a.valid is not None:
         np.testing.assert_array_equal(a.valid, b.valid)
+    assert (a.dormant is None) == (b.dormant is None)
+    if a.dormant is not None:
+        np.testing.assert_array_equal(a.dormant, b.dormant)
 
 
 @pytest.mark.parametrize("categorical", [True, False])
@@ -96,7 +109,8 @@ def test_day_series_is_the_string_readings(categorical, people):
 
 def test_a_mask_reads_what_the_narrowed_copy_read():
     rows = _rows(4, categorical=True)
-    keep = rows["output"].isin(["daily.m1", "burn_in"]).to_numpy() & (rows["participant_id"] != "p02").to_numpy()
+    keep = rows["output"].isin(["daily.m1", "burn_in", "frozen"]).to_numpy() \
+        & (rows["participant_id"] != "p02").to_numpy()
     people = ["p00", "p02", "p04", "p07"]
     _same(alarms.day_series(rows, ["daily.m1"], people=people, keep=keep),
           _reference_day_series(rows.loc[keep], ["daily.m1"], people=people))
@@ -129,7 +143,7 @@ def test_from_rows_builds_the_layout_the_narrowed_copy_built(monkeypatch):
     units = _units(["p00", "p01", "p03", "p04", "p06"])
     known = pd.DataFrame({"participant_id": ["p01"], "label_start": [pd.Timestamp("2021-08-10")]})
     new = layout.from_rows(rows, units, known, outputs=OUTPUTS, flags=("joined",))
-    keep = (rows["output"].isin([*OUTPUTS, "joined", "burn_in"]).to_numpy(dtype=bool)
+    keep = (rows["output"].isin([*OUTPUTS, "joined", "burn_in", "frozen"]).to_numpy(dtype=bool)
             & rows["participant_id"].isin(sorted(units["participant_id"].unique())).to_numpy(dtype=bool))
     monkeypatch.setattr(alarms, "day_series",
                         lambda scores, outputs, *, people=None, keep=None: _reference_day_series(scores, outputs,

@@ -273,7 +273,7 @@ def render(person: pd.Series, days: pd.DataFrame, nights: pd.DataFrame, events: 
         raise ValueError("start and end must be whole minutes, start before end")
     _check_events(events)
     origin = start.normalize()
-    n_grid_days = int(((end - pd.Timedelta(minutes=1)).normalize() - origin) / pd.Timedelta(days=1)) + 1
+    n_grid_days = int(((end - pd.Timedelta(1, "min")).normalize() - origin) / pd.Timedelta(1, "D")) + 1
     n = n_grid_days * MINUTES_PER_DAY
     grid_dates = pd.DatetimeIndex(origin + pd.to_timedelta(np.arange(n_grid_days), unit="D"))
     day_rows = days.set_index(pd.DatetimeIndex(days["date"]))

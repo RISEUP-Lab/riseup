@@ -27,7 +27,9 @@ from the same draws:
   under ``single_split`` reads it on ``task_select`` and ``task_evaluate``:
   *m* = 2, each at 2.5 %. Under ``nested_cv`` it is read once: *m* = 1, 5 %.
 - :func:`permutation_p_value` -- the original rung's (k + 1) / (B + 1), k the
-  draws whose AUROC reaches the original's (Ojala and Garriga, 2010). It cannot
+  draws whose AUROC reaches the original's (Ojala and Garriga, 2010), a draw
+  within ``models.schema.SCORE_TIE_TOLERANCE`` of it included, so an exact tie
+  stored as two floats is counted (``models.schema.scores_tie``). It cannot
   fall below 1 / (B + 1), 0.048 at 20 draws and 0.010 at 99, so a p-value that is
   reported comes from at least :data:`REPORT_MIN_DRAWS` draws.
 
@@ -44,6 +46,8 @@ import math
 import typing as t
 
 import numpy as np
+
+from riseup.models import schema
 
 __all__ = [
     "ABOVE",
@@ -259,7 +263,10 @@ def permutation_p_value(observed: float, draws: t.Iterable[float]) -> dict[str, 
     Returns
     -------
     dict
-        ``n_draws`` (B), ``n_reaching`` (k: the draws at or above ``observed``),
+        ``n_draws`` (B), ``n_reaching`` (k: the draws at or above ``observed``,
+        a draw that ties it within ``models.schema.SCORE_TIE_TOLERANCE``
+        included: the same exact score can be stored as two floats a unit in
+        the last place apart),
         ``p_value`` ((k + 1) / (B + 1)) and ``p_floor`` (1 / (B + 1), the
         smallest p-value B draws can give).
 
@@ -271,5 +278,6 @@ def permutation_p_value(observed: float, draws: t.Iterable[float]) -> dict[str, 
     if not math.isfinite(float(observed)):
         raise ValueError("the original rung has no value to compare its control's draws with")
     values = _values(draws)
-    n, k = int(values.size), int((values >= float(observed)).sum())
+    n = int(values.size)
+    k = int(((values >= float(observed)) | schema.scores_tie(values, float(observed))).sum())
     return {"n_draws": n, "n_reaching": k, "p_value": (k + 1) / (n + 1), "p_floor": 1 / (n + 1)}

@@ -157,7 +157,11 @@ def get_root_check(name: str):
     Returns
     -------
     callable
-        ``check_root(root) -> ComplianceReport``.
+        ``check_root(root, *, source=None, source_needed=True) -> ComplianceReport``.
+        ``source`` is the command's ``--source``: given, the root's
+        ``dataset_description.json`` need not declare an ``Acronym``;
+        ``source_needed=False``, for a command that writes no rows, makes a
+        missing ``Acronym`` a warning.
 
     Raises
     ------

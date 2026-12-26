@@ -2,7 +2,7 @@
 
 Once the selection data have chosen a configuration and calibrated its threshold
 (:mod:`.calibrate`), the detector -- a :class:`Detector`: the configuration, the threshold, the
-refractory period -- is read on every scored subset: its alarms are fixed, and each reading counts
+quiet period -- is read on every scored subset: its alarms are fixed, and each reading counts
 something about them. **Readings never choose**: nothing here is read back by a choice.
 
 :func:`read` gives one subset's readings, rows of :data:`READING_COLUMNS`, each with a percentile interval
@@ -47,10 +47,11 @@ can differ from them (``analysis.bootstrap.can_vary``):
   ``reset_after_days``, the controls' ``false_alarm_rate`` by the days since the latest bridged gap ended
   (``stratum`` ``days_since_gap=<band>``, :data:`SINCE_GAP`, :func:`_gap_bands`):
   what bridging a gap instead of restarting costs in false alarms;
-- **at the lenient budget**: the sensitivity, both floors at lead 0 (floor (b) shifting that budget's
-  alarms by the subset's same draws) and the rate at the threshold the selection data calibrated to the lenient
+- **at the lenient budget and every secondary budget** (``calibrate.Downstream.secondary``, each row's ``budget`` its
+  value, ``calibrate.budget_names`` its name): the sensitivity, both floors at lead 0 (floor (b) shifting that
+  budget's alarms by the subset's same draws) and the rate at the threshold the selection data calibrated to that
   budget, the configuration fixed (a budget above 365.25 / *R* noted unreachable by construction,
-  ``metrics.episodes.budget_note``);
+  ``metrics.episodes.budget_note``; one no candidate keeps, :data:`UNREACHED_NOTE`);
 - **the diagnostics** (readings only, ``stratum`` the bin): *z*'s
   null distribution and lag-1 to lag-7 autocorrelation on the controls' cold days and the top tenth's share of the
   false alarms (:func:`_null_rows`), the controls' false-alarm rate by month (:func:`_month_rows`), and the primary
@@ -232,46 +233,44 @@ _NAN = float("nan")
 @dataclasses.dataclass(frozen=True)
 class Detector:
     """A chosen detector (module docstring): its configuration, its threshold at the strict budget and *R*, and what
-    the selection data calibrated: the candidate grid and the lenient budget's threshold, read off the same calibration
-    with the configuration fixed (``secondary``: ``{lenient budget: its threshold}``, ``None`` unreachable)."""
+    the selection data calibrated: the candidate grid and every other budget's threshold, read off the same
+    calibration with the configuration fixed (``secondary``: ``{budget: its threshold}``, ``None`` unreachable; the
+    lenient budget first where it differs from the strict, then the experiment's secondary budgets in its order,
+    ``calibrate.Downstream.secondary``). Keyed by value: the budgets' values differ (``calibrate.parse_grid``)."""
 
     configuration: Configuration
     threshold: float
-    refractory: int
+    quiet_period: int
     budget: float
     grid: np.ndarray
     secondary: dict[float, float | None]
 
-    @property
-    def lenient(self) -> tuple[float, float | None]:
-        """``(lenient budget, its threshold)``; the strict one's where the experiment gave no other."""
-        if not self.secondary:
-            return float(self.budget), float(self.threshold)
-        budget, threshold = next(iter(self.secondary.items()))
-        return float(budget), threshold
-
     def thresholds(self) -> dict[float, float | None]:
-        """Each budget's threshold, the strict first: what every measure is read at."""
-        budget, threshold = self.lenient
-        return {float(self.budget): float(self.threshold), **({budget: threshold} if budget != self.budget else {})}
+        """Each budget's threshold, the strict first, then the lenient and the secondary budgets: what every measure
+        is read at."""
+        return {float(self.budget): float(self.threshold),
+                **{float(b): t for b, t in self.secondary.items() if float(b) != float(self.budget)}}
 
     def record(self) -> dict[str, t.Any]:
         """The decision rule a kept round records, without the population and subsets the caller adds."""
         return {"rule": "alarm_policy", "policy": self.configuration.policy.record(),
                 "top_m": int(self.configuration.m), "threshold": float(self.threshold),
-                "refractory_days": int(self.refractory), "budget": float(self.budget)}
+                "quiet_period_days": int(self.quiet_period), "budget": float(self.budget)}
 
 
 def detector(selection: Selection, downstream: Downstream) -> Detector:
-    """The detector a selection chose, with the lenient budget's threshold read off the same calibration."""
+    """The detector a selection chose, with every other budget's threshold read off the same calibration: the
+    lenient budget's, then each secondary budget's (``calibrate.threshold_at``, the configuration fixed; ``None``
+    where no candidate keeps the budget). A secondary budget changes nothing the selection chose."""
     chosen = selection.chosen
     secondary = {}
-    lenient = downstream.budgets["lenient"]
-    if lenient != downstream.budget:
-        k = threshold_at(chosen, lenient)
-        secondary[float(lenient)] = None if k is None else float(chosen.grid[k])
+    for budget in downstream.budgets.values():
+        if float(budget) == float(downstream.budget) or float(budget) in secondary:
+            continue
+        k = threshold_at(chosen, budget)
+        secondary[float(budget)] = None if k is None else float(chosen.grid[k])
     return Detector(configuration=chosen.configuration, threshold=float(chosen.threshold),
-                    refractory=downstream.refractory, budget=downstream.budget, grid=chosen.grid,
+                    quiet_period=downstream.quiet_period, budget=downstream.budget, grid=chosen.grid,
                     secondary=secondary)
 
 
@@ -280,7 +279,7 @@ def detector(selection: Selection, downstream: Downstream) -> Detector:
 
 def _alarms(layout: Layout, det: Detector, threshold: float) -> np.ndarray:
     return alarms.alarm_days(layout.series, det.configuration.policy, det.configuration.m, threshold,
-                             refractory=det.refractory)
+                             quiet_period=det.quiet_period)
 
 
 def _flag(layout: Layout, name: str) -> np.ndarray:
@@ -446,10 +445,10 @@ class _Rows:
         return out
 
 
-def _floor(chances: np.ndarray, days: np.ndarray, rate: float, refractory: int) -> tuple[float, str | None]:
+def _floor(chances: np.ndarray, days: np.ndarray, rate: float, quiet_period: int) -> tuple[float, str | None]:
     """An analytic floor (``metrics.episodes.chance_analytic``) at ``rate`` over the starts' chances, or NaN with the
     note saying why: a stretch longer than *R* (``metrics.episodes.analytic_floor_note``), or no rate."""
-    note = episodes.analytic_floor_note(days, refractory)
+    note = episodes.analytic_floor_note(days, quiet_period)
     if note is not None:
         return _NAN, note
     if not math.isfinite(rate):
@@ -478,7 +477,7 @@ def _lead(leads: np.ndarray, rows: np.ndarray):
 
 
 def _starts_rows(out: _Rows, draws: _Draws, counts: _StartCounts, *, reading: str, p_daily: float,
-                 holder_rate: tuple[float, float, int], refractory: int,
+                 holder_rate: tuple[float, float, int], quiet_period: int,
                  shifted: dict[int, np.ndarray] | None, anchor: np.ndarray, position: dict[int, np.ndarray],
                  sensitivity_note: str | None = None, position_note: str = POSITION_NOTE) -> None:
     """One start set's rows (module docstring, "on the starts"); ``position`` each lead's per-start expected alarms at
@@ -496,16 +495,16 @@ def _starts_rows(out: _Rows, draws: _Draws, counts: _StartCounts, *, reading: st
         fn = _share(hit, counts.rows)
         value = _value(fn)
         out.add("sensitivity", value, draws.interval(fn), n=n, reading=reading, lead=lead, note=sensitivity_note)
-        floor, note = _floor(counts.lead_scored[lead], counts.lead_days[lead], p_daily, refractory)
+        floor, note = _floor(counts.lead_scored[lead], counts.lead_days[lead], p_daily, quiet_period)
         out.add("chance_analytic", floor, n=n, reading=reading, lead=lead, note=note)
-        matched, note = _floor(counts.lead_scored[lead], counts.lead_days[lead], p_holders, refractory)
+        matched, note = _floor(counts.lead_scored[lead], counts.lead_days[lead], p_holders, quiet_period)
         if not math.isfinite(p_holders) and note == NO_RATE_NOTE:
             note = NO_HOLDER_RATE_NOTE
         out.add("chance_rate_matched", matched, n=n, reading=reading, lead=lead,
                 note=RATE_MATCHED_NOTE if note is None else note)
         # Each window's own rate summed (the window's expected alarms), so floor (a)'s form at a rate of 1.
         rate = 1.0 if np.isfinite(position[lead]).all() else _NAN
-        placed, why = _floor(position[lead], counts.lead_days[lead], rate, refractory)
+        placed, why = _floor(position[lead], counts.lead_days[lead], rate, quiet_period)
         out.add("chance_position_matched", placed, n=n, reading=reading, lead=lead,
                 note=position_note if why is None else why)
         if shifted is not None:
@@ -683,7 +682,7 @@ def _pooled_rate(alarms_: np.ndarray, windows: np.ndarray, keep: np.ndarray):
 
 
 def _year_rows(out: _Rows, draws: _Draws, counts: _StartCounts, starts: pd.DataFrame, *, p_daily: float,
-               refractory: int, shifted: dict[int, np.ndarray] | None) -> None:
+               quiet_period: int, shifted: dict[int, np.ndarray] | None) -> None:
     """The primary start set read by calendar year of its anchors: per year present, the sensitivity
     at lead 0 with its interval, floor (a) over that year's starts at the subset's rate, and floor (b) with its
     p-value from the same draws' hits on that year's starts; ``stratum`` ``anchor_year=<YYYY>``."""
@@ -698,7 +697,7 @@ def _year_rows(out: _Rows, draws: _Draws, counts: _StartCounts, starts: pd.DataF
         fn = _share(hit[mine].astype("float64"), counts.rows[mine])
         value = _value(fn)
         out.add("sensitivity", value, draws.interval(fn), n=n, lead=0, stratum=stratum)
-        floor, note = _floor(counts.lead_scored[0][mine], counts.lead_days[0][mine], p_daily, refractory)
+        floor, note = _floor(counts.lead_scored[0][mine], counts.lead_days[0][mine], p_daily, quiet_period)
         out.add("chance_analytic", floor, n=n, lead=0, stratum=stratum, note=note)
         if shifted is not None:
             _time_shift_rows(out, value, _draw_means(shifted[0][:, mine]), n=n, lead=0, stratum=stratum)
@@ -795,7 +794,7 @@ def _month_rows(out: _Rows, draws: _Draws, layout: Layout, alarm: np.ndarray) ->
 
 
 def _timing_rows(out: _Rows, draws: _Draws, alarm: np.ndarray, scored: np.ndarray, present: np.ndarray,
-                 counts: _StartCounts, starts: pd.DataFrame, *, refractory: int) -> None:
+                 counts: _StartCounts, starts: pd.DataFrame, *, quiet_period: int) -> None:
     """The timing of the primary starts' hits.
 
     - ``lead_time_share`` per lead bin (``stratum`` ``lead=<a>-<b>``, days, both in; :data:`LEAD_BINS` bins of equal
@@ -1048,10 +1047,10 @@ def read(layout: Layout, det: Detector, *, subset: str, bootstrap_n: int, seed: 
         anchor = frames[name]["anchor_col"].to_numpy(dtype="int64")
         by_band = _position_counts(counts.rows, [(lo, np.minimum(hi, anchor - lead)) for lead in leads], scored, band)
         _starts_rows(out, draws, counts, reading=name, p_daily=p_daily, holder_rate=holder_rate,
-                     refractory=det.refractory, shifted=shifted[name], anchor=anchor,
+                     quiet_period=det.quiet_period, shifted=shifted[name], anchor=anchor,
                      position={lead: c @ position_rates for lead, c in zip(leads, by_band)},
                      sensitivity_note=PSEUDO_NOTE if name == PSEUDO else None, position_note=position_note)
-    _year_rows(out, draws, start_sets[PRIMARY], frames[PRIMARY], p_daily=p_daily, refractory=det.refractory,
+    _year_rows(out, draws, start_sets[PRIMARY], frames[PRIMARY], p_daily=p_daily, quiet_period=det.quiet_period,
                shifted=shifted[PRIMARY])
 
     # The cold days.
@@ -1099,14 +1098,14 @@ def read(layout: Layout, det: Detector, *, subset: str, bootstrap_n: int, seed: 
             out.add("false_alarm_rate", _value(fn), draws.interval(fn), n=int((core & (cold_by[:, k] > 0)).sum()),
                     population="controls", stratum=f"{SINCE_GAP_STRATUM}={name}", note=note)
 
-    # The lenient budget; the strict one is the primary rows above.
+    # Every other budget: the lenient, then the secondary budgets; the strict one is the primary rows above.
     for budget, threshold in det.secondary.items():
         if budget == det.budget:
             continue
         if threshold is None:
             out.add("sensitivity", _NAN, n=len(layout.starts), budget=budget, lead=0, note=UNREACHED_NOTE)
             continue
-        note = episodes.budget_note(budget, det.refractory)
+        note = episodes.budget_note(budget, det.quiet_period)
         alarm_b = alarm if threshold == det.threshold else _alarms(layout, det, threshold)
         counts = _start_counts(layout, alarm_b, scored)
         fn = _share(counts.lead_hit[0].astype("float64"), counts.rows)
@@ -1117,7 +1116,7 @@ def read(layout: Layout, det: Detector, *, subset: str, bootstrap_n: int, seed: 
             # Both floors at this budget's own alarms: floor (a) at their rate, floor (b) shifting them
             # by the subset's draws.
             p_b = float(alarm_b[scored].sum()) / float(scored.sum()) if scored.any() else _NAN
-            floor, why = _floor(counts.lead_scored[0], counts.lead_days[0], p_b, det.refractory)
+            floor, why = _floor(counts.lead_scored[0], counts.lead_days[0], p_b, det.quiet_period)
             out.add("chance_analytic", floor, n=n_starts, budget=budget, lead=0, note=why or note)
             if shifts is not None:
                 hits = _surrogate(alarm_b, shifts, {PRIMARY: counts}, {PRIMARY: frames[PRIMARY]})[PRIMARY][0]
@@ -1131,7 +1130,8 @@ def read(layout: Layout, det: Detector, *, subset: str, bootstrap_n: int, seed: 
     _null_rows(out, layout, det, alarm)
     _month_rows(out, draws, layout, alarm)
     present = ~np.isnan(layout.series.values[det.configuration.policy.statistic(det.configuration.m)])
-    _timing_rows(out, draws, alarm, scored, present, start_sets[PRIMARY], frames[PRIMARY], refractory=det.refractory)
+    _timing_rows(out, draws, alarm, scored, present, start_sets[PRIMARY], frames[PRIMARY],
+                 quiet_period=det.quiet_period)
 
     # The gate.
     joined = layout.flags.get("joined")
@@ -1234,7 +1234,7 @@ def curve(layout: Layout, det: Detector, *, subset: str) -> pd.DataFrame:
     rows = starts["row"].to_numpy(dtype="int64")
     lo, hi = starts["lo"].to_numpy(dtype="int64"), starts["hi"].to_numpy(dtype="int64")
     windows = list(zip(rows.tolist(), lo.tolist(), hi.tolist()))
-    run = alarms.run_policy(layout.series, configuration.policy, configuration.m, grid, refractory=det.refractory,
+    run = alarms.run_policy(layout.series, configuration.policy, configuration.m, grid, quiet_period=det.quiet_period,
                             count_mask=layout.cold & core[:, None], windows=windows)
     counted = run.counted.sum(axis=0)
     hits = (run.first >= 0).sum(axis=0)
@@ -1245,7 +1245,7 @@ def curve(layout: Layout, det: Detector, *, subset: str) -> pd.DataFrame:
         # A start's stretch at lead 0 (the hit stretch itself, ``_start_counts``' lead 0).
         top = np.minimum(hi, starts["anchor_col"].to_numpy(dtype="int64"))
         chances = _count(_prefix(scored), rows, lo, top)
-        if episodes.analytic_floor_applies(np.maximum(top - lo + 1, 0), det.refractory):
+        if episodes.analytic_floor_applies(np.maximum(top - lo + 1, 0), det.quiet_period):
             stat = layout.series.values[configuration.policy.statistic(configuration.m)]
             frozen = _flag(layout, "frozen") & ~np.isnan(stat)
             on_frozen = np.zeros(grid.size, dtype="int64")
@@ -1253,7 +1253,8 @@ def curve(layout: Layout, det: Detector, *, subset: str) -> pd.DataFrame:
                 keep = frozen.any(axis=1)
                 some = layout.take(keep)
                 on_frozen = alarms.run_policy(some.series, configuration.policy, configuration.m, grid,
-                                              refractory=det.refractory, count_mask=frozen[keep]).counted.sum(axis=0)
+                                              quiet_period=det.quiet_period,
+                                              count_mask=frozen[keep]).counted.sum(axis=0)
             rates = (run.n_alarms.sum(axis=0) - on_frozen) / n_scored
             chance = np.array([episodes.chance_analytic(chances, rate) for rate in rates])
     out = pd.DataFrame({"candidate": np.arange(grid.size), "threshold": grid,

@@ -1,4 +1,4 @@
-"""``readers.kept_models``, ``applications`` and ``application_frames``.
+"""``readers.kept_models``, ``applications``, ``application_frames`` and ``read_application``.
 
 On the synthetic kept-models root (``tests/models/_kept_root.py``: every invented person ``unwell`` or ``well``
 in both sessions, ``unwell`` people walking less; 36 people in ``pretrain_held_out``, parts 0/1/2 the
@@ -223,6 +223,113 @@ def test_an_application_without_labels_is_predictions_only(kept_root, tmp_path):
         readers.application_frames(bare, "apply-0000000000000000")
 
 
+# --- an application read back with its scores, and printed by the command ----------------------------------------
+
+
+def test_read_application_scores_the_frames_by_the_one_definition_the_page_uses(kept_root):
+    """``read_application`` composes ``application_frames`` with ``results.application_scores``: the same scores the
+    Results tab states, nothing computed a second way; its ``about`` is plain Python, ``None`` where empty."""
+    from riseup.experiments import results
+
+    application = _apply(kept_root.other, f"{kept_root.single}/hgb", kept_root.root, "all")
+    applied = experiments.read_application(kept_root.other, application, bootstrap_n=20)
+    frames = readers.application_frames(kept_root.other, application, bootstrap_n=20)
+    pd.testing.assert_frame_equal(applied.scores, results.application_scores(frames["metrics"]))
+    assert list(applied.scores.columns) == results.APPLICATION_SCORE_COLUMNS and len(applied.scores)
+    pd.testing.assert_frame_equal(applied.metrics, frames["metrics"])
+    pd.testing.assert_frame_equal(applied.predictions, frames["predictions"])
+    assert applied.about["scoring"] == readers.EXTERNAL_CHECK and applied.about["n_people_scored"] == kr.N_PEOPLE
+    assert type(applied.about["n_people_scored"]) is int and type(applied.about["same_cohort"]) is bool
+    assert applied.about["cutoff"] is None and applied.about["recruitment"] == "all"
+    assert set(applied.about) == set(readers.ABOUT_COLUMNS)
+
+
+def test_read_application_scored_over_nobody_holds_no_score_and_says_why(kept_root):
+    application = _apply(kept_root.root, f"{kept_root.nested}/hgb_n", kept_root.root)
+    applied = experiments.read_application(kept_root.root, application, bootstrap_n=20)
+    assert applied.about["scoring"] is None and "outer rounds" in applied.about["reason"]
+    assert applied.scores.empty and applied.metrics is None and applied.scored_rows is None
+
+
+def test_read_application_refuses_a_cloud_location_given_without_its_filesystem():
+    with pytest.raises(ValueError, match="no filesystem"):
+        experiments.read_application("gs://riseup-nowhere/study", "apply-0000000000000000")
+
+
+def test_the_command_prints_the_scores_over_the_people_they_may_be_read_on(kept_root, capsys):
+    """On another cohort, over everyone labelled, each score with its interval, as ``read_application`` reads it;
+    on the model's own cohort with nobody held out, the reason instead of a score."""
+    reference = f"{kept_root.single}/hgb"
+    application = _apply(kept_root.other, reference, kept_root.root, "all")
+    capsys.readouterr()
+    assert kr.run_apply("--data-root", kept_root.other, "--kept", reference, "--kept-root", kept_root.root,
+                        "--representative", "all", "--overwrite") == 0
+    out = capsys.readouterr().out
+    assert f"scores           : over the {kr.N_PEOPLE:,} people labelled here" in out, out[-3000:]
+    scores = experiments.read_application(kept_root.other, application).scores.set_index("metric")
+    auroc = scores.loc["auroc"]
+    assert (f"  auroc          : {auroc['value']:.3f} [{auroc['ci_low']:.3f}, {auroc['ci_high']:.3f}] on "
+            f"{int(auroc['n_participants']):,} people") in out, out[-3000:]
+    nested = f"{kept_root.nested}/hgb_n"
+    _apply(kept_root.root, nested, kept_root.root)
+    capsys.readouterr()
+    assert kr.run_apply("--data-root", kept_root.root, "--kept", nested, "--overwrite") == 0
+    out = capsys.readouterr().out
+    assert "scores           : none: the kept model is nested_cv's final round" in out, out[-3000:]
+
+
+def test_the_scores_of_an_application_in_memory_are_those_read_back(kept_root):
+    """``score_written_application`` states the scores from the frames a run returned, by ``read_application``'s
+    rule: the same scores, whom and frames, with nothing read back."""
+    from riseup.models import apply as apply_mod
+
+    reference = f"{kept_root.single}/hgb"
+    written = apply_mod.apply(kept_root.other, reference, kept_root=kept_root.root, representative="all",
+                              overwrite=True)
+    held = readers.score_written_application(kept_root.other, written, bootstrap_n=20)
+    back = experiments.read_application(kept_root.other, written.run_id, bootstrap_n=20)
+    pd.testing.assert_frame_equal(held.scores, back.scores)
+    pd.testing.assert_frame_equal(held.metrics, back.metrics)
+    assert held.about == back.about and len(held.scores)
+    with pytest.raises(ValueError, match="held in memory"):
+        readers.application_frames(kept_root.other, "apply-0000000000000000", written=written)
+
+
+def test_the_command_scores_what_it_wrote_without_reading_it_back(kept_root, monkeypatch, capsys):
+    """The application's predictions and scored rows are in memory when it is written: reading them back would be a
+    second read, unpriced by the byte budget."""
+    from riseup.models.io import runs
+
+    def refused(*args, **kwargs):
+        raise AssertionError("read back an application the run holds")
+
+    reference = f"{kept_root.single}/hgb"
+    _apply(kept_root.other, reference, kept_root.root, "all")
+    monkeypatch.setattr(runs, "read_predictions", refused)
+    monkeypatch.setattr(runs, "read_scored_rows", refused)
+    capsys.readouterr()
+    assert kr.run_apply("--data-root", kept_root.other, "--kept", reference, "--kept-root", kept_root.root,
+                        "--representative", "all", "--overwrite") == 0
+    assert f"scores           : over the {kr.N_PEOPLE:,} people labelled here" in capsys.readouterr().out
+
+
+def test_the_command_says_why_the_scores_could_not_be_computed_and_still_succeeds(kept_root, monkeypatch, capsys):
+    """The application is written and complete whatever its scoring says: a refusal of its rows is printed with its
+    reason, and the command exits 0 with its outcome reported."""
+    def refused(*args, **kwargs):
+        raise ValueError("the rows hold no such rung")
+
+    reference = f"{kept_root.single}/hgb"
+    _apply(kept_root.other, reference, kept_root.root, "all")
+    monkeypatch.setattr(readers, "score_written_application", refused)
+    capsys.readouterr()
+    assert kr.run_apply("--data-root", kept_root.other, "--kept", reference, "--kept-root", kept_root.root,
+                        "--representative", "all", "--overwrite") == 0
+    out = capsys.readouterr().out
+    assert "scores           : could not be computed: the rows hold no such rung" in out, out[-3000:]
+    assert "written to       :" in out
+
+
 
 # --- how the people were recruited, on another cohort ----------------------------------------------------------
 
@@ -360,3 +467,28 @@ def test_on_a_root_with_no_sessions_a_kept_model_is_scored_on_test_evaluate_and_
     windows = predictions.drop_duplicates(window)
     assert len(predictions) == len(windows) * predictions["output"].nunique()  # every output, every window
     assert windows.groupby(windows["participant_id"].astype(str)).size().max() > 1
+
+
+def test_an_application_registers_while_it_reads_and_none_starts_while_a_run_writes_the_dataset(kept_root, capsys,
+                                                                                                monkeypatch):
+    from riseup.models import apply as apply_mod
+    from riseup.preprocessing.io import run_marker
+
+    argv = ("--data-root", kept_root.root, "--kept", f"{kept_root.single}/hgb", "--overwrite")
+    before = sorted(kr.applications(kept_root.root))
+    with run_marker.hold(kept_root.root, command="python -m riseup.run.split --overwrite"):
+        assert kr.run_apply(*argv) == 4
+    assert "REFUSING TO START: Another run is writing this dataset" in capsys.readouterr().err
+    assert sorted(kr.applications(kept_root.root)) == before
+    seen = []
+    run = apply_mod.run
+
+    def watched(*args, **kwargs):
+        seen.extend(record for _, record in run_marker.read_readers(kept_root.root))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(apply_mod, "run", watched)
+    assert kr.run_apply(*argv) == 0
+    ((record),) = seen
+    assert record["reads"]["tables"] is True and record["reads"]["splits"] == [kr.SPLIT]
+    assert not (kept_root.root / run_marker.READING).exists()

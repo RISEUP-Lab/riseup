@@ -187,7 +187,7 @@ def make_subject(
 
     sessions = []
     for i in range(n_sessions):
-        session_start = pd.to_datetime(start) + pd.Timedelta(hours=gap_hours * i)
+        session_start = pd.to_datetime(start) + pd.Timedelta(gap_hours * i, "h")
         sessions.append(
             make_session(
                 start=str(session_start),

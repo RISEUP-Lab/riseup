@@ -44,8 +44,11 @@ The loop, in plain words
    regression's MAE, from ``riseup.analysis.selection``), else the **weighted
    validation loss**. The state with the best score is copied aside; training
    stops once ``patience`` epochs pass without improvement, or at
-   ``max_epochs``. Without a tuning fold it runs ``max_epochs`` epochs and
-   keeps the last state.
+   ``max_epochs``. A score that is not finite is never an improvement, the
+   first epoch's included; a fit no epoch of which scored finite has no epoch
+   count to choose and fails as a trial (``search.TrialFailed``,
+   :data:`NO_FINITE_SCORE`), so it is not chosen. Without a tuning fold it
+   runs ``max_epochs`` epochs and keeps the last state.
 
 The training menus
 ------------------
@@ -167,6 +170,8 @@ __all__ = [
     "BUILDER_ARGUMENTS",
     "LEVELS",
     "MAX_GRAD_NORM",
+    "NO_FINITE_SCORE",
+    "VALIDATION_LOSS_NAME",
     "ArrayModelBase",
     "Selection",
     "SupervisedArrayModel",
@@ -216,6 +221,15 @@ BUILDER_ARGUMENTS: dict[str, dict[str, t.Callable[["ArrayModelBase"], dict[str, 
         "huber": lambda m: {"delta": m.huber_delta},
     },
 }
+
+#: Why a fit stopped early on a tuning fold fails when no epoch scored finite there (``search.TrialFailed``):
+#: ``name``, the score (``Selection.name``, or the validation loss), and ``n``, the epochs run. No epoch count can be
+#: chosen on such a fold, and a model that cannot be scored on its selection data is not chosen.
+NO_FINITE_SCORE: str = ("no epoch could be scored on the tuning data: its {name} was not finite in any of its {n} "
+                        "epoch(s), so no epoch count can be chosen")
+
+#: :data:`NO_FINITE_SCORE`'s ``name`` when the tuning fold's weighted loss chooses (no ``selection``).
+VALIDATION_LOSS_NAME: str = "validation loss"
 
 _DIRECTIONS = {"max": True, "min": False}
 
@@ -803,9 +817,10 @@ class ArrayModelBase:
                 if watched and "select" in watch:
                     reported += self._set_scalars("select", watch["select"], logits, tune_targets_t, tune_weights_t,
                                                   tune.y, step, loss=tune_loss)
-                improved = best_score is None or (
-                    math.isfinite(score) and (not math.isfinite(best_score)
-                                              or (score > best_score if better_high else score < best_score)))
+                # A NaN (or infinite) score is never an improvement, the first epoch's included: the best is
+                # always a scored epoch.
+                improved = math.isfinite(score) and (
+                    best_score is None or (score > best_score if better_high else score < best_score))
                 if improved:
                     best_score, self.best_epoch_ = score, epoch
                     best_state = {k: v.detach().to("cpu", copy=True) for k, v in self.network_.state_dict().items()}
@@ -817,6 +832,13 @@ class ArrayModelBase:
                 self.stopped_early_ = epoch < max_epochs
                 break
         self.n_epochs_ = len(self.history_)
+        if tune is not None and best_state is None:
+            # Stopped early on a fold that scored no epoch: nothing to choose the epoch count on, so the fit fails as
+            # a trial (models.search.TrialFailed), as a diverged one does, and is not chosen.
+            from riseup.models import search
+
+            name = VALIDATION_LOSS_NAME if selection is None else selection.name
+            raise search.TrialFailed(NO_FINITE_SCORE.format(name=name, n=self.n_epochs_))
         if best_state is not None:
             self.network_.load_state_dict(best_state)
         else:
@@ -975,6 +997,11 @@ class SupervisedArrayModel(ArrayModelBase):
         Returns
         -------
         self
+
+        Raises
+        ------
+        models.search.TrialFailed
+            With ``tune``: no epoch scored finite on it (:data:`NO_FINITE_SCORE`).
         """
         if max_epochs < 1:
             raise ValueError(f"max_epochs must be at least 1, got {max_epochs!r}")
@@ -1147,6 +1174,8 @@ class SupervisedArrayRegressor(ArrayModelBase):
         ValueError
             Inputs of the wrong shape, a target that is not finite, weights
             that are not one finite non-negative number per row.
+        models.search.TrialFailed
+            With ``tune``: no epoch scored finite on it (:data:`NO_FINITE_SCORE`).
         """
         if max_epochs < 1:
             raise ValueError(f"max_epochs must be at least 1, got {max_epochs!r}")

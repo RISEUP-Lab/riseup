@@ -3,13 +3,15 @@
 What it pins:
 
 - **every round planned**: ``plan.rounds`` is ``rounds_for``'s, ``nested_cv``'s
-  final round included, and each rung has one job per round;
+  final round included, and each rung has one job per round, but a permutation
+  control, which keeps no model and so has no final round;
 - **the fit counts** (``ExperimentPlan.jobs["n_fits"]`` summed per rung; *T* trials,
   a rung with nothing to choose *T* = 1): ``single_split`` *T* + 1 (*T* without a
   refit); ``nested_cv`` with ``inner: "holdout"`` *K*(*T* + 1) + 1 (the final round one
   fit under grid, random or no search; *K*·*T* + 1 under ``bayes``); with ``inner:
   "cv"`` *K*((*K* − 1)*T* + 1) + (*K*·*T* + 1). A rung with nothing to choose still
-  gets its selection score in every round, which costs its inner fits;
+  gets its selection score in every round, which costs its inner fits; a control's
+  count has no final round's term;
 - **refused at planning**: a ``tuned`` threshold under ``inner: "holdout"``, and
   ``nested_cv`` over a split drawn from fractions alone, which has no parts;
 - **the units order**: rows reach a model in the units table's order, so a fixed learner's refit
@@ -20,7 +22,8 @@ What it pins:
 - **the control**: ``permute_targets: "persons"`` permutes each person's class
   within the outer part (the task set under ``single_split``), drawn once per rung
   seed and the same in every round of the rung; under ``nested_cv`` the scored rows
-  hold the evaluate parts only, each part once.
+  hold the evaluate parts only, each part once, and the control writes no final round
+  and records none.
 
 The root is written here (:func:`write_root`): two recording sessions per invented
 person, of unequal lengths, so people hold unequal numbers of units, their per-person
@@ -155,14 +158,16 @@ def _names_inner(message: str, inner: str) -> bool:
 
 
 def expected_fits(protocol: str, inner: str | None, k_parts: int, n_trials: int, *, refit: bool = True,
-                  bayes: bool = False) -> int:
-    """The pinned counts."""
+                  bayes: bool = False, control: bool = False) -> int:
+    """The pinned counts. A permutation control (``control``) keeps no model, so under ``nested_cv`` it has no
+    final round to count."""
     if protocol == "single_split":
         return n_trials + 1 if refit else n_trials
     if inner == "holdout":
-        final = k_parts * n_trials + 1 if bayes else 1
+        final = 0 if control else (k_parts * n_trials + 1 if bayes else 1)
         return k_parts * (n_trials + 1) + final
-    return k_parts * ((k_parts - 1) * n_trials + 1) + (k_parts * n_trials + 1)
+    final = 0 if control else k_parts * n_trials + 1
+    return k_parts * ((k_parts - 1) * n_trials + 1) + final
 
 
 def _fits_per_rung(plan) -> dict[str, int]:
@@ -196,12 +201,17 @@ def test_every_round_is_planned_and_its_fits_counted(request, tmp_path, protocol
     rows_per_rung = plan.jobs.groupby("rung").size().to_dict()
     expected_names = [r for name in COUNTED for r in _expanded(name)]
     assert sorted(rows_per_rung) == sorted(expected_names)
-    # Every round a job, nested_cv's final round included (listed, hashed, counted).
-    assert set(rows_per_rung.values()) == {len(plan.rounds)}
+    # Every round a job, nested_cv's final round included (listed, hashed, counted), but for a permutation control:
+    # the final round's one product is the kept model, and a control keeps none.
+    controls = {r for name, (body, _) in COUNTED.items() if body.get("permute_targets") for r in _expanded(name)}
+    finals = sum(r.outer == ex.FINAL_ROUND for r in plan.rounds)
+    assert {rows_per_rung[r] for r in expected_names if r not in controls} == {len(plan.rounds)}
+    assert {rows_per_rung[r] for r in controls} == {len(plan.rounds) - finals}
     fits = _fits_per_rung(plan)
-    for name, (_, n_trials) in COUNTED.items():
+    for name, (body, n_trials) in COUNTED.items():
         for rung in _expanded(name):
-            assert fits[rung] == expected_fits(protocol, inner, k_parts, n_trials), (rung, fits[rung])
+            assert fits[rung] == expected_fits(protocol, inner, k_parts, n_trials,
+                                               control=bool(body.get("permute_targets"))), (rung, fits[rung])
 
 
 @pytest.mark.parametrize("protocol, inner", VARIANTS, ids=lambda v: str(v))
@@ -424,6 +434,30 @@ def test_under_nested_cv_the_rows_hold_each_evaluate_part_once(ran):
         joined = part_of.merge(mine, on=KEY, how="outer", indicator=True, validate="one_to_one")
         assert (joined["_merge"] == "both").all(), rung
         assert (joined["fold"].astype(int) == joined["part"]).all(), rung
+
+
+def test_under_nested_cv_a_control_fits_and_records_no_final_round(ran, root3):
+    """A permutation control keeps no model, and nested_cv's final round's one product is the kept model: the
+    control's record holds its outer rounds only, its learner's directory holds no round without an outer label (the
+    final round's, and its own inner rounds'), and leaderboard (b) reads no final setting for it. A real rung keeps
+    its final round."""
+    if ran.protocol != "nested_cv":
+        pytest.skip("nested_cv only")
+    from riseup.analysis import leaderboard
+    from riseup.models.io import runs
+
+    record = ran.outcome.record
+    n_outer = sum(r.outer != ex.FINAL_ROUND for r in ran.plan.rounds)
+    for rung in CONTROLS:
+        outers = [str(entry["outer"]) for entry in record["runs"][rung]]
+        assert ex.FINAL_ROUND not in outers and len(outers) == n_outer, (rung, outers)
+        assert leaderboard._final_setting(record, rung) == (None, None)
+        learner = runs.level_dirs(root3, record["runs"][rung][0]["run_id"])["learner"]
+        unlabelled = sorted(path.name for path in pathlib.Path(learner).glob("setting-*/round-*")
+                            if not re.match(r"round-o\d+-", path.name))
+        assert unlabelled == [], (rung, unlabelled)
+    for rung in FIXED:
+        assert ex.FINAL_ROUND in [str(entry["outer"]) for entry in record["runs"][rung]], rung
 
 
 def test_under_single_split_test_select_is_scored_by_the_select_rounds_model(ran):

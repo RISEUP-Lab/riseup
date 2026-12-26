@@ -44,12 +44,14 @@ RISE UP needs Python 3.14 and uses [uv](https://docs.astral.sh/uv/):
 ```bash
 git clone https://github.com/RISEUP-Lab/riseup.git
 cd riseup
-uv sync                 # every extra, and the private repository's documentation tools
-uv run pytest -q        # the tests
+uv sync                                  # every extra, and the documentation's tools
+uv run pytest -q                         # the tests
+uv run properdocs build --strict         # the documentation site, into site/
 ```
 
 The tests that need a real dataset, or material this repository does not publish, skip and say
-why. Some docstrings cite pages under `docs/`: those pages are not published yet.
+why. Some comments and docstrings cite pages under `docs/developer/`: those are internal notes,
+which this repository does not hold.
 
 The code is formatted with `black` and `isort` (`uv run pre-commit install` runs them on every
 commit). Public functions and classes carry type hints and NumPy-style docstrings.

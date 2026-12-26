@@ -112,17 +112,37 @@ def test_overwritten_epochs_take_their_coverage_with_them(tmp_path):
     pd.testing.assert_frame_equal(_read_coverage(root), _expected(shorter))
 
 
-def test_kept_epochs_keep_the_coverage_derived_from_them(tmp_path):
-    """Without overwrite the stored epochs stay, so a missing coverage table is derived from
-    them -- never from the frame the caller passed, which was not written."""
+def test_epochs_lacking_only_their_coverage_are_refused_with_the_command_that_adds_it(tmp_path):
+    """The stored epochs stay and no coverage is derived from the frame passed, which was not written:
+    the refusal names the command that derives it from the stored ones."""
     root = _store(tmp_path)
-    stored = _cohort()
-    canonical.write_canonical_tables(stored, root)
+    canonical.write_canonical_tables(_cohort(), root)
     canonical.canonical_path(root, "coverage", epoch_length_s=60).unlink()
     other = _cohort()
     other["epochs"] = other["epochs"].groupby("participant_id").head(60)
-    canonical.write_canonical_tables(other, root)
-    pd.testing.assert_frame_equal(_read_coverage(root), _expected(stored))
+    with pytest.raises(FileExistsError) as refused:
+        canonical.write_canonical_tables(other, root)
+    assert canonical.derive_coverage_command(root) in str(refused.value)
+    assert canonical.canonical_table_state(root, "coverage", epoch_length_s=60) == canonical.STATE_ABSENT
+
+
+def test_the_coverage_command_is_named_only_where_coverage_alone_is_missing(tmp_path):
+    root = _store(tmp_path)
+    canonical.write_canonical_tables(_cohort(), root)
+    with pytest.raises(FileExistsError) as refused:
+        canonical.write_canonical_tables(_cohort(), root)
+    assert "riseup.run.coverage" not in str(refused.value)
+
+
+def test_new_epochs_replace_a_coverage_table_left_without_its_epochs(tmp_path):
+    """Coverage is never passed, so an orphan refuses nothing: it is written again with the new epochs."""
+    root = _store(tmp_path)
+    canonical.write_canonical_tables(_cohort(), root)
+    canonical.canonical_path(root, "epochs", epoch_length_s=60).unlink()
+    shorter = _cohort()
+    shorter["epochs"] = shorter["epochs"].groupby("participant_id").head(60)
+    canonical.write_canonical_tables({"epochs": shorter["epochs"]}, root)
+    pd.testing.assert_frame_equal(_read_coverage(root), _expected(shorter))
 
 
 def test_a_remote_root_gets_its_coverage_too(memory_fs):  # noqa: F811

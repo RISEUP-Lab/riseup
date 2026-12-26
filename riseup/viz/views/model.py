@@ -20,6 +20,7 @@ task, its glossary entry the words true of every task. The words of Study design
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import typing as t
 
@@ -42,6 +43,7 @@ __all__ = [
     "COMPARE_RUNNER",
     "EXPLAIN_RUNNER",
     "EXPLAIN_SUBSET_WORDS",
+    "EXPLAIN_TAB_VARIABLE",
     "GLOSSARY",
     "HONEST_READING",
     "NESTED_EXPLAIN_SUBSETS",
@@ -64,6 +66,7 @@ __all__ = [
     "command_text",
     "compare_argv",
     "explain_argv",
+    "explain_shown",
     "explain_subset_captions",
     "explain_subset_words",
     "explained_whom_words",
@@ -104,6 +107,8 @@ __all__ = [
 LABELS_RUNNER: str = "labels"
 SPLIT_RUNNER: str = "split"
 EXPLAIN_RUNNER: str = "explain"
+#: The environment variable that shows the Explain tab, where it holds ``1`` (:func:`explain_shown`).
+EXPLAIN_TAB_VARIABLE: str = "RISEUP_EXPLAIN_TAB"
 COMPARE_RUNNER: str = "compare_clusters"
 
 #: What a permutation control should score at, by the task's kind (``models.schema.TASK_KINDS``' word, or
@@ -202,12 +207,13 @@ GLOSSARY: dict[str, str] = {
     "rung": ("A **model** of an experiment is one learner with the inputs it reads and its settings (a *rung*, in "
              "the experiment's file). An experiment fits several side by side, on the same people, so they can be "
              "compared."),
-    "trivial baseline": ("A **trivial baseline** is a model that reads none of the wearable data. It guesses from "
-                         "the labels alone: the frequency of each group (classification), or the mean or median of the "
-                         "label (regression), among the people it learned from; or at random (a clustering's trivial "
-                         "baseline puts people in clusters at random). Including one is standard practice in machine learning: it is the "
-                         "reference a model is judged against. A model that does not clearly beat it has not shown "
-                         "that it, or the wearable data it reads, carry information about the label."),
+    "trivial baseline": ("A **trivial baseline** is a model that reads neither the wearable data nor any other table. "
+                         "It guesses from the labels alone: the frequency of each group (classification), or the mean "
+                         "or median of the label (regression), among the people it learned from; or at random (a "
+                         "clustering's trivial baseline puts people in clusters at random). Including one is standard "
+                         "practice in machine learning: it is the reference a model is judged against. A model that "
+                         "does not clearly beat it has not shown that it, or the wearable data it reads, carry "
+                         "information about the label."),
     "permutation control": permutation_control_words(),
     "model selection": ("Every choice is made on the **model-selection set** (under nested cross-validation, each "
                         "round's model-selection fold or folds). Because that set was used to choose, the winner's "
@@ -244,10 +250,11 @@ GLOSSARY: dict[str, str] = {
 #: adjusted for chance, so random clusters should read close to 0 on it (Results says the same of a comparison,
 #: ``viz.views.results.BASELINE_CHECK_WORDS``).
 CLUSTERING_BASELINE_TERM: str = (
-    "A **trivial baseline** is a model that reads none of the wearable data: a clustering's trivial baseline puts "
-    "people in clusters at random, among a number of clusters you give. It is a check, not a reference a model must "
-    "beat: the scores of how far clusters agree with a label (AMI and ARI, on the Results tab) already give 0 to the "
-    "agreement chance alone gives, so the trivial baseline's clusters should score close to 0 there.")
+    "A **trivial baseline** is a model that reads neither the wearable data nor any other table: a clustering's "
+    "trivial baseline puts people in clusters at random, among a number of clusters you give. It is a check, not a "
+    "reference a model must beat: the scores of how far clusters agree with a label (AMI and ARI, on the Results tab) "
+    "already give 0 to the agreement chance alone gives, so the trivial baseline's clusters should score close to 0 "
+    "there.")
 
 #: What leaving the trivial baseline out of a study loses, by whether the study is a clustering: a classification's or
 #: a regression's models have no guess to be judged against; a clustering's comparisons have no random clusters to
@@ -313,7 +320,7 @@ LABEL_KIND_WORDS: dict[str, str] = {
 }
 
 #: The docs section on label files: what one holds, in either mode and kind, and how one is made or supplied.
-LABEL_FILES_PAGE: str = "preprocessing/user-guide/data-contracts/canonical-outcome-tables.md#label-files"
+LABEL_FILES_PAGE: str = "user-guide/tables/outcome-tables.md#label-files"
 
 _ID, _SESSION = f"`{schema.PARTICIPANT_ID_COLUMN}`", f"`{schema.SESSION_COLUMN}`"
 _START, _END = (f"`{c}`" for c in schema.LABEL_SPAN_COLUMNS)
@@ -352,7 +359,7 @@ UNCATALOGUED_WORDS: str = (
 )
 
 #: The docs section on a split a study supplies.
-OWN_SPLIT_PAGE: str = "preprocessing/user-guide/workflows/own-cohort.md#3-the-split-drawn-or-supplied"
+OWN_SPLIT_PAGE: str = "user-guide/tables/outcome-tables.md#a-split-the-study-supplies"
 
 
 def _renamed(of_columns: bool) -> str:
@@ -379,8 +386,9 @@ def _renamed(of_columns: bool) -> str:
 OWN_SPLIT_FILE_WORDS: str = (
     "A csv, tsv or parquet file with one row per person, and these columns:\n\n"
     f"- {_ID};\n"
-    f"- `{splits.PRETRAIN_SET_COLUMN}`: who a study may use. Write `{splits.PRETRAIN_HELD_OUT}` for every person a "
-    "study designed here may use; for most studies, that is everyone. The other two values, "
+    f"- `{splits.PRETRAIN_SET_COLUMN}` (optional): who a study may use. Write `{splits.PRETRAIN_HELD_OUT}` for every "
+    "person a study designed here may use; for most studies, that is everyone, and a file without this column says "
+    "just that. The other two values, "
     f"`{splits.PRETRAIN_FIT}` and `{splits.PRETRAIN_SELECT}`, set a person aside for a separate step, run before any "
     "study and not from this page: a person given either is left out of every study designed here, and is **not** "
     "in the training set below. Leave the cell empty (`n/a`) for a person in none of the three, who is left out "
@@ -542,11 +550,11 @@ def made_words(entry: t.Mapping[str, t.Any] | None) -> str:
     A file the user supplied (``riseup.run.labels --from-file``) has no ``built_from``, and its ``built_by`` names
     the file it was supplied as (``labels.SUPPLIED_FROM``).
     """
-    built = (entry or {}).get("built_from") or {}
+    built = (entry or {}).get("built_from")
     by = (entry or {}).get("built_by")
     if isinstance(by, t.Mapping) and by.get(labels_io.SUPPLIED_FROM):
         return supplied_words(str(by[labels_io.SUPPLIED_FROM]))
-    if "column" not in built:
+    if not isinstance(built, t.Mapping) or "column" not in built:
         return "supplied with the dataset" if entry else "supplied with the dataset (not in the catalogue)"
     if built.get("bands"):
         bands = [labels_io.Band(b["state"], b["low"], b["high"]) for b in built["bands"]]
@@ -577,16 +585,21 @@ def label_files(root: paths.StorePath, *, filesystem=None) -> tuple[LabelFile, .
         return (LabelFile(name=f"{labels_io.LABELS_DIRNAME}/{labels_io.CATALOGUE_FILENAME}", mode=None, kind=None,
                           states=(), n_rows=0, n_participants=0, values=None, made="", description=None,
                           problem=str(error)),)
-    catalogue = read_catalogue or {"files": {}}
     out = []
     for name in listing["name"]:
-        entry = catalogue["files"].get(f"{name}.parquet")
-        if entry is None and read_catalogue is not None:
+        entry, bad_entry = None, None
+        try:
+            entry = labels_io.catalogue_entry(read_catalogue, name)
+        except ValueError as error:  # this file's entry only: the others are read
+            bad_entry = str(error)
+        if bad_entry is None and entry is None and read_catalogue is not None:
             out.append(LabelFile(name=name, mode=None, kind=None, states=(), n_rows=0, n_participants=0, values=None,
                                  made=made_words(None), description=None, problem=UNCATALOGUED_WORDS,
                                  uncatalogued=True))
             continue
         try:
+            if bad_entry is not None:
+                raise ValueError(bad_entry)
             read = labels_io.read_labelling(root, name, filesystem=filesystem)
         except (FileNotFoundError, ValueError, schema.SchemaError) as error:
             out.append(LabelFile(name=name, mode=None, kind=None, states=(), n_rows=0, n_participants=0,
@@ -595,7 +608,8 @@ def label_files(root: paths.StorePath, *, filesystem=None) -> tuple[LabelFile, .
             continue
         rows = read.rows
         pid = schema.PARTICIPANT_ID_COLUMN
-        described = (read.entry or {}).get("state_descriptions") or {}
+        described = (read.entry or {}).get("state_descriptions")
+        described = described if isinstance(described, t.Mapping) else {}
         states: tuple[LabelState, ...] = ()
         values = None
         if read.kind == "value":
@@ -986,6 +1000,14 @@ _SPLIT_CONTRACT: frozenset[str] = frozenset({"participant_id", splits.PRETRAIN_S
 
 
 def _how(record: t.Mapping[str, t.Any] | None) -> str:
+    """How a split was made, in words, from its freeze record's ``provenance``. **Pure.**
+
+    ``strategy`` says who drew it: ``splits.DEFAULT_STRATEGY`` is what every
+    draw of ``riseup.run.split`` records, so only that one is RISE UP's;
+    ``supplied`` is a file the study gave; anything else was written by a
+    study's own code (``freeze_split`` keeps the provenance it is given), and
+    is said to be the study's.
+    """
     provenance = (record or {}).get("provenance") or {}
     strategy = provenance.get("strategy")
     if strategy == "supplied":
@@ -1002,8 +1024,13 @@ def _how(record: t.Mapping[str, t.Any] | None) -> str:
     on = [b.get("labelling") or b.get("column") for b in provenance.get("balanced_on") or []]
     if on:
         parts.append("balanced on " + ", ".join(str(o) for o in on))
-    parts.append(f"seed {provenance.get('seed', '?')}")
-    return "drawn by RISE UP: " + ", ".join(parts)
+    if strategy == splits.DEFAULT_STRATEGY:
+        parts.append(f"seed {provenance.get('seed', '?')}")
+        return "drawn by RISE UP: " + ", ".join(parts)
+    if provenance.get("seed") is not None:
+        parts.append(f"seed {provenance['seed']}")
+    return ": ".join(["drawn by the study" + ("" if strategy is None else f" (\"{strategy}\")"),
+                      *([", ".join(parts)] if parts else [])])
 
 
 def split_summaries(root: paths.StorePath, *, filesystem=None) -> tuple[SplitSummary, ...]:
@@ -1152,12 +1179,12 @@ EXPLAIN_SUBSET_WORDS: dict[str, str] = {
     "all": "everyone in the split (in sample)",
 }
 
-#: The protocol whose kept model was fitted on everyone in the split (``models.explanations``: ``nested_cv``'s final
+#: The protocol whose kept model was fitted on everyone in the split (``models.explain.explanations``: ``nested_cv``'s final
 #: round), so every way of explaining it reads, or may read, people it was fitted on.
 _NESTED: str = "nested_cv"
 
 #: Whom an explanation of a nested cross-validation's kept model reads, by subset: the option as the page lists it,
-#: and what it means (``models.explanations``, *On whom*). The kept model was fitted on everyone, so no option claims
+#: and what it means (``models.explain.explanations``, *On whom*). The kept model was fitted on everyone, so no option claims
 #: people it never saw. ``evaluate`` explains each held-out part by its own round's model where every round kept
 #: its trained model (``keep_weights``), and otherwise everyone by the kept model, in sample: the page cannot tell
 #: which before the check, which says. ``select`` and ``fit`` name people such a model does not have, and the check
@@ -1218,7 +1245,7 @@ _LEANS: str = "The model may lean on what it learned about these very people."
 #: model has none (it was fitted on everyone), so it is never said of one.
 HONEST_READING: str = "The people it never saw, the evaluation set, give the honest reading."
 
-#: Why an explanation is in sample, by the kept model's protocol and whom it explains (``models.explanations``'s
+#: Why an explanation is in sample, by the kept model's protocol and whom it explains (``models.explain.explanations``'s
 #: reasons, in the page's words; under hold-out by the kept round's role too, ``refit`` or ``select``).
 _IN_SAMPLE_WHY: dict[tuple[str, str, str | None], str] = {
     ("single_split", "select", "select"): "The kept model was chosen on these people, the model-selection set.",
@@ -1242,10 +1269,10 @@ _IN_SAMPLE_WHY: dict[tuple[str, str, str | None], str] = {
 def in_sample_words(subset: str | None, *, kept: t.Mapping[str, t.Any]) -> str:
     """Why an explanation of ``kept`` on ``subset`` is in sample, what that means, and, for a hold-out's kept model
     alone, where the honest reading is (:data:`HONEST_READING`): said once, after the mark the run carries
-    (``models.explanations.IN_SAMPLE``), never repeating it. **Pure.**
+    (``models.explain.explanations.IN_SAMPLE``), never repeating it. **Pure.**
 
     ``kept`` is the kept model's ``kept.json``: its protocol, the kept round's role and the inner scheme decide the
-    reason, as ``models.explanations`` decides it. A case it does not name is said in general terms.
+    reason, as ``models.explain.explanations`` decides it. A case it does not name is said in general terms.
     """
     provenance = kept.get("provenance") or {}
     protocol, role, inner = provenance.get("protocol"), provenance.get("role"), provenance.get("inner")
@@ -1273,7 +1300,21 @@ EXPLAIN_METHOD_WORDS: dict[str, str] = {
     "shap": "SHAP: how much each input pushes each window's prediction (tree models)",
     "linear": "linear terms: each input's coefficient, and its push on each window (linear models)",
     "integrated_gradients": "integrated gradients: which hours, days and channels push a network's prediction",
+    "ale": "accumulated local effects: how the prediction moves with an input's value (table models)",
+    "occlusion": "occlusion: how a network's prediction moves when a channel, an hour or a day is marked missing",
 }
+
+
+def explain_shown() -> bool:
+    """Whether the dashboard shows the Explain tab, and with it everything that leads there: only where the
+    environment variable :data:`EXPLAIN_TAB_VARIABLE` holds ``1``.
+
+    The one answer, asked wherever the app would name the tab: the strip (``dashboard.navigation.shown_titles``),
+    Home's list, the line and the button under a kept model on Results, and the Models tab, which keeps each round's
+    trained model for the tab to read (``models_view.keeps_scoring_models``). The tab is still being reviewed, so it is
+    off unless asked for; the command ``riseup.run.explain`` does not depend on it. Read from the environment at every
+    call, never kept."""
+    return os.environ.get(EXPLAIN_TAB_VARIABLE, "").strip() == "1"
 
 
 def explain_argv(
@@ -1282,19 +1323,26 @@ def explain_argv(
     kept: str,
     subset: str | None = None,
     methods: t.Sequence[str] = (),
+    control: bool = False,
+    max_people: int | None = None,
     dry_run: bool = False,
 ) -> list[str]:
     """``riseup.run.explain``'s arguments for the choices made. **Pure.**
 
-    ``kept`` is ``<analysis_id>/<rung>``; ``subset`` and ``methods`` are passed
-    only when given (the runner's defaults are the kept round's evaluation
-    people and every method that applies to the model).
+    ``kept`` is ``<analysis_id>/<rung>``; ``subset``, ``methods`` and
+    ``max_people`` are passed only when given (the runner's defaults are the
+    kept round's evaluation people, every method that applies to the model and
+    its own sample size); ``control`` explains the rung's permutation control.
     """
     argv = ["--data-root", str(root), "--kept", kept]
     if subset:
         argv += ["--subset", subset]
     if methods:
         argv += ["--methods", ",".join(methods)]
+    if control:
+        argv.append("--control")
+    if max_people is not None:
+        argv += ["--max-people", str(int(max_people))]
     if dry_run:
         argv.append("--dry-run")
     return argv

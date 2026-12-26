@@ -197,7 +197,7 @@ def format_tree(
     max_depth : int, optional
         Deepest level to show. Trims the **display** only -- every figure shown
         is still the full recursive total, so hiding a cohort's per-participant
-        QC files does not change the byte count they contribute.
+        quality records does not change the byte count they contribute.
     unit : str, optional
         One of :data:`UNITS`. Default ``"GiB"``. A fixed unit rather than a
         per-row autoscale, so two rows can be compared by eye.

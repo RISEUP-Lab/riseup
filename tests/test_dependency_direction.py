@@ -73,6 +73,15 @@ PATHWAY_DISPATCH: dict[tuple[str, str], str] = {
         "the AoU cache check, which is outside the get_root_check registry",
     ("riseup.viz.views.preprocess", "riseup.preprocessing.datasets.aou.compliance"):
         "the AoU cache check, which is outside the get_root_check registry",
+    ("riseup.viz.views.preprocess", "riseup.preprocessing.datasets.aou.adapt"):
+        "a stopped All of Us build's resolution, its cache's own, which its record does not state; read only for an "
+        "All of Us record",
+    ("riseup.viz.views.preprocess", "riseup.preprocessing.datasets.eplus.materialize"):
+        "whether a stopped EmbracePlus build's tables were made from an index built since (the eplus command's "
+        "refusal); read only for an EmbracePlus record",
+    ("riseup.viz.views.preprocess", "riseup.preprocessing.datasets.eplus.sessions"):
+        "the optional tables an EmbracePlus build writes, as its runner passes them; read only for an EmbracePlus "
+        "record",
     ("riseup.preprocessing.build_cost", "riseup.preprocessing.datasets.e4.fetch"):
         "a build's cost (its time and memory) lists an E4 root's recordings and stream files through its pathway's fetch",
     ("riseup.preprocessing.build_cost", "riseup.preprocessing.datasets.axivity.fetch"):

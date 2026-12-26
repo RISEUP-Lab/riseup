@@ -41,8 +41,9 @@ from . import fetch
 
 #: Each raw stream's native rate, Hz: what the device records at, and what row
 #: 1 of its file says. The keys are the streams the pathway reads
-#: (``fetch.DEFAULT_STREAMS``).
-RATES_HZ: dict[str, float] = {"ACC": 32.0, "BVP": 64.0, "EDA": 4.0, "TEMP": 4.0}
+#: (``fetch.DEFAULT_STREAMS``). The adapter's declaration (``adapt.RATES_HZ``),
+#: re-exported, so the format's writer and its reader hold one value.
+RATES_HZ: dict[str, float] = adapt.RATES_HZ
 
 #: Decimal places of a scalar stream's samples, as the device writes them.
 #: ``ACC`` holds integer counts and is not listed.

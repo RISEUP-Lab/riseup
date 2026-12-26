@@ -47,7 +47,7 @@ def dates_record(dates: Dates | None) -> dict | None:
     """The dates a figure shows, for its saved record; ``None`` for all of them."""
     if dates is None:
         return None
-    return {"from": f"{dates[0]:%Y-%m-%d}", "to": f"{dates[1] - pd.Timedelta(days=1):%Y-%m-%d}"}
+    return {"from": f"{dates[0]:%Y-%m-%d}", "to": f"{dates[1] - pd.Timedelta(1, 'D'):%Y-%m-%d}"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -329,7 +329,7 @@ def render_slots(
                         key=slot_key(i, f"from.{slot.participant_id}.{slot.session or ''}"),
                         label_visibility="collapsed",
                     )
-                dates = (pd.Timestamp(start), pd.Timestamp(start) + pd.Timedelta(days=n_days))
+                dates = (pd.Timestamp(start), pd.Timestamp(start) + pd.Timedelta(n_days, "D"))
                 try:
                     rec = recording_view.only_dates(whole, dates[0], n_days)
                 except ValueError as exc:

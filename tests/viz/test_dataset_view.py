@@ -29,6 +29,8 @@ from riseup.preprocessing.datasets import layout
 from riseup.preprocessing.io import canonical
 from riseup.preprocessing.outcomes import labels as labels_io
 from riseup.preprocessing.outcomes import split_files
+from riseup.viz import extracts
+from riseup.viz import figures
 from riseup.viz.views import cohort
 from riseup.viz.views import dataset as view
 from riseup.viz.views import preprocess as pp
@@ -47,6 +49,8 @@ SPECIFIED_ROOT_FOLDERS: tuple[str, ...] = (
     normalise.NORMALISATION_DIRNAME,
     results.ANALYSIS_DIR,
     specs.SPECS_DIRNAME,
+    figures.FIGURES_DIRNAME,
+    extracts.EXTRACTS_DIRNAME,
 )
 
 
@@ -435,6 +439,41 @@ def test_a_missing_riseup_version_is_not_said(tmp_path):
     needed, optional = view.missing_description_words(report)
     assert "RISE UP version" not in needed + optional
     assert "licence" in optional
+
+
+def test_a_missing_short_name_is_needed_on_every_folder(tmp_path):
+    """Device commands' folder checks require it, and no experiment runs without it, recordings or none."""
+    root = fx.write_root(tmp_path / "nk")
+    path = root / "dataset_description.json"
+    description = json.loads(path.read_text(encoding="utf-8"))
+    del description["Acronym"], description["TabularFileFormat"]
+    path.write_text(json.dumps(description), encoding="utf-8", newline="\n")
+    for _ in range(2):
+        needed, optional = view.missing_description_words(view.describe_root(root))
+        assert needed == ("short name", "table format") and "short name" not in optional
+        recording = root / "sourcedata" / "sub-001" / "wearable" / "rec.cwa"
+        recording.parent.mkdir(parents=True, exist_ok=True)
+        recording.write_bytes(b"")
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_short_name_is_missing_as_the_folder_check_reads_it(tmp_path, blank):
+    """A blank ``Acronym`` names no study on a row (``provenance.compose_source``) and the folder check refuses it,
+    so the tab lists it as missing and does not show it as the short name."""
+    from riseup.preprocessing.datasets import compliance
+
+    root = fx.write_root(tmp_path / "nk")
+    path = root / "dataset_description.json"
+    description = json.loads(path.read_text(encoding="utf-8"))
+    description["Acronym"] = blank
+    path.write_text(json.dumps(description), encoding="utf-8", newline="\n")
+    report = view.describe_root(root)
+    assert report.acronym is None and "Acronym" in report.missing_description_keys
+    needed, _ = view.missing_description_words(report)
+    assert "short name" in needed
+    assert not any("short name" in w for w in view.description_words(report))
+    [check] = [c for c in compliance.check_dataset_description(root) if c.name == "dataset_description.json"]
+    assert check.status == compliance.FAIL  # the folder check reads it the same way
 
 
 def test_building_reads_as_a_rebuild_once_the_tables_are_finished(tmp_path):
@@ -962,15 +1001,34 @@ def test_a_build_that_did_not_finish_is_not_all_finished_though_every_table_is(t
     assert all(e.state == canonical.STATE_COMPLETE for e in report.table_states)
     assert report.last_build.state == canonical.BUILD_STOPPED
     assert not view.all_tables_finished(report)
-    for name in (view.CAN_VIEW, view.CAN_FEATURES):
-        assert not caps[name].available and caps[name].cause == view.CAUSE_BUILD_STOPPED
+    assert not caps[view.CAN_VIEW].available and caps[view.CAN_VIEW].cause == view.CAUSE_BUILD_STOPPED
     [unlock] = [u for u in view.unlocks(view.capabilities(report)) if u.cause == view.CAUSE_BUILD_STOPPED]
     assert "Rebuild the canonical tables on the **Preprocess** tab" in unlock.remedy
+    assert unlock.names == (view.CAN_VIEW,)
+    # The sweep reads a whole epochs table (canonical.epochs_await_build), and says what it cannot record.
+    assert caps[view.CAN_FEATURES].available
+    assert view.caveat_words(caps[view.CAN_FEATURES]).endswith(view.UNFINISHED_BUILD_CAVEAT)
     when = report.last_build.started_utc[:16].replace("T", " ")
     assert unlock.details == (f"The last build was started {when} UTC.",)
     assert view.shown_state(canonical.STATE_COMPLETE, report.last_build) == view.STATE_FROM_UNFINISHED_BUILD
     words = view.unfinished_build_words(report.last_build)
     assert "did not finish" in words and "may be from an earlier build" in words
+
+
+@pytest.mark.parametrize("left", ["nothing", "another table"])
+def test_a_build_that_stopped_before_the_epochs_were_whole_is_one_job_to_finish(tmp_path, left):
+    """Viewing and the features wait on the same thing, so the page names it once: finish the build."""
+    root = fx.write_root(tmp_path / "nk")
+    canonical.start_build(root, command="x", overwrite=True)
+    if left == "nothing":
+        canonical.discard_for_rebuild(root, [60])
+    else:
+        canonical.canonical_path(root, "epochs", epoch_length_s=60).unlink()
+    report, caps = _caps_of(root)
+    assert bool(report.table_states) == (left == "another table")
+    [unlock] = [u for u in view.unlocks(view.capabilities(report)) if view.CAN_FEATURES in u.names]
+    assert unlock.names == (view.CAN_VIEW, view.CAN_FEATURES)
+    assert "Finish the build of the canonical tables on the **Preprocess** tab" in unlock.remedy
 
 
 def test_a_finished_build_and_a_store_with_no_record_read_as_before(tmp_path):
@@ -981,6 +1039,7 @@ def test_a_finished_build_and_a_store_with_no_record_read_as_before(tmp_path):
         report, caps = _caps_of(root)
         assert view.all_tables_finished(report)
         assert caps[view.CAN_VIEW].available and caps[view.CAN_FEATURES].available
+        assert caps[view.CAN_FEATURES].caveat is None
         assert view.unfinished_build_words(report.last_build) is None
         assert view.shown_state(canonical.STATE_COMPLETE, report.last_build) == canonical.STATE_COMPLETE
 

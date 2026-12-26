@@ -15,7 +15,7 @@ import pandas as pd
 from matplotlib.figure import Figure
 
 from riseup.analysis.metrics import clustering as clustering_metrics
-from riseup.models import explanations
+from riseup.models.explain import explanations
 from riseup.models.explain import tables
 from riseup.run import explain as explain_runner
 from riseup.viz.render import explain as render
@@ -81,6 +81,14 @@ def test_the_explain_command_is_the_one_the_runner_parses():
     assert mv.EXPLAIN_RUNNER == "explain"
 
 
+def test_the_explain_command_asks_for_the_control_and_the_sample_size_only_when_given():
+    argv = mv.explain_argv("/r", kept="ex-0123456789abcdef/hgb", subset="all", control=True, max_people=50)
+    assert argv == ["--data-root", "/r", "--kept", "ex-0123456789abcdef/hgb", "--subset", "all", "--control",
+                    "--max-people", "50"]
+    plain = mv.explain_argv("/r", kept="ex-0123456789abcdef/hgb")
+    assert "--control" not in plain and "--max-people" not in plain
+
+
 def test_every_method_subset_and_criterion_has_its_words():
     assert set(mv.EXPLAIN_METHOD_WORDS) == set(tables.METHODS)
     assert set(mv.EXPLAIN_SUBSET_WORDS) == set(explanations.SUBSETS)
@@ -122,7 +130,7 @@ def test_a_nested_kept_models_options_never_say_its_people_were_never_fitted():
 
 
 def test_why_an_explanation_is_in_sample_is_said_once_and_points_to_no_reading_that_does_not_exist():
-    """The run's mark (``models.explanations.IN_SAMPLE``) is said once, by the page before these words, never again
+    """The run's mark (``models.explain.explanations.IN_SAMPLE``) is said once, by the page before these words, never again
     inside them; a nested kept model's words name no honest reading (it has none), a hold-out's do."""
     mark = explanations.IN_SAMPLE
     unkept = mv.in_sample_words("evaluate", kept=_kept("nested_cv", role="final", inner="holdout"))

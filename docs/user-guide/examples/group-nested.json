@@ -1,0 +1,38 @@
+{
+  "description": "group-nested",
+  "task": {
+    "task": "trait_supervised",
+    "labelling": "group",
+    "labelling_mode": "session",
+    "level": "participant",
+    "classes": {"case": ["case"], "control": ["control"]},
+    "positive_class": "case",
+    "target_rule": "whole_unit_in_one_state",
+    "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 1, "max_gap_days": 1},
+    "split": "by_group_5folds",
+    "representative": "all"
+  },
+  "protocol": "nested_cv",
+  "inner": "holdout",
+  "weighting": "per_person",
+  "level_aggregation": {"units": "mean_probability", "blocks": "length_weighted"},
+  "rungs": {
+    "baseline": {"model": "dummy_prior", "sources": []},
+    "logreg_steps": {
+      "model": "logreg",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"]
+    },
+    "logreg_steps_hr": {
+      "model": "logreg",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]", "features:E3600_L7_S1_hr_avg[descriptive]"]
+    },
+    "hgb_steps": {
+      "model": "hgb",
+      "sources": ["features:E3600_L7_S1_steps[descriptive]"]
+    }
+  },
+  "selection": {"metric": "auroc", "level": "person"},
+  "metrics": {"report": ["auroc", "brier"], "threshold_policy": null},
+  "bootstrap": {"n": 1000, "seed": 0},
+  "seed": 0
+}

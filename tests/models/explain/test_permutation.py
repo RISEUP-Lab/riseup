@@ -116,7 +116,7 @@ def test_fewer_than_ten_repeats_are_refused():
 @pytest.mark.parametrize("columns, groups", [(["signal", "noise_a", "noise_b"], {"a": ["signal"], "b": ["noise_a", "noise_b"]}),
                                              (["signal", "noise_a"], {}), ([], {})])
 def test_the_count_the_progress_bar_and_the_estimate_use_is_the_predictions_made(columns, groups):
-    from riseup.models import explanations
+    from riseup.models.explain import explanations
 
     X, y = _known.one_feature(seed=6)
     calls = []
@@ -146,6 +146,11 @@ class _Arrays:
         return len(self.values)
 
 
+def _seen(inputs: _Arrays) -> _Arrays:
+    """What a prediction was handed, as it was then: the arrays are shuffled in place and put back afterwards."""
+    return dataclasses.replace(inputs, values=inputs.values.copy(), mask=inputs.mask.copy())
+
+
 def test_a_channel_moves_with_its_mask_and_only_the_channel_the_model_reads_matters():
     rng = np.random.default_rng(0)
     n = 120
@@ -156,7 +161,7 @@ def test_a_channel_moves_with_its_mask_and_only_the_channel_the_model_reads_matt
     calls = []
 
     def predict(inputs) -> np.ndarray:
-        calls.append(inputs)
+        calls.append(_seen(inputs))
         s = inputs.values[..., 0].mean(axis=(1, 2))  # reads channel 0 only
         return np.column_stack([1 - s, s])
 
@@ -164,7 +169,7 @@ def test_a_channel_moves_with_its_mask_and_only_the_channel_the_model_reads_matt
     losses = permutation.channels(predict, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=0)
     table = permutation.summarise(losses, interval=_known.interval).set_index("input")
     assert table.loc["steps", "ci_low"] > 0.2 and table.loc["hr_avg", "value"] == 0.0
-    from riseup.models import explanations
+    from riseup.models.explain import explanations
 
     assert len(calls) == explanations._permutation_predictions("array", 0, 2, 10)  # the progress bar's total
     first, second = calls[1:11], calls[11:]
@@ -189,7 +194,7 @@ def test_a_sequence_channel_moves_between_real_units_and_never_into_padding():
     calls = []
 
     def predict(inputs) -> np.ndarray:
-        calls.append(inputs)
+        calls.append(_seen(inputs))
         s = inputs.values[:, 0, ..., 0].mean(axis=(1, 2))
         return np.column_stack([1 - s, s])
 
@@ -198,3 +203,106 @@ def test_a_sequence_channel_moves_between_real_units_and_never_into_padding():
     for shuffled in calls[1:]:
         assert not shuffled.mask[~unit_mask].any() and (shuffled.values[~unit_mask] == 0).all()
         assert shuffled.mask[unit_mask].all()
+
+
+def _arrays(level: str, *, seed: int = 2, writeable: bool = True) -> tuple[_Arrays, np.ndarray]:
+    """Arrays of three channels (a unit level, or sequences with padding) and labels that depend on two of them."""
+    rng = np.random.default_rng(seed)
+    if level == "unit":
+        values = rng.normal(size=(90, 2, 24, 3)).astype("float32")
+        unit_mask = None
+        mask = rng.random(size=values.shape) > 0.2
+    else:
+        values = rng.normal(size=(40, 3, 1, 24, 3)).astype("float32")
+        unit_mask = np.ones((40, 3), dtype=bool)
+        unit_mask[::3, 2] = False
+        mask = (rng.random(size=values.shape) > 0.2) & unit_mask[:, :, None, None, None]
+    values[~mask] = 0.0
+    signal = values[..., 0] + 0.5 * values[..., 2]
+    y = (signal.reshape(len(values), -1).mean(axis=1) > 0).astype("int64")
+    if not writeable:
+        values.flags.writeable = mask.flags.writeable = False
+    return _Arrays(level=level, values=values, mask=mask, channels=("steps", "hr_avg", "enmo"),
+                   unit_mask=unit_mask), y
+
+
+def _reads_two_channels(inputs) -> np.ndarray:
+    s = np.tanh((inputs.values[..., 0] + 0.5 * inputs.values[..., 2]).reshape(len(inputs.values), -1).mean(axis=1))
+    return np.column_stack([1 - s, s])
+
+
+@pytest.mark.parametrize("level", ["unit", "sequence"])
+def test_a_channel_is_shuffled_in_the_arrays_themselves_and_put_back_exactly(level):
+    """The model is handed the caller's own arrays, never a whole copy of them, each shuffle as the copying loop
+    makes it; once every channel is scored the arrays are bit for bit what they were, and the losses are the
+    copying loop's to the last bit."""
+    inputs, y = _arrays(level)
+    before_values, before_mask = inputs.values.tobytes(), inputs.mask.tobytes()
+    handed, seen = [], []
+
+    def predict(arrays) -> np.ndarray:
+        handed.append(arrays.values is inputs.values and arrays.mask is inputs.mask)
+        seen.append((arrays.values.tobytes(), arrays.mask.tobytes()))
+        return _reads_two_channels(arrays)
+
+    losses = permutation.channels(predict, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    assert all(handed) and len(handed) == 1 + 3 * 10
+    assert inputs.values.tobytes() == before_values and inputs.mask.tobytes() == before_mask
+    reference, copied = [], []
+
+    def predict_copied(arrays) -> np.ndarray:
+        reference.append((arrays.values.tobytes(), arrays.mask.tobytes()))
+        return _reads_two_channels(arrays)
+
+    expected = _known.copying_channels(predict_copied, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    assert seen == reference
+    assert losses.names == expected.names and losses.baseline == expected.baseline
+    np.testing.assert_array_equal(losses.point, expected.point)
+    np.testing.assert_array_equal(losses.draws, expected.draws)
+    assert losses.point[1].max() == 0.0 and losses.point[0].mean() > 0  # the channel the model ignores loses nothing
+
+
+def test_the_arrays_are_put_back_when_the_model_raises_part_way():
+    inputs, y = _arrays("unit")
+    before_values, before_mask = inputs.values.tobytes(), inputs.mask.tobytes()
+    calls = []
+
+    def predict(arrays) -> np.ndarray:
+        calls.append(1)
+        if len(calls) == 15:  # the second channel's fourth shuffle
+            raise RuntimeError("the model failed")
+        return _reads_two_channels(arrays)
+
+    with pytest.raises(RuntimeError, match="the model failed"):
+        permutation.channels(predict, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    assert inputs.values.tobytes() == before_values and inputs.mask.tobytes() == before_mask
+
+
+@pytest.mark.parametrize("level", ["unit", "sequence"])
+def test_the_arrays_are_put_back_when_a_move_fails_between_the_values_and_the_mask(level, monkeypatch):
+    """A move that fails once the values have moved and before the mask has (an interrupt, memory running out)
+    is undone exactly: the values and the mask are each put back by the shuffles applied to them."""
+    inputs, y = _arrays(level)
+    before_values, before_mask = inputs.values.tobytes(), inputs.mask.tobytes()
+    real, calls = permutation._move, []
+
+    def move(array, *args):
+        calls.append(1)
+        if len(calls) == 6:  # the first channel's third shuffle: its values moved, its mask not yet
+            raise KeyboardInterrupt
+        real(array, *args)
+
+    monkeypatch.setattr(permutation, "_move", move)
+    with pytest.raises(KeyboardInterrupt):
+        permutation.channels(_reads_two_channels, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    assert inputs.values.tobytes() == before_values and inputs.mask.tobytes() == before_mask
+
+
+def test_arrays_that_cannot_be_written_are_shuffled_in_a_copy_with_the_same_losses():
+    inputs, y = _arrays("unit", writeable=False)
+    writable, _ = _arrays("unit")
+    losses = permutation.channels(_reads_two_channels, inputs, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    expected = permutation.channels(_reads_two_channels, writable, score=_known.lent_auroc(y), n_repeats=10, seed=4)
+    np.testing.assert_array_equal(losses.point, expected.point)
+    np.testing.assert_array_equal(losses.draws, expected.draws)
+    np.testing.assert_array_equal(inputs.values, writable.values)

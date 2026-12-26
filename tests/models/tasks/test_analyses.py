@@ -12,16 +12,13 @@ import dataclasses
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
 from riseup.models import registry
 from riseup.models import schema as models_schema
 from riseup.models.tasks import analyses, presets, spec
-from tests._requires import needs_path
-
-DOCS = Path(__file__).resolve().parents[3] / "docs"
+from tests._docs_site import check_link
 
 #: The table of analyses: key -> (status, question, target_kinds, task_kinds, labels, several_labels, unit_aggregation).
 TABLE = {
@@ -41,10 +38,12 @@ _AXES = ("status", "question", "target_kinds", "task_kinds", "labels", "several_
 
 #: The fields an analysis run from the command line leaves empty, and why: a detector's score is per
 #: person and day, so no unit is aggregated; pre-training runs no task spec, so it has no question, target, task kind
-#: or several-labels rule; and neither is in the dashboard, so neither says how it uses labels there.
+#: or several-labels rule; neither is in the dashboard, so neither says how it uses labels there; and the
+#: documentation site describes neither, so neither names a page of it.
 EMPTY_ON_PURPOSE = {
-    "novelty": {"unit_aggregation", "label_use"},
-    "pretraining": {"question", "target_kinds", "task_kinds", "several_labels", "unit_aggregation", "label_use"},
+    "novelty": {"unit_aggregation", "label_use", "docs"},
+    "pretraining": {"question", "target_kinds", "task_kinds", "several_labels", "unit_aggregation", "label_use",
+                    "docs"},
 }
 
 
@@ -60,7 +59,7 @@ def test_every_non_planned_entry_fills_every_field():
     for entry in analyses.ANALYSES.values():
         filled = {f.name for f in dataclasses.fields(entry) if getattr(entry, f.name) not in (None, (), "")}
         if entry.status == "planned":
-            assert filled == {"key", "name", "asks", "why", "status", "docs"}, entry.key
+            assert filled == {"key", "name", "asks", "why", "status"}, entry.key
             continue
         every = {f.name for f in dataclasses.fields(entry)}
         assert filled == every - EMPTY_ON_PURPOSE.get(entry.key, set()), entry.key
@@ -114,16 +113,11 @@ def test_unit_aggregation_is_an_aggregator_applying_to_the_kinds():
         assert not aggregator.needs_threshold, entry.key  # no threshold policy on the page
 
 
-@needs_path("docs", what="the docs pages")
-def test_each_docs_page_exists_with_its_section():
+def test_each_docs_page_is_on_the_site_and_only_a_dashboard_analysis_names_one():
     for entry in analyses.ANALYSES.values():
-        page, _, anchor = entry.docs.partition("#")
-        path = DOCS / page
-        assert path.is_file(), entry.key
-        if anchor:
-            headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), flags=re.MULTILINE)
-            slugs = {re.sub(r"[^a-z0-9 _-]", "", h.lower()).strip().replace(" ", "-") for h in headings}
-            assert anchor in slugs, entry.key
+        assert (entry.docs is not None) == (entry.status == "dashboard"), entry.key
+        if entry.docs is not None:
+            check_link(entry.docs)
 
 
 def test_status_reasons_cover_every_status_and_say_whether_it_is_built():

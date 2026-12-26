@@ -104,6 +104,13 @@ Resumption is the OVERWRITE guard
 Pair :func:`pending_feature_shards` with a batched loop and a run killed at
 batch 40 of 100 resumes at 40. That is the same contract
 ``io/canonical.write_canonical_shard`` offers, for the same reason.
+
+A shard is known by its number alone, and ``index.<fmt>`` says whose rows a
+number holds. So a resume keeps the batches the store was started with: one
+whose plan differs (another batch size, people added or removed) is refused by
+:func:`pending_feature_shards`, with what differs, before anything is computed.
+Counted by number alone, a batch of another plan would pass as written for
+people it does not hold, and the store would be marked complete without them.
 """
 
 from __future__ import annotations
@@ -115,7 +122,9 @@ import warnings
 
 import pandas as pd
 
+from riseup import __version__
 from riseup.preprocessing import schema
+from riseup.preprocessing.build_settings import shown
 from riseup.preprocessing.io import canonical, paths
 from riseup.preprocessing.io.paths import StorePath
 from riseup.preprocessing.windowing.features.circadian import CIRCADIAN_DEFINITIONS
@@ -134,6 +143,10 @@ _DTYPES: dict[str, dict[str, str]] = {
     "window_qc": schema.WINDOW_QC_DTYPES,
 }
 _DATETIME_COLUMNS: tuple[str, ...] = ("window_start", "window_end")
+#: The columns either table declares as text, read as text from a csv or tsv file (:func:`_read_one`).
+_TEXT_COLUMNS: dict[str, str] = {
+    column: dtype for dtypes in _DTYPES.values() for column, dtype in dtypes.items() if dtype == "string"
+}
 
 #: The key both tables share, 1:1. ``session_id`` is deliberately outside it,
 #: exactly as in the canonical tables -- an analysis window is a slice of time
@@ -356,7 +369,7 @@ def check_feature_table(frame: pd.DataFrame, table: str) -> None:
     missing = [c for c in columns if c not in frame.columns]
     if missing:
         raise schema.SchemaError(
-            f"{table}: missing required column(s) {missing}. Required: {columns}"
+            f"{table}: missing required column(s) {schema.listed(missing)}. Required: {schema.listed(columns)}"
         )
     wrong = {
         c: (dtypes[c], str(frame[c].dtype))
@@ -398,7 +411,7 @@ def check_tables_agree(tables: dict[str, pd.DataFrame]) -> None:
     if not left.equals(right):
         raise schema.SchemaError(
             "windowed_features and window_qc do not share the same "
-            f"{key} rows -- the 1:1 link a QC table exists to provide is broken"
+            f"{schema.named_key(key)} rows -- the 1:1 link a QC table exists to provide is broken"
         )
 
 
@@ -420,18 +433,114 @@ def read_config(
     return json.loads(paths.read_text(path, filesystem))
 
 
+#: The key naming the build of the canonical tables something was made from while that build's record was open (a
+#: build that never recorded itself as finished). Written only then, beside a null ``canonical_build_id``, so a record
+#: made on a finished build, or on tables with no build record, holds what it held before the key existed. Held by:
+#:
+#: - a feature set's ``config.json`` (the sweep, ``riseup.run.windowing``), outside :data:`CONFIG_KEYS` and dropped
+#:   before a learner's id hashes the configuration (:data:`UNHASHED_CONFIG_KEYS`);
+#: - normalisation statistics' records (``models.data.normalise``);
+#: - a run's spec, an embedding run's and an application's included (``models.io.runs.RunSpec``'s field of this name,
+#:   hashed at the task level);
+#: - an experiment's record (``models.experiment``), hashed into the experiment's id, and a kept model's provenance.
+#:
+#: All but the sweep read the build through ``models.io.runs.read_build``; the sweep reads ``canonical.last_build``. A
+#: feature set, statistics and a run's spec are read back through :func:`build_read`.
+UNFINISHED_BUILD_KEY: str = "unfinished_build_id"
+
+#: The key naming the version of RISE UP that computed a feature set (:func:`store_config`): the one that started it,
+#: which a resume under another version leaves as it is.
+VERSION_KEY: str = "riseup_version"
+
+#: The keys of ``config.json`` no id hashes: ``models.data.tabular.check_store`` drops them from what a learner's id is
+#: made of. Neither changes a value the set holds, so a set that records one is the same input as a set that does not.
+#: Whether the circadian formulas changed between two versions is ``circadian_definitions``' to say, which is hashed.
+UNHASHED_CONFIG_KEYS: tuple[str, ...] = (UNFINISHED_BUILD_KEY, VERSION_KEY)
+
+
+def build_read(config: t.Mapping[str, t.Any]) -> str | None:
+    """The build of the canonical tables a record says it read, finished or not; ``None`` when it recorded neither.
+
+    ``config`` is a feature set's ``config.json``, the record of normalisation
+    statistics or a run's spec (:data:`UNFINISHED_BUILD_KEY`). What to compare with
+    another build (``canonical.is_other_build``: unknown is never out of date).
+    """
+    return config.get("canonical_build_id") or config.get(UNFINISHED_BUILD_KEY)
+
+
 def config_differences(
     held: t.Mapping[str, t.Any], wanted: t.Mapping[str, t.Any]
 ) -> dict[str, tuple[t.Any, t.Any]]:
     """The :data:`CONFIG_KEYS` on which two feature-store configurations differ: ``{key: (held, wanted)}``.
 
     The one comparison of two feature sets' settings: a sweep resuming over a
-    stored ``config.json`` (:func:`_sync_config`), and a kept model's feature
-    set against the one on the root it is applied to (``models.apply.check_inputs``).
-    Every key is compared, one absent from either side read as ``None``: a
-    configuration written before a key was added differs from one holding it.
+    stored ``config.json`` (:func:`resume_differences`, which adds two keys of
+    its own), and a kept model's feature set against the one on the root it is
+    applied to (``models.apply.check_inputs``). Every key is compared, one
+    absent from either side read as ``None``: a configuration written before a
+    key was added differs from one holding it.
     """
     return {k: (held.get(k), wanted.get(k)) for k in CONFIG_KEYS if held.get(k) != wanted.get(k)}
+
+
+#: The keys a run that adds to a feature set compares beside :data:`CONFIG_KEYS` (:func:`resume_differences`): the
+#: recordings' time zone, without which the change of the clocks is not checked, and the dataset's deployment regime.
+#: Not in :data:`CONFIG_KEYS`, whose values an application's id hashes (``models.apply``), so a key added there would
+#: move every one.
+RESUME_KEYS: tuple[str, ...] = ("timezone", "deployment_regime")
+
+
+def resume_differences(
+    stored: t.Mapping[str, t.Any], wanted: t.Mapping[str, t.Any]
+) -> dict[str, tuple[t.Any, t.Any]]:
+    """The settings on which a run differs from the feature set it would add to: ``{key: (stored, wanted)}``.
+
+    Empty where the run may resume the set. Any difference refuses it, since
+    one set would then hold windows computed under two rules, and nothing in
+    its folder's name would say so. Asked by the write (:func:`_sync_config`),
+    by ``riseup.run.windowing`` and ``io.batch_run.run_batches`` before they
+    read an epoch, and by the dashboard (``viz.views.preprocess.feature_target``).
+
+    Over :data:`CONFIG_KEYS` it is :func:`config_differences`, where a key the
+    stored configuration lacks is a difference. Over :data:`RESUME_KEYS` only a
+    key both hold is compared, so a set written before they were recorded still
+    resumes. ``None`` is a value there like any other: a set whose time zone is
+    ``None`` was not checked for a change of the clocks, and differs from a run
+    that would check it.
+    """
+    differences = config_differences(stored, wanted)
+    for key in RESUME_KEYS:
+        if key in stored and key in wanted and stored[key] != wanted[key]:
+            differences[key] = (stored[key], wanted[key])
+    return differences
+
+
+#: How a refusal names a setting that is no option of the command, or whose option says the opposite of the setting
+#: (:func:`other_settings_words`); any other is named by the caller, or by its key in ``config.json``.
+SETTING_WORDS: dict[str, str] = {
+    "respect_sessions": "windows kept inside sessions",
+    "circadian_definitions": "how this version of RISE UP computes the circadian features",
+    "timezone": "the recordings' time zone",
+    "deployment_regime": "DeploymentRegime in dataset_description.json",
+}
+
+
+def other_settings_words(
+    folder: StorePath, differences: t.Mapping[str, tuple[t.Any, t.Any]], *, names: t.Mapping[str, str] | None = None
+) -> str:
+    """Why a run may not add to the feature set in ``folder``: a sentence, then a line for each of ``differences``.
+
+    ``--max-gap-days: started with 1, now 0``, as a resumed build of the
+    canonical tables words its own (``build_settings.BuildSettings.differences``).
+    ``names`` gives a key's name as the caller's user typed it; a key it lacks
+    is named by :data:`SETTING_WORDS`, or as ``config.json`` names it. The way
+    out is the caller's to add.
+    """
+    names = names or {}
+    lines = [f"{names.get(key) or SETTING_WORDS.get(key, key)}: started with {shown(started)}, now {shown(now)}"
+             for key, (started, now) in differences.items()]
+    return (f"the feature set {folder} was computed with other settings, and one feature set never holds windows "
+            "computed under two:\n  - " + "\n  - ".join(lines))
 
 
 def _sync_config(
@@ -454,6 +563,10 @@ def _sync_config(
     interleave shards computed under different rules -- with every row saying
     so individually, and nothing saying so about the store.
 
+    What is compared is :func:`resume_differences`. A runner asks it before it
+    reads an epoch, so this refusal is met only by a caller that did not, or
+    where another run changed the set in between.
+
     ``overwrite=True`` **replaces** the stored configuration instead of
     comparing against it, because that is the one situation where it is *meant*
     to change: a rebuild is precisely a run under new rules. Refusing there
@@ -465,7 +578,7 @@ def _sync_config(
     """
     missing = [k for k in CONFIG_KEYS if k not in config]
     if missing:
-        raise ValueError(f"config is missing required key(s) {missing}")
+        raise ValueError(f"config is missing required key(s) {schema.listed(missing)}")
     key = str(config_path(root, slug))
     if cache is not None and key in cache:
         return
@@ -478,18 +591,12 @@ def _sync_config(
         if cache is not None:
             cache.add(key)
         return
-    disagree = config_differences(stored, config)
-    if not disagree and cache is not None:
+    differences = resume_differences(stored, config)
+    if differences:
+        raise ValueError(other_settings_words(config_dir(root, slug), differences)
+                         + "\nWrite it with the settings it was started with, or compute it again with overwrite=True.")
+    if cache is not None:
         cache.add(key)
-    if disagree:
-        detail = ", ".join(f"{k}: stored {s!r}, requested {r!r}" for k, (s, r) in disagree.items())
-        raise ValueError(
-            f"the feature store at {config_dir(root, slug)} was built under a different "
-            f"configuration -- {detail}. Every row records its own thresholds, but the "
-            "store as a whole would then mix rules with nothing in the path to say so. "
-            "Use a different signal/length/step (a different slug), or rebuild with "
-            "overwrite=True."
-        )
 
 
 # --- writing ------------------------------------------------------------------
@@ -637,8 +744,9 @@ def _sync_shard_index(
     """Write the plan on the first call; compare it on every later one.
 
     ``overwrite=True`` replaces it, for the reason :func:`_sync_config`
-    records: a rebuild is allowed to change the cohort it covers. ``cache``
-    as for :func:`_sync_config`.
+    records: a rebuild is allowed to change the cohort it covers. Otherwise a
+    plan that differs is refused (:func:`_refuse_other_batches`). ``cache`` as
+    for :func:`_sync_config`.
     """
     path = _index_path(root, slug, fmt)
     key = str(path)
@@ -650,21 +758,34 @@ def _sync_shard_index(
         if cache is not None:
             cache.add(key)
         return
-    stored = _read_one(path, fmt, filesystem)
-    left = stored[["participant_id", "shard_idx"]].astype(
-        {"participant_id": "string", "shard_idx": "int64"}
-    ).sort_values("participant_id").reset_index(drop=True)
-    right = shard_index[["participant_id", "shard_idx"]].astype(
-        {"participant_id": "string", "shard_idx": "int64"}
-    ).sort_values("participant_id").reset_index(drop=True)
-    if not left.equals(right):
-        raise ValueError(
-            f"the shard plan stored at {path} disagrees with the one passed in. A plan "
-            "that moves under a half-built store would put a participant's rows in two "
-            "shards, or none. Rebuild with overwrite=True, or pass the same cohort."
-        )
+    _refuse_other_batches(root, slug, shard_index, fmt=fmt, filesystem=filesystem)
     if cache is not None:
         cache.add(key)
+
+
+def _stored_plan(root: StorePath, slug: str, fmt: str, filesystem) -> pd.DataFrame | None:
+    """The plan in the store's index, its identifiers text (``007`` in a csv is a name, not a number); ``None``
+    where the store has no index."""
+    path = _index_path(root, slug, fmt)
+    return canonical._read_index_frame(path, fmt, filesystem) if paths.exists(path, filesystem) else None
+
+
+def _refuse_other_batches(root: StorePath, slug: str, shard_index: pd.DataFrame, *, fmt: str, filesystem) -> None:
+    """Refuse a plan whose batches are not those the store was started with (``canonical.plan_differences``).
+
+    Counts, never the ids: the message lands in logs, and identifiers are individual-level data. A store with no
+    index has nothing to compare: :func:`write_feature_shard` writes the index before the first shard.
+    """
+    stored = _stored_plan(root, slug, fmt, filesystem)
+    lines = [] if stored is None else canonical.plan_differences(stored, shard_index, names=False)
+    if lines:
+        raise ValueError(
+            f"{config_dir(root, slug)} was started with other batches than this run plans:\n  - "
+            + "\n  - ".join(lines)
+            + "\nA saved batch is known by its number alone. It would count as done for people it does not hold, and "
+            "the feature set could be marked complete without them.\n"
+            "Run again with the batch size and the participants it was started with, or compute the feature set again "
+            "with --overwrite (overwrite=True in Python).")
 
 
 def read_shard_index(
@@ -677,11 +798,7 @@ def read_shard_index(
     read off the store itself.
     """
     root = paths.location(root, filesystem)
-    fmt = canonical.resolve_format(root, tabular_format, filesystem)
-    path = _index_path(root, slug, fmt)
-    if not paths.exists(path, filesystem):
-        return None
-    return _read_one(path, fmt, filesystem)
+    return _stored_plan(root, slug, canonical.resolve_format(root, tabular_format, filesystem), filesystem)
 
 
 def pending_feature_shards(
@@ -699,13 +816,24 @@ def pending_feature_shards(
     behind, and treating that shard as finished would lose the other half
     permanently.
 
+    A shard is asked for by its number, so the plan must be the one the store
+    was started with, which its index holds: any other is refused. A store
+    with no shard yet has nothing to compare, and every shard is pending.
+
     Returns
     -------
     set of int
         Shard indices still to write. Empty when the store is complete.
+
+    Raises
+    ------
+    ValueError
+        If the store was started with other batches: another batch size, or
+        other participants. The message says what differs, in counts.
     """
     root = paths.location(root, filesystem)
     fmt = canonical.resolve_format(root, tabular_format, filesystem)
+    _refuse_other_batches(root, slug, shard_index, fmt=fmt, filesystem=filesystem)
     planned = set(int(i) for i in shard_index["shard_idx"].astype("int64").unique())
     pending: set[int] = set()
     for shard_idx in planned:
@@ -762,18 +890,18 @@ def unplanned_feature_shards(
     fmt = canonical.resolve_format(root, tabular_format, filesystem)
     planned = set(int(i) for i in shard_index["shard_idx"].astype("int64").unique())
 
-    present: set[int] = set()
+    return set().union(*_shards_on_disk(root, slug, fmt, filesystem).values()) - planned
+
+
+def _shards_on_disk(root: StorePath, slug: str, fmt: str, filesystem) -> dict[str, set[int]]:
+    """The shard indices in each table's directory, from one listing per table."""
+    held: dict[str, set[int]] = {}
     for table in FEATURE_TABLES:
         directory = feature_table_dir(root, slug, table)
-        if not paths.is_dir(directory, filesystem):
-            continue
-        for name, is_file in paths.list_dir(directory, filesystem):
-            if not is_file:
-                continue
-            shard_idx = canonical.shard_idx_of_name(name, fmt)
-            if shard_idx is not None:
-                present.add(shard_idx)
-    return present - planned
+        entries = paths.list_dir(directory, filesystem) if paths.is_dir(directory, filesystem) else []
+        held[table] = {shard_idx for name, is_file in entries
+                       if is_file and (shard_idx := canonical.shard_idx_of_name(name, fmt)) is not None}
+    return held
 
 
 def finalize_feature_store(
@@ -817,6 +945,12 @@ def finalize_feature_store(
     -------
     bool
         Whether the store was blessed.
+
+    Raises
+    ------
+    ValueError
+        If the plan is not the one the store was started with
+        (:func:`pending_feature_shards`).
     """
     root = paths.location(root, filesystem)
     pending = pending_feature_shards(
@@ -849,7 +983,9 @@ def finalize_feature_store(
     return True
 
 
-def is_feature_store_complete(root: StorePath, slug: str, *, filesystem=None) -> bool:
+def is_feature_store_complete(
+    root: StorePath, slug: str, *, tabular_format: str | None = None, filesystem=None
+) -> bool:
     """Whether this store is blessed **and still earns it**.
 
     The marker alone is not the answer, and trusting it was a real hole. A store
@@ -862,19 +998,23 @@ def is_feature_store_complete(root: StorePath, slug: str, *, filesystem=None) ->
     so the next run would refuse to touch it.
 
     So completeness is **derived, not cached**: the marker must be present *and*
-    no shard may be on disk that the store's own index does not name. Nothing is
-    deleted to achieve that -- a stale marker is simply no longer believed, which
-    is cheaper than a deletion and cannot half-fail.
+    the shards on disk must be those the store's own index names, in both
+    tables: none besides, and none missing. A marker over missing shards was
+    written against another plan than the index, so people the index names are
+    in no table. Nothing is deleted to achieve that -- a stale marker is simply
+    no longer believed, which is cheaper than a deletion and cannot half-fail.
 
     The store's **stored** index is the plan consulted, so this needs no
     ``shard_index`` argument and stays a listing-only question: one small read
-    plus one ``list_dir`` per table, never a shard.
+    plus one ``list_dir`` per table, never a shard. The index and the shards
+    are looked for in ``tabular_format``, the root's declared format when it is
+    not given: a caller reading a set in a format it names asks about that one.
 
     Returns
     -------
     bool
         ``False`` for an unmarked store, and for a marked one holding shards its
-        index does not name.
+        index does not name, or lacking one it does.
     """
     root = paths.location(root, filesystem)
     if not paths.exists(
@@ -882,19 +1022,107 @@ def is_feature_store_complete(root: StorePath, slug: str, *, filesystem=None) ->
     ):
         return False
 
-    fmt = canonical.resolve_format(root, None, filesystem)
-    index_path = _index_path(root, slug, fmt)
-    if not paths.exists(index_path, filesystem):
+    fmt = canonical.resolve_format(root, tabular_format, filesystem)
+    stored = _stored_plan(root, slug, fmt, filesystem)
+    if stored is None:
         # No plan to check against. A store this module wrote always has one, so
         # this is a hand-assembled store and the marker is all there is to go on.
         return True
-    stored = _read_one(index_path, fmt, filesystem)
-    return not unplanned_feature_shards(
-        root, slug, stored, tabular_format=fmt, filesystem=filesystem
-    )
+    planned = {int(i) for i in stored["shard_idx"]}
+    return all(held == planned for held in _shards_on_disk(root, slug, fmt, filesystem).values())
 
 
 # --- reading ------------------------------------------------------------------
+
+
+def list_feature_sets(root: StorePath, *, filesystem=None) -> list[str]:
+    """List the feature sets of a dataset folder, by name.
+
+    A *feature set* is the folder under a dataset folder's ``features/`` that
+    holds one signal's features over windows of one length and step (a
+    *window* is a span of whole calendar days of one person's recording, and
+    a *feature* is one number summarising the signal over it). The command
+    ``python -m riseup.run.windowing`` writes one for each signal and
+    setting, and a raw-sensor command given ``--with-features`` writes one
+    too. Use this function to see the names you can pass, as ``slug``, to
+    ``riseup.preprocessing.read_feature_tables``.
+
+    A name says what the set holds: ``E3600_L7_S1_steps`` holds the features
+    of the column ``steps``, computed from epochs of 3600 seconds (an *epoch*
+    is the fixed slice of time that one row of the ``epochs`` table
+    summarises, here an hour) over windows of 7 days, a new one starting
+    every 1 day.
+
+    It reads the folder's listing and opens no file. Every folder directly in
+    ``features/`` is listed, a feature set still being written, or left
+    unfinished, included: ``read_feature_tables`` warns when it reads one.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``features/``. A cloud location
+        such as ``"gs://bucket/study"`` is accepted when ``filesystem`` is
+        given.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+
+    Returns
+    -------
+    list of str
+        The names of the feature sets, sorted, such as
+        ``["E3600_L7_S1_steps"]``. Empty when the folder has no
+        ``features/``, or nothing in it, and when the folder itself does not
+        exist (see Notes).
+
+    Raises
+    ------
+    ValueError
+        If ``root`` is a cloud location and no ``filesystem`` is given.
+    NotADirectoryError
+        If ``features`` in the folder is a file rather than a folder.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_feature_tables``: read one of the feature
+      sets.
+    - ``riseup.preprocessing.extract_classical_features``: compute one
+      participant's features in memory, without writing a feature set.
+    - ``riseup.preprocessing.list_splits``: list the splits of the same
+      folder.
+
+    Notes
+    -----
+    A dataset folder that does not exist gives an empty list rather than an
+    error, as a folder with no feature set does: check the folder's name when
+    you expected feature sets and get none.
+
+    Examples
+    --------
+    The examples use the study demo, a dataset of 20 invented people
+    wearing a wristband that counts steps and, for all but two of them,
+    records the heart rate, and the feature sets the windowing command
+    computed from it. Make both first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.windowing --data-root riseup-demo-study --signal-column steps,hr_avg --max-gap-days 1 --descriptive-gate observed --hourly-wear-rule steps=flag_or_signal,hr_avg=flag --max-signal-value none --cosinor-transform steps=log1p,hr_avg=raw
+    ```
+
+    >>> from riseup.preprocessing import list_feature_sets
+    >>> list_feature_sets("riseup-demo-study")
+    ['E3600_L7_S1_hr_avg', 'E3600_L7_S1_steps']
+
+    A dataset folder with no feature set gives an empty list:
+
+    >>> list_feature_sets("riseup-demo-longitudinal")
+    []
+    """
+    root = paths.location(root, filesystem)
+    directory = canonical.features_dir(root)
+    if not paths.exists(directory, filesystem):
+        return []
+    return sorted(name for name, is_file in paths.list_dir(directory, filesystem) if not is_file)
 
 
 def read_feature_tables(
@@ -906,56 +1134,190 @@ def read_feature_tables(
     tabular_format: str | None = None,
     filesystem=None,
 ) -> dict[str, pd.DataFrame]:
-    """Read a configuration's feature tables back.
+    """Read a feature set of a dataset folder into pandas DataFrames.
+
+    A *feature set* is the folder under a dataset folder's ``features/`` that
+    holds one signal's features over windows of one length and step (a
+    *window* is a span of whole calendar days of one person's recording, and
+    a *feature* is one number summarising the signal over it). It holds two
+    tables, each with one row per window: the windowed features and the
+    window quality checks, as the command ``python -m riseup.run.windowing``
+    wrote them, or a raw-sensor command given ``--with-features``. This
+    function reads both, or one, with their column types, for every
+    participant or for a few.
+    ``riseup.preprocessing.extract_classical_features`` computes the same
+    rows for one participant without writing them.
+
+    A feature set is named by its folder, and the name says what it holds:
+    ``E3600_L7_S1_steps`` holds the features of the column ``steps``,
+    computed from epochs of 3600 seconds (an *epoch* is the fixed slice of
+    time that one row of the ``epochs`` table summarises, here an hour) over
+    windows of 7 days, a new one starting every 1 day. A feature set computed
+    for one set of a split only (a *split* assigns each participant a role in
+    an analysis; the command's ``--split`` and ``--split-set``) adds the
+    split's name and the set's after two underscores, as in
+    ``E3600_L7_S7_steps__my_split-pretrain_held_out``: the people the split
+    ``my_split`` holds out from pre-training. The
+    settings a feature set was made with are in the ``config.json`` in its
+    folder. ``riseup.preprocessing.list_feature_sets`` lists the feature sets
+    a dataset folder holds.
 
     Parameters
     ----------
-    root : Path or str
-        Dataset root.
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``dataset_description.json`` and
+        ``features/``. A cloud location such as ``"gs://bucket/study"`` is
+        accepted when ``filesystem`` is given.
     slug : str
-        Configuration slug, from :func:`config_slug`.
+        The feature set: its folder's name under ``features/``, such as
+        ``"E3600_L7_S1_steps"``. A name holding anything but letters,
+        digits, ``.``, ``_`` and ``-`` is refused.
     tables : list of str, optional
-        Which tables to read. Defaults to both.
+        The tables to read, from ``"windowed_features"`` (the windowed
+        features) and ``"window_qc"`` (the window quality checks). By
+        default, both.
     participant_ids : list of str, optional
-        Only these participants. With an index, only the shards it names for
-        them are opened -- one shard for one person, which is what makes a
-        per-participant view of a cohort-scale store cheap. Without one, every
-        listed shard is read and filtered, the pre-index posture below.
+        Read only these participants' windows, given as a list of their
+        identifiers, such as ``["demo-005"]`` for one participant. In a
+        feature set a RISE UP command wrote, only the files holding them are
+        opened, so one person's windows are quick to read from a large study.
+        A participant the feature set does not hold gives no rows and no
+        error. By default, every participant.
     tabular_format : str, optional
-        Defaults to the root's declared ``TabularFileFormat``.
+        The file format of the tables: ``"parquet"``, ``"csv"`` or
+        ``"tsv"``. By default, the ``TabularFileFormat`` that the folder's
+        ``dataset_description.json`` declares.
     filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk. Only parquet tables can be read from a
+        remote filesystem.
 
     Returns
     -------
-    dict
-        Table name -> frame, with declared dtypes restored.
+    dict of str to pandas.DataFrame
+        One entry per table read, keyed by its name: ``"windowed_features"``,
+        the windowed features (25 columns, among them the circadian and
+        descriptive measures), and ``"window_qc"``, the window quality checks
+        (the thresholds applied, what was measured and the verdict,
+        ``qc_pass``, 23 columns). A window is named in both by
+        ``participant_id``, ``window_start`` and ``window_end``, so the two
+        join row for row. Every column of the two tables is described on the
+        page *Circadian and descriptive features*. Each frame has the column
+        types RISE UP declares for its table: ``window_start`` and
+        ``window_end`` as ``datetime64[ns]``, identifiers as pandas strings.
+        A table holding none of the participants asked for comes back empty,
+        with its columns.
 
     Raises
     ------
+    ValueError
+        If ``slug`` is not a name a feature set's folder can have; if
+        ``tables`` names a table other than the two; if ``root`` is a cloud
+        location and no ``filesystem`` is given; if the folder's
+        ``dataset_description.json`` is missing or declares no supported
+        ``TabularFileFormat`` and ``tabular_format`` is not given, or
+        ``tabular_format`` is not a supported format; or if the format is CSV
+        or TSV on a remote ``filesystem``.
+    TypeError
+        If ``participant_ids`` or ``tables`` is one name given as text, such
+        as ``"demo-005"``, rather than a list of them. The message shows the
+        list to pass.
     FileNotFoundError
-        If the configuration directory holds no shard for a requested table.
+        If the feature set holds no file of a table asked for, as when no
+        feature set of that name exists.
+
+    Warns
+    -----
+    RuntimeWarning
+        If the feature set is not finished: the command that writes it is
+        still running, or stopped part-way. The participants written so far
+        are returned.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.list_feature_sets``: list the feature sets of a
+      dataset folder.
+    - ``riseup.preprocessing.extract_classical_features``: compute the same
+      tables for one participant, in memory.
+    - ``riseup.preprocessing.read_canonical_tables``: read the canonical
+      tables the features were computed from.
+    - ``riseup.preprocessing.read_frozen_split``: read a split, to choose
+      whose windows to use.
 
     Notes
     -----
-    **The index is the authority on what belongs to the store, not the
-    listing.** A configuration directory can hold shards from a superseded,
-    wider plan -- rebuild a three-shard store over one shard's worth of
-    participants and shards 1 and 2 are still sitting there -- and globbing would
-    fold those orphans back in, returning a cohort nobody asked for. Worse than
-    in ``io/canonical.py``, where the same rule is recorded: ``overwrite=True``
-    replaces ``config.json`` as well, so an orphan's rows were computed under
-    *different thresholds* and nothing in the path says so.
+    A feature set is finished once every batch of participants has been
+    written, and its folder then holds the marker ``_COMPLETE``. One read
+    before that comes with a warning; run the same command again, without
+    ``--overwrite``, to finish it.
 
-    A directory with no index at all is read by listing, which is the posture
-    ``canonical._read_sharded`` takes for a store written before indices existed.
-    Here it is a backstop rather than a path: :func:`write_feature_shard` writes
-    the index before any shard, so every store this module produced has one.
+    Every file holding a requested participant is read into memory; for a
+    large study, ``participant_ids`` and ``tables`` keep the read small.
 
-    Reads **every shard the index names**. At cohort scale that is still a large
-    read and this function does not pretend otherwise -- use
-    ``io/tree.store_sizes`` to price it first, or open the
-    directory with ``pyarrow.dataset`` and push a filter down.
+    Parquet is the format to declare: it keeps every value exactly. A CSV or
+    TSV file holds only text, so its columns are read as their declared
+    types. Identifiers stay text, so ``"007"`` comes back as ``"007"``.
+
+    Examples
+    --------
+    The examples use the study demo, a dataset of 20 invented people
+    wearing a wristband that counts steps and, for all but two of them,
+    records the heart rate, and the feature sets the windowing command
+    computed from it. Make both first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    python -m riseup.run.windowing --data-root riseup-demo-study --signal-column steps,hr_avg --max-gap-days 1 --descriptive-gate observed --hourly-wear-rule steps=flag_or_signal,hr_avg=flag --max-signal-value none --cosinor-transform steps=log1p,hr_avg=raw
+    ```
+
+    The command wrote one feature set for each signal, named after the
+    signal and the windows:
+
+    >>> from riseup.preprocessing import list_feature_sets
+    >>> list_feature_sets("riseup-demo-study")
+    ['E3600_L7_S1_hr_avg', 'E3600_L7_S1_steps']
+
+    The settings a feature set was made with, from its ``config.json``:
+
+    >>> import json
+    >>> from pathlib import Path
+    >>> config = json.loads(Path("riseup-demo-study", "features", "E3600_L7_S1_steps", "config.json").read_text())
+    >>> {name: config[name] for name in ("signal_column", "length", "step_size", "max_gap_days", "cosinor_transform")}
+    {'signal_column': 'steps', 'length': 7, 'step_size': 1, 'max_gap_days': 1, 'cosinor_transform': 'log1p'}
+
+    Both tables of the step counts' feature set, one row per window:
+
+    >>> from riseup.preprocessing import read_feature_tables
+    >>> tables = read_feature_tables("riseup-demo-study", "E3600_L7_S1_steps")
+    >>> {name: frame.shape for name, frame in tables.items()}
+    {'windowed_features': (2420, 25), 'window_qc': (2420, 23)}
+
+    One participant's heart-rate windows, each beside the verdict of its
+    quality checks:
+
+    >>> heart = read_feature_tables("riseup-demo-study", "E3600_L7_S1_hr_avg", participant_ids=["demo-005"])
+    >>> key = ["participant_id", "window_start", "window_end"]
+    >>> windows = heart["windowed_features"].merge(heart["window_qc"][key + ["qc_pass"]], on=key)
+    >>> windows[["window_start", "mean", "cosinor_series_acrophase_h", "IS", "qc_pass"]].head(3).round(2)
+      window_start   mean  cosinor_series_acrophase_h    IS  qc_pass
+    0   2025-01-14  60.95                       16.51  0.82     True
+    1   2025-01-15  60.74                       16.74  0.87     True
+    2   2025-01-16  60.95                       16.60  0.84     True
+    >>> len(windows), int(windows["qc_pass"].sum())
+    (132, 125)
     """
+    # The index, not the listing, is the authority on what belongs to the store:
+    # a configuration directory can hold shards from a superseded, wider plan
+    # (rebuild a three-shard store over one shard's worth of participants and
+    # shards 1 and 2 are still there), and since overwrite=True also replaces
+    # config.json, an orphan's rows may come from other thresholds. A directory
+    # with no index is read by listing, as canonical._read_sharded reads a store
+    # written before indices existed; write_feature_shard writes the index before
+    # any shard, so every store this module produced has one. At cohort scale the
+    # read is large: io/tree.store_sizes prices it, or open the directory with
+    # pyarrow.dataset and push a filter down.
+    canonical.refuse_text_for_list(participant_ids, "participant_ids", of="participant ids")
+    canonical.refuse_text_for_list(tables, "tables", of="table names")
     root = paths.location(root, filesystem)
     fmt = canonical.resolve_format(root, tabular_format, filesystem)
     wanted = list(tables) if tables is not None else list(FEATURE_TABLES)
@@ -963,16 +1325,15 @@ def read_feature_tables(
     # One index per CONFIGURATION, not one per table -- the structural difference
     # from `io/canonical.py`, whose index sits inside each table's own directory.
     # Read once and reused across both tables, since both are sharded by it.
-    index_path = _index_path(root, slug, fmt)
+    index = _stored_plan(root, slug, fmt, filesystem)
     needed: set[int] | None = None
-    if paths.exists(index_path, filesystem):
-        index = _read_one(index_path, fmt, filesystem)
+    if index is not None:
         if participant_ids is not None:
             wanted_ids = {str(p) for p in participant_ids}
             index = index[index["participant_id"].astype(str).isin(wanted_ids)]
         needed = set(index["shard_idx"].astype("int64"))
 
-    out: dict[str, pd.DataFrame] = {}
+    shards: dict[str, list[StorePath]] = {}
     for table in wanted:
         _check_table_name(table)
         directory = feature_table_dir(root, slug, table)
@@ -986,19 +1347,29 @@ def read_feature_tables(
         )
         if not present:
             raise FileNotFoundError(f"no {table} shards at {directory}")
-        names = [
-            name for shard_idx, name in present if needed is None or shard_idx in needed
+        shards[table] = [
+            paths.join(directory, name) for shard_idx, name in present if needed is None or shard_idx in needed
         ]
-        if not names:
+
+    # Said before the shards are read, which can take long, and only of a set that has something to read.
+    if shards and not is_feature_store_complete(root, slug, tabular_format=fmt, filesystem=filesystem):
+        warnings.warn(
+            f"the feature set {slug!r} is not finished, so this read may lack participants: the run that computes it "
+            "is still going, or it stopped before the end. Run the same command again, without --overwrite, to finish "
+            "it.",
+            RuntimeWarning, stacklevel=2,
+        )
+
+    out: dict[str, pd.DataFrame] = {}
+    for table, table_shards in shards.items():
+        if not table_shards:
             # The directory holds shards and the plan names none of them. That is
             # a store to inspect, not a file that is missing -- so an empty,
             # correctly typed frame rather than a FileNotFoundError that would
             # read as "nothing was ever written here".
             out[table] = pd.DataFrame(columns=_COLUMNS[table]).astype(_DTYPES[table])
             continue
-        frames = [
-            _read_one(paths.join(directory, name), fmt, filesystem) for name in names
-        ]
+        frames = [_read_one(path, fmt, filesystem) for path in table_shards]
         frame = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
         if participant_ids is not None:
             keep = frame["participant_id"].astype(str).isin({str(p) for p in participant_ids})
@@ -1013,6 +1384,11 @@ def _read_one(path: StorePath, fmt: str, filesystem=None) -> pd.DataFrame:
     Not ``canonical._read_frame``: that one looks its date columns up by
     *canonical* table name, and a feature table is not one of those. The
     serialization primitive is shared (below); the column vocabulary is not.
+
+    A csv or tsv file holds no types, and pandas would read a column whose every
+    value is written in digits as numbers: ``007`` would come back as ``7``, and a
+    session ``01`` beside a missing one as ``1.0``. So every column declared as
+    text (:data:`_TEXT_COLUMNS`) is read as text, whatever the file holds.
     """
     if fmt == "parquet":
         if filesystem is None:
@@ -1022,7 +1398,7 @@ def _read_one(path: StorePath, fmt: str, filesystem=None) -> pd.DataFrame:
         return pq.read_table(
             str(paths.fs_path(path, filesystem)), filesystem=filesystem
         ).to_pandas()
-    return pd.read_csv(path, sep=canonical.SEPARATORS[fmt])
+    return pd.read_csv(path, sep=canonical.SEPARATORS[fmt], dtype=_TEXT_COLUMNS)
 
 
 def _normalise(frame: pd.DataFrame, table: str) -> pd.DataFrame:
@@ -1062,11 +1438,14 @@ def store_config(
     Keyword-only and exhaustive over :data:`CONFIG_KEYS` on purpose: a caller
     that forgets a threshold gets a ``TypeError`` here rather than a store
     whose sidecar quietly omits the one parameter that changed. ``extra`` is
-    recorded but never compared -- somewhere to put a timezone or a git sha.
+    recorded, and of it only :data:`RESUME_KEYS` are compared, by a run that
+    would add to the set (:func:`resume_differences`).
 
     ``circadian_definitions`` is not a parameter: it is the version of the
-    formulas this code computes (``windowing/features/circadian.CIRCADIAN_DEFINITIONS``),
-    written last so nothing in ``extra`` can claim another.
+    formulas this code computes (``windowing/features/circadian.CIRCADIAN_DEFINITIONS``).
+    Nor is ``riseup_version`` (:data:`VERSION_KEY`): the version of RISE UP
+    computing the set, recorded and never compared or hashed. Both are written
+    last so nothing in ``extra`` can claim another.
     """
     return {
         "epoch_length_s": int(epoch_length_s),
@@ -1089,4 +1468,5 @@ def store_config(
         ),
         **extra,
         "circadian_definitions": CIRCADIAN_DEFINITIONS,
+        VERSION_KEY: __version__,
     }

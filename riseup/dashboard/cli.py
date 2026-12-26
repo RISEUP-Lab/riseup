@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=None,
-        help="Port on loopback. Default: Streamlit's own.",
+        help=f"Port on loopback. Default: the first free port from {FIRST_PORT}.",
     )
     parser.add_argument(
         "--headless",

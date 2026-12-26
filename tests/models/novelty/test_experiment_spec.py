@@ -88,6 +88,8 @@ def test_a_novelty_spec_loads_with_its_fields_recorded_and_nothing_to_refit():
     ({"sequence_max_gap_days": 7}, "whole record"),
     ({"metrics": {"report": ["improvement_over_chance"], "threshold_policy": {"policy": "fixed", "value": 0.5}}},
      "calibrated"),
+    ({"metrics": {"report": [], "threshold_policy": None}}, "no metric asked for"),
+    ({"metrics": {"report": ["hit_rate", "hit_rate"], "threshold_policy": None}}, "a metric is named twice"),
     ({"selection": {"metric": "improvement_over_chance", "level": "participant"}}, "level"),
     ({"direction": {"steps_total": "down"}}, "direction maps"),
     ({"direction": {"cadence": "low"}}, "the day features do not hold"),
@@ -420,6 +422,154 @@ def test_a_per_domain_r_is_checked_against_each_rungs_own_grid():
     raw["rungs"]["median1"]["domains"] = one_domain          # a detector of its own, on the per-domain grid
     with pytest.raises(pipeline.SpecRefused, match=r"rung 'median1' \(alarm grid 'per_person'\): .*sums the top 2"):
         pipeline.load(raw)
+
+
+def test_the_main_detector_is_one_of_the_experiments_and_enters_no_id_when_none_is_named():
+    """The optional ``main_detector`` names a detector by the name the experiment gives it. It is recorded, and in the
+    experiment's id, only when given; a name no detector has, or something that is no name, is refused."""
+    raw = _two_grids()                                          # the detectors season, idiographic and comparator
+    plain, named = pipeline.load(raw), pipeline.load({**raw, "main_detector": "season"})
+    assert "main_detector" not in plain.raw and "main_detector" not in plain.novelty
+    assert named.raw["main_detector"] == named.novelty["main_detector"] == "season"
+    assert {k: v for k, v in named.raw.items() if k != "main_detector"} == plain.raw
+    assert pipeline.experiment_id(_record_of(named)) != pipeline.experiment_id(_record_of(plain))
+    with pytest.raises(ex.ExperimentError, match=r"main_detector names 'median0', which is no detector of this "
+                                                 r"experiment: \['season', 'idiographic', 'comparator'\]"):
+        ex.load_experiment({**raw, "main_detector": "median0"})
+    for wrong in ("", None, ["season"]):
+        with pytest.raises(ex.ExperimentError, match="main_detector is the name of one of the experiment's detectors"):
+            ex.load_experiment({**raw, "main_detector": wrong})
+    with pytest.raises(ex.ExperimentError, match=r"\['main_detector'\] are a novelty experiment's"):
+        ex.load_experiment({**{k: v for k, v in raw.items() if k not in ex.NOVELTY_FIELDS}, "main_detector": "season",
+                            "task": {"task": "trait_supervised", "labelling": "d",
+                                     "classes": {"a": ["a"], "b": ["b"]}, "positive_class": "a",
+                                     "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 7, "max_gap_days": 1},
+                                     "split": "s"}})
+
+
+START_GROUPS = {"sex": {"column": "sex_at_birth", "groups": {"female": ["Female"], "male": ["Male"]}},
+                "age": {"column": "year_of_birth", "ages": [45, 65]},
+                "device": {"column": "is_wear_study", "groups": {"provided": [True]}, "others": "own"}}
+
+
+def test_the_start_groups_describe_the_main_detector_and_enter_no_id_when_none_are_named():
+    """The optional ``start_groups`` names participants columns and the groups they make. It is recorded, and in the
+    experiment's id, only when given: groups named after the evaluation set was opened are another experiment's. An
+    experiment naming no main detector has nothing to describe by group, so it is refused; a subset of the rungs that
+    names no main detector drops the groups with it."""
+    raw = {**_two_grids(), "main_detector": "season"}
+    plain, named = pipeline.load(raw), pipeline.load({**raw, "start_groups": START_GROUPS})
+    assert "start_groups" not in plain.raw and "start_groups" not in plain.novelty
+    assert named.raw["start_groups"] == named.novelty["start_groups"] == START_GROUPS
+    assert {k: v for k, v in named.raw.items() if k != "start_groups"} == plain.raw
+    assert pipeline.experiment_id(_record_of(named)) != pipeline.experiment_id(_record_of(plain))
+    with pytest.raises(ex.ExperimentError, match="start_groups describes the main detector's results by group, and this "
+                                                 "experiment names no main_detector"):
+        ex.load_experiment({**_two_grids(), "start_groups": START_GROUPS})
+    subset = pipeline.load({**raw, "start_groups": START_GROUPS}, only_rungs=["median0", "median1", "population"])
+    assert "main_detector" not in subset.raw and "start_groups" not in subset.raw
+
+
+def test_the_control_groups_are_recorded_and_enter_the_id_only_when_named():
+    """The optional ``control_groups`` names characteristics of the controls' care, each with its rule. As
+    ``start_groups``: recorded and in the experiment's id only when given, refused without a main detector, and dropped
+    with it by a subset of the rungs. No round's id holds it."""
+    rules = {"antidepressant": "yes_no", "visit_days": "thirds"}
+    raw = {**_two_grids(), "main_detector": "season"}
+    plain, named = pipeline.load(raw), pipeline.load({**raw, "control_groups": rules})
+    assert "control_groups" not in plain.raw and "control_groups" not in plain.novelty
+    assert named.raw["control_groups"] == named.novelty["control_groups"] == rules
+    assert {k: v for k, v in named.raw.items() if k != "control_groups"} == plain.raw
+    ids = {pipeline.experiment_id(_record_of(spec)) for spec in (
+        plain, named, pipeline.load({**raw, "control_groups": {**rules, "visit_days": "yes_no"}}))}
+    assert len(ids) == 3
+    with pytest.raises(ex.ExperimentError, match="control_groups reads the main detector's controls apart by their care, "
+                                                 "and this experiment names no main_detector"):
+        ex.load_experiment({**_two_grids(), "control_groups": rules})
+    subset = pipeline.load({**raw, "control_groups": rules}, only_rungs=["median0", "median1", "population"])
+    assert "main_detector" not in subset.raw and "control_groups" not in subset.raw
+
+
+@pytest.mark.parametrize("field, message", [
+    ({}, "at least one characteristic"), (None, "at least one characteristic"),
+    (["visit_days"], "at least one characteristic"), ({"visit days": "thirds"}, "at least one characteristic"),
+    ({"visit_days": "halves"}, "read by one of"), ({"visit_days": None}, "read by one of"),
+    ({"visit_days": ["thirds"]}, "read by one of"),
+])
+def test_control_groups_of_another_form_are_refused(field, message):
+    with pytest.raises(ex.ExperimentError, match=message):
+        ex.load_experiment({**_two_grids(), "main_detector": "season", "control_groups": field})
+
+
+def test_the_control_windows_are_recorded_and_enter_the_id_only_when_named():
+    """The optional ``control_windows`` names windows of the controls' lives. As ``control_groups``: recorded and in the
+    experiment's id only when given, refused without a main detector, and dropped with it by a subset of the rungs. The
+    detectors, their rungs and their rounds are the same with it and without."""
+    names = ["new_job", "before_exam"]
+    raw = {**_two_grids(), "main_detector": "season"}
+    plain, named = pipeline.load(raw), pipeline.load({**raw, "control_windows": names})
+    assert "control_windows" not in plain.raw and "control_windows" not in plain.novelty
+    assert named.raw["control_windows"] == named.novelty["control_windows"] == names
+    assert {k: v for k, v in named.raw.items() if k != "control_windows"} == plain.raw and named.rungs == plain.rungs
+    ids = {pipeline.experiment_id(_record_of(spec)) for spec in (
+        plain, named, pipeline.load({**raw, "control_windows": names[:1]}))}
+    assert len(ids) == 3
+    with pytest.raises(ex.ExperimentError, match="control_windows reads the main detector's alarms in windows of its "
+                                                 "controls, and this experiment names no main_detector"):
+        ex.load_experiment({**_two_grids(), "control_windows": names})
+    subset = pipeline.load({**raw, "control_windows": names}, only_rungs=["median0", "median1", "population"])
+    assert "main_detector" not in subset.raw and "control_windows" not in subset.raw
+
+
+@pytest.mark.parametrize("field", [[], None, "new_job", {"new_job": "false_alarms"}, ["new job"], [1], [None],
+                                   ["new_job", "before_exam", "new_job"]])
+def test_control_windows_of_another_form_are_refused(field):
+    with pytest.raises(ex.ExperimentError, match="control_windows is a list of names .* at least one and each once"):
+        ex.load_experiment({**_two_grids(), "main_detector": "season", "control_windows": field})
+
+
+@pytest.mark.parametrize("field, message", [
+    ({}, "at least one grouping"), (None, "at least one grouping"), (["sex"], "at least one grouping"),
+    ({"sex": "sex_at_birth"}, "start_groups is"), ({"sex": {"column": "s"}}, "start_groups is"),
+    ({"sex": {"column": "s", "groups": {"a": [1]}, "ages": [45]}}, "start_groups is"),
+    ({"sex at birth": {"column": "s", "groups": {"a": [1]}}}, "a name of letters"),
+    ({"sex": {"column": "", "groups": {"a": [1]}}}, "column names a participants column"),
+    ({"age": {"column": "y", "ages": []}}, "ages are whole and increasing"),
+    ({"age": {"column": "y", "ages": [65, 45]}}, "ages are whole and increasing"),
+    ({"age": {"column": "y", "ages": [45, 45]}}, "ages are whole and increasing"),
+    ({"age": {"column": "y", "ages": [45.5]}}, "ages are whole and increasing"),
+    ({"sex": {"column": "s", "groups": {}}}, "groups maps each group's name"),
+    ({"sex": {"column": "s", "groups": {"a": []}}}, "groups maps each group's name"),
+    ({"sex": {"column": "s", "groups": {"a": [None]}}}, "groups maps each group's name"),
+    ({"sex": {"column": "s", "groups": {"a": [1]}, "others": "a"}}, "a name of its own"),
+    ({"sex": {"column": "s", "groups": {"a:b": [1]}}}, "a name of its own"),
+    ({"sex": {"column": "s", "groups": {"a": [1], "b": [2, 1]}}}, "a value is named twice"),
+])
+def test_start_groups_of_another_form_are_refused(field, message):
+    with pytest.raises(ex.ExperimentError, match=message):
+        ex.load_experiment({**_two_grids(), "main_detector": "season", "start_groups": field})
+
+
+def test_a_subset_of_the_rungs_keeps_the_main_detector_only_where_it_runs_it_under_the_name_it_gives_it():
+    """Two idiographic detectors on different features are ``idiographic:<first rung>`` each. A subset holding a rung of
+    one alone calls it ``idiographic``, and keeps it as the main detector under that name; a subset of the other names
+    none; a name is checked against the whole spec, whatever the subset."""
+    raw = copy.deepcopy(SPEC)
+    raw["rungs"]["steps"] = {**copy.deepcopy(raw["rungs"]["median"]), "domains": {"activity": ["steps_total"]}}
+    raw["main_detector"] = "idiographic:median"
+    assert pipeline.load(raw).novelty["main_detector"] == "idiographic:median"
+    assert pipeline.load(raw, only_rungs=["median"]).raw["main_detector"] == "idiographic"
+    assert "main_detector" not in pipeline.load(raw, only_rungs=["steps"]).raw
+    with pytest.raises(ex.ExperimentError, match="main_detector names 'idiographic'"):
+        ex.load_experiment({**raw, "main_detector": "idiographic"}, only_rungs=["median"])
+
+
+def test_a_subset_with_some_of_the_main_detectors_rungs_names_no_main_detector():
+    """``season`` is the rungs ``median0`` and ``median2``, and the one that stands for it is chosen between them. A
+    subset with one of the two would draw the conclusion on the rung the subset picked, so it names no main detector."""
+    raw = {**_two_grids(), "main_detector": "season"}
+    assert "main_detector" not in pipeline.load(raw, only_rungs=["median0", "median1", "population"]).raw
+    assert pipeline.load(raw, only_rungs=["median0", "median2", "population"]).raw["main_detector"] == "season"
 
 
 def _record_of(spec) -> dict:

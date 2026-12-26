@@ -1,12 +1,15 @@
-"""Is a RISE UP run writing this dataset right now? From its marker, then from the processes.
+"""Is a RISE UP run writing or reading this dataset right now? From its marker, its readers, then the processes.
 
-The dashboard asks this before it offers to launch anything. Two sources, in
+The dashboard asks this before it offers to launch anything. Three sources, in
 order of how much they can be trusted:
 
 1. **The dataset's run marker** (``io/run_marker``), written by every runner
    while it works. Authoritative for any run started since markers existed,
    from the dashboard or a terminal alike.
-2. **A scan of this machine's processes**, for a run the marker cannot vouch
+2. **The model runs registered as reading the dataset** (``run_marker.reading``),
+   on this machine or another: a run that would write the dataset refuses while
+   one is registered.
+3. **A scan of this machine's processes**, for a run the marker cannot vouch
    for: one started before markers existed, or by an older copy of RISE UP.
    A process counts when its command line runs a RISE UP runner --
    ``python -m riseup.run.<name>`` or ``scripts/**/run_*.py`` -- with a
@@ -46,15 +49,15 @@ _DEFAULT_ROOTS: dict[str, str] = {"aou": "data/AoU"} if datasets.pathway_availab
 
 @dataclasses.dataclass(frozen=True)
 class Run:
-    """A run found writing a dataset.
+    """A run found writing or reading a dataset.
 
     Attributes
     ----------
-    source : {"marker", "process"}
+    source : {"marker", "reader", "process"}
         Which evidence found it.
     state : str
-        For a marker, ``run_marker.LIVE`` / ``STALE`` / ``UNVERIFIABLE``; for a
-        process, ``LIVE``.
+        For a marker or a reader, ``run_marker.LIVE`` / ``STALE`` /
+        ``UNVERIFIABLE``; for a process, ``LIVE``.
     pid : int or None
     host : str or None
     command : str
@@ -157,9 +160,9 @@ def scan_processes(root: paths.StorePath) -> tuple[list[Run], bool]:
 def running_on(
     root: paths.StorePath, *, filesystem: "pyarrow.fs.FileSystem | None" = None
 ) -> Status:
-    """What is running on the dataset at ``root``: its marker, then this machine's processes.
+    """What is running on the dataset at ``root``: its marker, its registered readers, then this machine's processes.
 
-    A process already named by the marker is not reported twice.
+    A process already named by the marker or a reader's registration is not reported twice.
     """
     runs: list[Run] = []
     marker = run_marker.read_marker(root, filesystem)
@@ -167,8 +170,11 @@ def running_on(
         runs.append(Run("marker", run_marker.marker_state(marker), marker.get("pid"),
                         marker.get("host"), str(marker.get("command", "")),
                         marker.get("started_utc")))
+    for _, record in run_marker.read_readers(root, filesystem):
+        runs.append(Run("reader", run_marker.marker_state(record), record.get("pid"), record.get("host"),
+                        str(record.get("command", "")), record.get("started_utc")))
     scanned, looked = scan_processes(root)
-    named = {r.pid for r in runs if r.source == "marker"}
+    named = {r.pid for r in runs if r.source in ("marker", "reader")}
     runs += [r for r in scanned if r.pid not in named]
     return Status(runs=tuple(runs), scanned_processes=looked)
 

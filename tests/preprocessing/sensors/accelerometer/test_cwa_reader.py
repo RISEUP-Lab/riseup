@@ -101,6 +101,28 @@ def at(seconds: float, **fields) -> bytes:
     return block(clock=T0 + pd.Timedelta(whole, unit="s"), offset=round((whole - seconds) * 100), **fields)
 
 
+def recording(path, *, start: pd.Timestamp = T0, minutes: float, rate_code: int = HZ_12_5,
+              per_block: int = 50, seed: int = 0):
+    """Write a whole recording: unpacked three-axis samples in units of 1/4096 g, ``minutes`` long.
+
+    Each block holds ``per_block`` samples and starts on a whole second of its own clock (so
+    ``per_block`` samples must last whole seconds at the rate), every block with the same rate
+    code; the range in ``rate_code`` (``16 >> (code >> 6)`` g) is the file's. The signal is a
+    device at rest, gravity on z, with noise drawn from ``seed``.
+    """
+    rate = float(cwa_reader.rate_hz(rate_code))
+    seconds_per_block = per_block / rate
+    assert seconds_per_block == int(seconds_per_block), "a block must last whole seconds"
+    n_blocks = int(round(minutes * 60 / seconds_per_block))
+    noise = np.random.default_rng(seed).normal(0.0, 0.03, size=(n_blocks, per_block, 3))
+    values = np.round((noise + [0.0, 0.0, 1.0]) * 4096).astype("<i2")
+    blocks = [block(clock=start + pd.Timedelta(i * seconds_per_block, unit="s"), rate_code=rate_code,
+                    fmt=UNPACKED_3, count=per_block, samples=values[i].tobytes(), scale=4)
+              for i in range(n_blocks)]
+    path.write_bytes(header(rate_code=rate_code) + b"".join(blocks))
+    return path
+
+
 # --- the frame ----------------------------------------------------------------
 
 
@@ -460,6 +482,46 @@ def test_the_count_is_of_times_not_above_the_one_just_before_them(tmp_path):
     assert (np.diff(ms(data)) > 0).all()
     assert len(data) == 120 + 1 + 9 + 120
     assert info["ReadErrors"] == 2  # ceil(120 / 100)
+
+
+# --- the span, from two blocks -------------------------------------------------
+
+
+def test_the_span_is_the_first_blocks_start_and_the_last_blocks_end(tmp_path):
+    path = write(tmp_path, [at(0.0), at(1.2), at(2.4)])  # 120 samples at 100 Hz each
+    data = cwa_reader.read_cwa(path)["data"]
+
+    start, end = cwa_reader.read_span(path)
+
+    assert start == data.index[0] == T0
+    assert end == T0 + pd.Timedelta(3.6, unit="s")
+    assert data.index[-1] < end <= data.index[-1] + pd.Timedelta(1, unit="s")
+
+
+def test_the_span_passes_over_blocks_that_cannot_be_read_at_either_end(tmp_path):
+    path = write(tmp_path, [at(0.0, corrupt=True), at(1.2), at(2.4), at(3.6, count=200)])
+
+    assert cwa_reader.read_span(path) == (T0 + pd.Timedelta(1.2, unit="s"), T0 + pd.Timedelta(3.6, unit="s"))
+
+
+def test_the_span_reads_the_ends_whatever_lies_between(tmp_path, monkeypatch):
+    path = recording(tmp_path / "long.cwa", minutes=30, rate_code=HZ_12_5, per_block=50)
+    data = cwa_reader.read_cwa(path)["data"]
+    monkeypatch.setattr(cwa_reader, "_SPAN_CHUNK_BLOCKS", 3)
+
+    start, end = cwa_reader.read_span(path)
+
+    assert start == data.index[0] == T0
+    assert end == T0 + pd.Timedelta(30, unit="min")
+
+
+def test_a_file_with_no_readable_block_has_no_span_and_one_that_is_not_cwa_is_refused(tmp_path):
+    assert cwa_reader.read_span(write(tmp_path, [at(0.0, corrupt=True)])) is None
+    assert cwa_reader.read_span(write(tmp_path, [], name="empty.cwa")) is None
+    not_cwa = tmp_path / "notes.cwa"
+    not_cwa.write_bytes(b"AX" + bytes(2000))
+    with pytest.raises(ValueError, match="not a CWA file"):
+        cwa_reader.read_span(not_cwa)
 
 
 # --- cost ---------------------------------------------------------------------

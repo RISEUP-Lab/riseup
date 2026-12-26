@@ -38,7 +38,7 @@ The sources
     are gated by the same store's ``qc_pass``** (missing where it is False), a
     circadian column named on its own as its family is, so a recipe reading
     its families from two stores gates each family by its own store
-    (``docs/preprocessing/user-guide/methods/rhythmometry.md``). The
+    (``docs/developer/preprocessing/user-guide/methods/rhythmometry.md``). The
     descriptive family has its own gate, applied by the sweep. Columns are named
     ``<signal>__<feature>`` (``steps__IS``), so two stores never collide.
     Circular columns (the acrophase and the onsets, in hours) are passed as
@@ -191,6 +191,7 @@ import numpy as np
 import pandas as pd
 
 from riseup.models import schema as models_schema
+from riseup.models.io import runs
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import budget, canonical, features, paths, tree
 from riseup.preprocessing.tables import participants as participants_table
@@ -223,6 +224,8 @@ __all__ = [
     "assemble",
     "calendar_inputs",
     "check_store",
+    "store_from_other_build",
+    "store_unusable_signal",
     "covariate_columns",
     "demographics_lookup",
     "demographics_reading_target",
@@ -698,6 +701,40 @@ def price_sources(
 # --- the store check ----------------------------------------------------------------
 
 
+def store_unusable_signal(root: paths.StorePath, config: t.Mapping[str, t.Any], *, filesystem=None) -> str | None:
+    """The root's reason when a feature store summarises a signal the root declares unusable, else ``None``.
+
+    ``config`` is the store's ``config.json``; the declaration is the root's
+    (``canonical.dataset_unusable_columns``, its ``epochs`` columns). A model
+    refuses such a store (:func:`check_store`), and the pages that offer feature
+    sets mark it (``experiments.compose.refused_feature_sets``) by this one
+    reading.
+    """
+    unusable = canonical.dataset_unusable_columns(root, filesystem=filesystem).get("epochs", {})
+    signal = config.get("signal_column")
+    return unusable[signal] if signal in unusable else None
+
+
+def store_from_other_build(root: paths.StorePath, config: t.Mapping[str, t.Any], *,
+                           filesystem=None) -> tuple[str, runs.BuildRead] | None:
+    """``(the build a feature store was swept from, the root's build)`` when they differ, else ``None``.
+
+    ``config`` is the store's ``config.json``. Both builds are read finished or
+    not: the store's from ``features.build_read``, the root's as its last
+    recorded build (``runs.read_build``), so a set swept from an earlier build is
+    caught while a later build has not recorded itself as finished, as the
+    sweep's resume catches it. The two differ only when both are known
+    (``canonical.is_other_build``): unknown, a store or a root with no build
+    recorded, is never out of date. A model refuses such a store
+    (:func:`check_store`), since its features may not describe the tables the
+    units come from, and the pages that offer feature sets mark it
+    (``experiments.compose.refused_feature_sets``) by this one reading.
+    """
+    swept_from = features.build_read(config)
+    build = runs.read_build(root, filesystem=filesystem)
+    return (swept_from, build) if canonical.is_other_build(swept_from, build.current) else None
+
+
 def check_store(
     root: paths.StorePath, slug: str, unit: t.Any, *, split: str | None = None,
     assignment_hash: str | None = None, filesystem=None,
@@ -719,16 +756,17 @@ def check_store(
     Returns
     -------
     dict
-        The store's ``config.json``.
+        The store's ``config.json``, less :data:`features.UNHASHED_CONFIG_KEYS`:
+        a learner's id hashes what is returned here.
 
     Raises
     ------
     ValueError
         No such store, an incomplete one, one swept from another build of the
         canonical tables than the root's (``canonical.is_other_build``: either
-        build unknown is accepted), a grid other than the unit's -- naming what
-        the store holds -- or a store of a signal the root declares unusable
-        (``canonical.dataset_unusable_columns``).
+        build unknown is accepted; :func:`store_from_other_build`), a grid other
+        than the unit's -- naming what the store holds -- or a store of a signal
+        the root declares unusable (:func:`store_unusable_signal`).
     """
     from riseup.models.tasks import units as task_units
 
@@ -736,11 +774,11 @@ def check_store(
     if config is not None:
         # The consumer's gate: a store swept over a signal the root declares unusable is not read
         # (the sweep itself does not check, and still sweeps it).
-        unusable = canonical.dataset_unusable_columns(root, filesystem=filesystem).get("epochs", {})
-        signal = config.get("signal_column")
-        if signal in unusable:
+        reason = store_unusable_signal(root, config, filesystem=filesystem)
+        if reason is not None:
+            signal = config.get("signal_column")
             raise ValueError(f"the feature store {slug!r} summarises the signal {signal!r}, and "
-                             + canonical.unusable_message(root, "epochs", signal, unusable[signal]))
+                             + canonical.unusable_message(root, "epochs", signal, reason))
     if config is None:
         held = []
         directory = canonical.features_dir(paths.location(root, filesystem))
@@ -749,13 +787,13 @@ def check_store(
         raise ValueError(f"no feature store {slug!r} under features/; it holds {held}")
     if not features.is_feature_store_complete(root, slug, filesystem=filesystem):
         raise ValueError(f"the feature store {slug!r} is not complete: finish its sweep (python -m riseup.run.windowing)")
-    swept_from = config.get("canonical_build_id")
-    current = canonical.complete_build_id(root, filesystem=filesystem)
-    if canonical.is_other_build(swept_from, current):
+    builds = store_from_other_build(root, config, filesystem=filesystem)
+    if builds is not None:
+        swept_from, build = builds
         raise ValueError(
-            f"the feature store {slug!r} was swept from build {swept_from} of the canonical tables, and the "
-            f"tables have since been rebuilt (build {current}), so its features describe tables no longer on "
-            "the root while the units come from the current ones. Sweep it again from the current tables "
+            f"the feature store {slug!r} was swept from build {swept_from} of the canonical tables, and "
+            f"{build.since()}, so its features may not describe the tables the units come from. Sweep it again "
+            "from the current tables "
             "(python -m riseup.run.windowing, with its settings and --overwrite)")
     wanted = {
         "epoch_length_s": unit.epoch_length_s,
@@ -775,7 +813,7 @@ def check_store(
         raise ValueError(
             f"the feature store {slug!r} was swept on another grid than the task's units ({detail}). "
             "Sweep a store at the unit's settings, or change the task spec's unit")
-    return config
+    return {key: value for key, value in config.items() if key not in features.UNHASHED_CONFIG_KEYS}
 
 
 # --- the sources ------------------------------------------------------------------

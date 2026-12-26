@@ -67,7 +67,9 @@ shared by the raw-sensor adapters and pipelines, kept beside the calendar facts
 because both are properties of the time axis rather than of any one stage.
 """
 
+import math
 from datetime import datetime, timedelta
+from decimal import ROUND_CEILING, Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -97,7 +99,11 @@ __all__ = [
     "validate_timezone",
     "NS_PER_S",
     "to_unix_seconds",
+    "check_naive_times",
     "infer_sampling_rate",
+    "check_max_gap_s",
+    "GAP_TOLERANCE_MARGIN",
+    "shortest_max_gap_s",
     "find_breaks",
     "SESSION_SPAN_COLUMNS",
     "session_spans",
@@ -127,6 +133,58 @@ def to_unix_seconds(time) -> np.ndarray:
         ``(N,)`` float64 seconds since the epoch.
     """
     return np.asarray(time, dtype="datetime64[ns]").astype("int64") / 1e9
+
+
+def check_naive_times(times, *, name: str) -> None:
+    """Refuse times that carry a time zone, before any work is done with them.
+
+    The canonical tables, and the raw signal a pipeline reads, hold local clock
+    times without a zone, and a calendar day is read from them. A zone-aware
+    time would be converted to UTC or compared on another clock without a word,
+    moving samples and epochs to another day, so it is refused instead. The one
+    definition of the rule: every function that takes times and cannot use a
+    zone calls it first.
+
+    Parameters
+    ----------
+    times : pandas.Series, pandas.DatetimeIndex, numpy.ndarray or list
+        The times to check. A ``datetime64`` array or column has no zone by
+        construction; a zone-aware pandas column or index (NumPy-backed or
+        Arrow-backed), an array or list of zone-aware ``Timestamp`` objects,
+        or text with a UTC offset (``"2025-02-03T08:00:00+01:00"``), has one.
+        Only the first value that is not missing is read from an array of
+        objects or of text. Values that are not times pass.
+    name : str
+        What the times are, as the message should name them, such as
+        ``"time"`` or ``"the 'timestamp' column"``.
+
+    Raises
+    ------
+    ValueError
+        If the times carry a time zone. The message names it and says how to
+        drop it.
+    """
+    dtype = getattr(times, "dtype", None)
+    zone = None
+    if isinstance(dtype, pd.DatetimeTZDtype):
+        zone = dtype.tz
+    elif isinstance(dtype, pd.ArrowDtype):
+        zone = getattr(dtype.pyarrow_dtype, "tz", None)
+    elif dtype is None or dtype == object or isinstance(dtype, pd.StringDtype):
+        values = np.asarray(times, dtype=object).ravel()
+        first = next((value for value in values if value is not None and not pd.isna(value)), None)
+        if isinstance(first, str):
+            try:
+                first = pd.Timestamp(first)
+            except (ValueError, TypeError):
+                return
+        zone = getattr(first, "tzinfo", None)
+    if zone is not None:
+        raise ValueError(
+            f"{name}: the times carry a time zone ({zone}), and RISE UP reads local clock times "
+            "without one. Convert them to the local time of the recording and drop the zone first, "
+            "for example with .dt.tz_convert(<zone>).dt.tz_localize(None) on a pandas column"
+        )
 
 
 def infer_sampling_rate(time, *, label: str = "") -> float:
@@ -172,6 +230,155 @@ def infer_sampling_rate(time, *, label: str = "") -> float:
 #: from "no next sample" without ever splitting on jitter.
 BREAK_TOLERANCE_INTERVALS: float = 1.5
 
+#: How far past a gap tolerance given in seconds (``max_gap_s``) an interval may
+#: run and still count as continuous, as a share of the tolerance: a gap is a
+#: break only beyond ``max_gap_s * (1 + GAP_TOLERANCE_MARGIN)``
+#: (:func:`find_breaks`). A device's clock runs a little slow or fast, so the
+#: samples of a block at a nominal 1 Hz (the rate the device was set to record
+#: at) may lie a little more than 1 s apart: the EmbracePlus adapter places each
+#: block on its own measured rate (``datasets/eplus/adapt``), and the slowest
+#: block measured on EmbracePlus recordings ran 0.485 % slow, its intervals
+#: 0.488 % longer than nominal. Without a margin, a tolerance of one nominal
+#: interval (1 s at 1 Hz) would be refused for a session measured a hair under
+#: its nominal rate, or cut such a block at every interval. 0.005 is the
+#: smallest round value above that measured drift. The margin is for the drift
+#: alone: at a rate the device records at, as a command checks it before any
+#: recording is read, a tolerance must reach the plain interval
+#: (:func:`check_max_gap_s` with ``declared=True``), so that none of the margin
+#: is spent on a tolerance set below it. The default tolerance,
+#: :data:`BREAK_TOLERANCE_INTERVALS` intervals at the measured rate, needs none
+#: and takes none, so a build at the default is unchanged by it.
+GAP_TOLERANCE_MARGIN: float = 0.005
+
+
+def _applied_ns(max_gap_s: float) -> float:
+    """A given tolerance as :func:`find_breaks` applies it, in nanoseconds, the unit of the time axis.
+
+    The one expression of the margin (:data:`GAP_TOLERANCE_MARGIN`): what
+    :func:`find_breaks` compares each interval with, and what
+    :func:`shortest_max_gap_s`, and so :func:`check_max_gap_s`, holds against
+    the interval between two samples.
+    """
+    return float(max_gap_s) * (1.0 + GAP_TOLERANCE_MARGIN) * NS_PER_S
+
+
+def _interval_ns(fs: float) -> int:
+    """The longest interval between consecutive samples of an axis placed on ``fs`` Hz, in whole nanoseconds.
+
+    The axis holds whole nanoseconds, so a stream placed on ``fs`` lies
+    ``NS_PER_S / fs`` apart rounded to the nanosecond, at most that rounded
+    up. The quotient is first rounded to a thousandth of a nanosecond, so the
+    noise of floating point division cannot push an axis whose interval is a
+    whole number of nanoseconds up by one.
+    """
+    return math.ceil(round(NS_PER_S / float(fs), 3))
+
+
+def shortest_max_gap_s(fs: float) -> float:
+    """The shortest gap tolerance :func:`check_max_gap_s` accepts at a rate ``fs`` measured from the samples, in seconds.
+
+    One sampling interval, ``1 / fs``, divided by ``1 + GAP_TOLERANCE_MARGIN``:
+    the tolerance with its margin added (:data:`GAP_TOLERANCE_MARGIN`), as
+    :func:`find_breaks` applies it, still reaches the interval between two
+    consecutive samples, so a stream at ``fs`` is cut at none of them. Worked
+    out in nanoseconds, the unit :func:`find_breaks` compares in, and raised by
+    the last bit floating point may have taken off, so that the value returned
+    is itself accepted.
+
+    Examples
+    --------
+    >>> round(shortest_max_gap_s(1.0), 6), round(shortest_max_gap_s(4.0), 6)
+    (0.995025, 0.248756)
+    """
+    interval_ns = _interval_ns(fs)
+    shortest = interval_ns / ((1.0 + GAP_TOLERANCE_MARGIN) * NS_PER_S)
+    while _applied_ns(shortest) < interval_ns:
+        shortest = math.nextafter(shortest, math.inf)
+    return shortest
+
+
+def _rounded_up(value: float) -> str:
+    """``value`` at six significant digits, rounded up, so a refusal never names a value it would refuse."""
+    exact = Decimal(value)
+    shown = exact.quantize(Decimal(1).scaleb(exact.adjusted() - 5), rounding=ROUND_CEILING)
+    return format(shown.normalize(), "f")
+
+
+def check_max_gap_s(max_gap_s: float | None, *, fs: float | None = None, declared: bool = False) -> None:
+    """Refuse a gap tolerance that :func:`find_breaks` cannot apply.
+
+    The one definition of the rule, which :func:`find_breaks` calls first and a
+    step taking the tolerance as a setting calls before its work, with ``fs``
+    once the sampling rate is known. Consecutive samples lie one sampling
+    interval, ``1 / fs``, apart; a tolerance that, as :func:`find_breaks`
+    applies it, falls short of that would make every interval a break, so
+    nothing would be continuous and a pipeline cutting at the breaks would have
+    nothing left to process.
+
+    Two rates, two floors. At a rate measured from the samples (the default),
+    the tolerance is held with its margin (:data:`GAP_TOLERANCE_MARGIN`), as
+    :func:`find_breaks` applies it: at least :func:`shortest_max_gap_s`, so a
+    tolerance of one nominal interval passes at a rate measured a little below
+    the nominal one (1 s at 0.99999 Hz, say). At a rate the device records at
+    (``declared=True``: a command checking every rate the device's adapter lists
+    before any recording is read), it must reach the plain interval, ``1 / fs``:
+    the margin is for the drift of a clock running slow, and a tolerance set
+    below that interval would spend it, so a block a little slow, still within
+    the margin, would be cut at every interval.
+
+    Parameters
+    ----------
+    max_gap_s : float or None
+        The tolerance in seconds. ``None``, :func:`find_breaks`' default of
+        :data:`BREAK_TOLERANCE_INTERVALS` sampling intervals, passes.
+    fs : float, optional
+        The sampling rate in Hz, positive. Without it only the sign of
+        ``max_gap_s`` is checked.
+    declared : bool, default False
+        Whether ``fs`` is a rate the device records at, as its adapter lists
+        it, rather than one measured from the samples' times.
+
+    Raises
+    ------
+    ValueError
+        If ``max_gap_s`` is not positive (``NaN`` included); if ``fs`` is given
+        and ``max_gap_s`` is below :func:`shortest_max_gap_s` of it, or, with
+        ``declared``, below ``1 / fs``. The value the message names as the
+        shortest is rounded up, so it is accepted.
+
+    Examples
+    --------
+    >>> check_max_gap_s(1.0, fs=0.99999)
+    >>> check_max_gap_s(0.99, fs=1.0)
+    Traceback (most recent call last):
+    ...
+    ValueError: max_gap_s must be at least 0.995025 s at 1 Hz, got 0.99: with the 0.5 % added for a device's clock running slow, a shorter tolerance is less than one sampling interval, 1/fs = 1 s, and makes every interval between two samples a hole
+    >>> check_max_gap_s(0.999, fs=1.0, declared=True)
+    Traceback (most recent call last):
+    ...
+    ValueError: max_gap_s must be at least one sampling interval, 1/fs = 1 s at 1 Hz, got 0.999: a shorter tolerance makes every interval between two samples a hole, at that rate or a little below it
+    """
+    if max_gap_s is None:
+        return
+    if not max_gap_s > 0:
+        raise ValueError(f"max_gap_s must be positive when given, got {max_gap_s!r}")
+    if fs is None:
+        return
+    if declared:
+        if max_gap_s < 1.0 / fs:
+            raise ValueError(
+                f"max_gap_s must be at least one sampling interval, 1/fs = "
+                f"{_rounded_up(1.0 / fs)} s at {fs:g} Hz, got {max_gap_s!r}: a shorter tolerance makes every interval "
+                "between two samples a hole, at that rate or a little below it"
+            )
+    elif max_gap_s < shortest_max_gap_s(fs):
+        raise ValueError(
+            f"max_gap_s must be at least {_rounded_up(shortest_max_gap_s(fs))} s at {fs:g} Hz, got {max_gap_s!r}: "
+            f"with the {GAP_TOLERANCE_MARGIN * 100:g} % added for a device's clock running slow, a shorter tolerance "
+            f"is less than one sampling interval, 1/fs = {1.0 / fs:g} s, and makes every interval between two samples "
+            "a hole"
+        )
+
 
 def find_breaks(time, *, fs: float, max_gap_s: float | None = None) -> dict:
     """Where a time axis stops being continuous.
@@ -196,10 +403,14 @@ def find_breaks(time, *, fs: float, max_gap_s: float | None = None) -> dict:
     fs : float
         Sampling rate in Hz. Sets the default tolerance and must be positive.
     max_gap_s : float, optional
-        Longest interval still counted as continuous, in seconds. ``None``
+        Longest interval still counted as continuous, in seconds, applied with
+        :data:`GAP_TOLERANCE_MARGIN` to spare: a break is a gap longer than
+        ``max_gap_s * (1 + GAP_TOLERANCE_MARGIN)``, so a tolerance of one
+        nominal interval holds a block whose clock runs a little slow. ``None``
         (the default) means :data:`BREAK_TOLERANCE_INTERVALS` sampling
-        intervals -- any genuine discontinuity. A larger value bridges short
-        holes.
+        intervals, with no margin -- any genuine discontinuity. A larger value
+        bridges short holes. At least :func:`shortest_max_gap_s` of ``fs``
+        (:func:`check_max_gap_s`, ``fs`` taken as measured).
 
     Returns
     -------
@@ -212,13 +423,17 @@ def find_breaks(time, *, fs: float, max_gap_s: float | None = None) -> dict:
             ``float`` array, each break's duration in seconds, aligned to
             ``index``.
         ``max_gap_s``
-            The tolerance actually applied, resolved from ``fs`` when the
-            caller passed ``None`` -- so a QC record can state it.
+            The tolerance as given, or resolved from ``fs`` when the caller
+            passed ``None`` -- so a quality record states the setting it was made
+            with. A given one is applied with :data:`GAP_TOLERANCE_MARGIN`,
+            a constant of the rule, which the value leaves out.
 
     Raises
     ------
     ValueError
-        If ``fs`` is not positive, or ``max_gap_s`` is given and not positive.
+        If ``fs`` is not positive and finite; if ``max_gap_s`` is given and
+        not positive, or below :func:`shortest_max_gap_s` of ``fs``, where
+        every interval between two samples would be a break.
 
     Notes
     -----
@@ -226,10 +441,9 @@ def find_breaks(time, *, fs: float, max_gap_s: float | None = None) -> dict:
     rather than raising: a stream one deployment barely carried is ordinary,
     and the caller's own coverage rules decide what to do with it.
     """
-    if not fs > 0:
-        raise ValueError(f"fs must be positive, got {fs!r}")
-    if max_gap_s is not None and not max_gap_s > 0:
-        raise ValueError(f"max_gap_s must be positive when given, got {max_gap_s!r}")
+    if not (fs > 0 and np.isfinite(fs)):
+        raise ValueError(f"fs must be positive and finite, got {fs!r}")
+    check_max_gap_s(max_gap_s, fs=fs)
 
     tolerance_s = BREAK_TOLERANCE_INTERVALS / float(fs) if max_gap_s is None else float(max_gap_s)
     stamps = np.asarray(time, dtype="datetime64[ns]").astype("int64")
@@ -239,8 +453,16 @@ def find_breaks(time, *, fs: float, max_gap_s: float | None = None) -> dict:
             "gap_s": np.zeros(0, dtype=float),
             "max_gap_s": tolerance_s,
         }
-    gaps_s = np.diff(stamps) / NS_PER_S
-    index = np.flatnonzero(gaps_s > tolerance_s)
+    gaps_ns = np.diff(stamps)
+    gaps_s = gaps_ns / NS_PER_S
+    if max_gap_s is None:
+        # The default, already 1.5 intervals at the measured rate, takes no margin, so a build at the default is
+        # unchanged by it.
+        index = np.flatnonzero(gaps_s > tolerance_s)
+    else:
+        # A given tolerance takes the margin (_applied_ns, the expression check_max_gap_s holds it to), compared in
+        # the axis's own unit.
+        index = np.flatnonzero(gaps_ns > _applied_ns(tolerance_s))
     return {
         "index": index.astype(int),
         "gap_s": gaps_s[index].astype(float),
@@ -258,9 +480,10 @@ def session_spans(epochs: pd.DataFrame, epoch_length_s: int) -> pd.DataFrame:
     The one definition of **where a participant's epoch recording starts and
     stops**, for the rules that treat an edge of the recording specially: the
     ``daily`` table drops a partial day at an edge
-    (``tables/daily.session_edge_days``), and a night whose detection window
-    runs past an edge is flagged ``TRUNCATED_DAY_WINDOW``
-    (``sensors/accelerometer/sleep_episodes``).
+    (``tables/daily.session_edge_days``), and a night's valid hours are counted
+    within the edges, its sleep flagged when it runs up to one
+    (``TOO_FEW_VALID_HOURS`` and ``SLEEP_AT_RECORDING_EDGE``,
+    ``sensors/accelerometer/sleep_episodes``).
 
     An edge is where a **session** stops, not only where the participant's
     whole recording does. A deployment weeks before the next one ends
@@ -339,6 +562,48 @@ def session_spans(epochs: pd.DataFrame, epoch_length_s: int) -> pd.DataFrame:
     per_session["span_last"] = per_session.groupby(run)["last"].transform("max")
     per_session[session] = per_session[session].astype("string")
     return per_session[SESSION_SPAN_COLUMNS].reset_index(drop=True)
+
+
+#: :func:`overlapping_spans`' columns besides the group's.
+OVERLAP_COLUMNS: list[str] = ["earlier", "later"]
+
+
+def overlapping_spans(spans: pd.DataFrame, *, group: str, start: str, end: str) -> pd.DataFrame:
+    """The spans of one group that overlap in time, by any amount, in pairs. **Pure.**
+
+    Two spans overlap when one starts before the other ends; spans that only
+    touch (one ends as the next begins) do not. A span missing either time is
+    left out. The rule of the EmbracePlus pathway's recordings
+    (``datasets/eplus/sessions.overlapping_sessions``), stated here without its
+    frame, for any adapter's sessions.
+
+    Parameters
+    ----------
+    spans : pandas.DataFrame
+        One row per span: ``group`` (the participant, say), and its ``start``
+        and ``end`` times, comparable within a group.
+    group, start, end : str
+        The columns.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``group`` and :data:`OVERLAP_COLUMNS`, one row per span that starts
+        before an earlier-starting span of its group has ended: ``later`` its
+        index label in ``spans``, ``earlier`` the label of the span it starts
+        inside (of those started before it, the one ending last). Ordered by
+        group and start; empty when nothing overlaps.
+    """
+    ordered = spans.dropna(subset=[start, end]).sort_values([group, start, end], kind="stable")
+    pairs = []
+    for key, members in ordered.groupby(group, sort=False):
+        latest = None  # (label, end) of the span ending last so far
+        for label, began, ended in zip(members.index, members[start], members[end]):
+            if latest is not None and began < latest[1]:
+                pairs.append((key, latest[0], label))
+            if latest is None or ended > latest[1]:
+                latest = (label, ended)
+    return pd.DataFrame(pairs, columns=[group, *OVERLAP_COLUMNS])
 
 
 def day_length_hours(date, timezone: str) -> float:

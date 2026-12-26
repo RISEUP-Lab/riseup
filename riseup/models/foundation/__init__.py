@@ -19,6 +19,10 @@ The modules, top-down:
   rule for a window that cannot be embedded.
 - :mod:`.chronos2`, :mod:`.moment`, :mod:`.mantis` -- one adapter per model
   family, each stating how it feeds a missing slot and how it pools.
+- :mod:`.chronos3` -- Chronos-3, read as Chronos-2 is (its subclass); in the
+  catalogue as ``chronos3_small`` and ``chronos3_tiny``.
+- :mod:`.timesfm` -- TimesFM 2.5 through ``transformers``, gaps filled by its
+  makers' rule; in the catalogue as ``timesfm_2p5``.
 - :mod:`.pat` -- the Pretrained Actigraphy Transformer, ported from Keras
   (:mod:`.pat_network` is its PyTorch network); in the catalogue as
   ``pat_small``, ``pat_medium`` and ``pat_large``.

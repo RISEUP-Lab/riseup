@@ -40,7 +40,7 @@ def test_an_unpermitted_licence_is_refused_at_registration(monkeypatch):
     bad = catalogue.Weights(repo_id="x/y", revision="a" * 40, licence="CC-BY-NC-4.0",
                             code_licence="Apache-2.0", size_bytes=1)
     with pytest.raises(ValueError, match="not permitted"):
-        catalogue._register("nc", builder="m:a", summary="s", requires=(), params=(), weights=bad, notes="",
+        catalogue._register("nc", builder="m:a", summary="s", requires=(), libraries=(), params=(), weights=bad, notes="",
                             card=_fake.CARD)
     assert "nc" not in catalogue.CARDS and "nc" not in catalogue.WEIGHTS
 
@@ -48,10 +48,10 @@ def test_an_unpermitted_licence_is_refused_at_registration(monkeypatch):
 def test_a_card_is_required_at_registration():
     weights = catalogue.Weights(repo_id="x/y", revision="a" * 40, licence="MIT", code_licence="MIT", size_bytes=1)
     with pytest.raises(TypeError, match="card"):
-        catalogue._register("nocard", builder="m:a", summary="s", requires=(), params=(), weights=weights,
+        catalogue._register("nocard", builder="m:a", summary="s", requires=(), libraries=(), params=(), weights=weights,
                             notes="")
     with pytest.raises(TypeError, match="catalogue.Card"):
-        catalogue._register("nocard", builder="m:a", summary="s", requires=(), params=(), weights=weights,
+        catalogue._register("nocard", builder="m:a", summary="s", requires=(), libraries=(), params=(), weights=weights,
                             notes="", card={"name": "x"})
     assert "nocard" not in catalogue.EMBEDDERS.keys()
 
@@ -100,6 +100,29 @@ def test_every_embedder_needs_torch_and_its_own_package():
         assert "torch" in requires and len(requires) == 2, key
 
 
+def test_every_embedder_declares_the_distributions_computing_its_numbers():
+    """By distribution name, its own package's among them (the import name ``requires`` gives, mapped by the
+    installed metadata where installed), with ``huggingface-hub``, which finds its checkpoint; torch is every run's
+    already (``runs.RECORDED_PACKAGES``)."""
+    import importlib.metadata
+    import re
+
+    from riseup.models.io import runs
+
+    distributions = importlib.metadata.packages_distributions()
+    assert set(catalogue.LIBRARIES) == set(catalogue.EMBEDDERS.keys())
+    for key in catalogue.EMBEDDERS.keys():
+        libraries = catalogue.libraries_for(key)
+        assert libraries and "huggingface-hub" in libraries, key
+        assert not set(libraries) & set(runs.RECORDED_PACKAGES), key
+        assert all(re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name) for name in libraries), (key, libraries)
+        (own,) = [name for name in catalogue.EMBEDDERS.get(key).requires if name != "torch"]
+        if own in distributions:  # installed: its distribution is declared
+            names = {re.sub(r"[-_.]+", "-", d).lower() for d in distributions[own]}
+            assert names & set(libraries), (key, own, distributions[own])
+    assert catalogue.libraries_for("chronos2") == ("chronos-forecasting", "transformers", "huggingface-hub")
+
+
 def test_a_cohort_that_permits_only_other_licences_sees_a_licence_reason():
     matrix = registry.capability(catalogue.EMBEDDERS, permit_licences=("BSD-3-Clause",))
     assert set(matrix.values()) == {"licence"}
@@ -133,20 +156,34 @@ def test_the_builder_class_answers_to_its_key():
 
 
 #: How each model reads a window's channels, from its paper (the adapter modules' docstrings).
-CHANNELS_TOGETHER = {"chronos2": True, "moment_small": False, "moment_base": False, "moment_large": False,
-                     "mantis_v2": False, "pat_small": False, "pat_medium": False, "pat_large": False}
+CHANNELS_TOGETHER = {"chronos2": True, "chronos3_small": True, "chronos3_tiny": True, "moment_small": False,
+                     "moment_base": False, "moment_large": False, "mantis_v2": False, "pat_small": False,
+                     "pat_medium": False, "pat_large": False, "timesfm_2p5": False}
 
 #: Whether each model standardises a series by its own mean and spread, from its installed code (the line each adapter
-#: cites): Chronos-2's instance norm and MOMENT's RevIN do; MantisV2 also reads each patch's raw level and spread; PAT
-#: reads its input as given, standardised beforehand across people (its authors' code; ``FITTED_INPUTS`` below).
-RESCALES_INPUT = {"chronos2": True, "moment_small": True, "moment_base": True, "moment_large": True,
-                  "mantis_v2": False, "pat_small": False, "pat_medium": False, "pat_large": False}
+#: cites): Chronos-2's instance norm, MOMENT's RevIN and TimesFM's running RevIN do; MantisV2 also reads each patch's
+#: raw level and spread, and Chronos-3 each series' (its frame token); PAT reads its input as given, standardised
+#: beforehand across people (its authors' code; ``FITTED_INPUTS`` below).
+RESCALES_INPUT = {"chronos2": True, "chronos3_small": False, "chronos3_tiny": False, "moment_small": True,
+                  "moment_base": True, "moment_large": True, "mantis_v2": False, "pat_small": False,
+                  "pat_medium": False, "pat_large": False, "timesfm_2p5": True}
+
+#: How each model that rescales its input does it, from the same lines: Chronos-2's instance norm and MOMENT's RevIN
+#: over each series' observed values; TimesFM's running RevIN patch by patch, over the values up to each patch
+#: (``_update_running_stats``). ``None`` for every model that does not rescale.
+RESCALES_BY = {key: ("series" if key == "chronos2" or key.startswith("moment_") else
+                     "running" if key == "timesfm_2p5" else None) for key in RESCALES_INPUT}
+
+#: What each adapter that fills gaps does at a window's edges, from its fill function: MantisV2's ``fill_linear`` holds
+#: both ends flat; TimesFM's ``fill_as_the_makers_do`` leaves the stretch before the first observed value out, as
+#: padding, and holds the end flat. ``None`` for every model told where values are missing.
+GAP_EDGES = {key: {"mantis_v2": "held", "timesfm_2p5": "start_left_out"}.get(key) for key in RESCALES_INPUT}
 
 #: What each model declares about its input beyond reading a window: (the input step fitted on people, the measures it
 #: may read, the values a day it reads), ``None`` for none or any. PAT, from its paper and its authors' code
 #: (``pat.py``): each minute z-scored across people, movement only, one value a minute; every other model, none.
-DECLARED_INPUT = {key: (None, None, None) for key in ("chronos2", "moment_small", "moment_base", "moment_large",
-                                                      "mantis_v2")}
+DECLARED_INPUT = {key: (None, None, None) for key in ("chronos2", "chronos3_small", "chronos3_tiny", "moment_small",
+                                                      "moment_base", "moment_large", "mantis_v2", "timesfm_2p5")}
 DECLARED_INPUT.update({key: ("per_position_zscore", ["enmo", "mad", "steps"], 1440)
                        for key in ("pat_small", "pat_medium", "pat_large")})
 
@@ -154,6 +191,8 @@ DECLARED_INPUT.update({key: ("per_position_zscore", ["enmo", "mad", "steps"], 14
 #: How each model reads a window, from its paper and its adapter module: (gaps, channels, longest, resampled to).
 READING = {
     "chronos2": ("told", "together", 8192, None),
+    "chronos3_small": ("told", "together", 32768, None),
+    "chronos3_tiny": ("told", "together", 32768, None),
     "moment_small": ("told", "one_at_a_time", 512, None),
     "moment_base": ("told", "one_at_a_time", 512, None),
     "moment_large": ("told", "one_at_a_time", 512, None),
@@ -161,6 +200,7 @@ READING = {
     "pat_small": ("told", "one_at_a_time", 10080, None),
     "pat_medium": ("told", "one_at_a_time", 10080, None),
     "pat_large": ("told", "one_at_a_time", 10080, None),
+    "timesfm_2p5": ("filled", "one_at_a_time", 16384, None),
 }
 
 
@@ -181,12 +221,15 @@ def test_every_embedder_class_declares_its_reading():
         assert isinstance(found.WIDTH, int) and found.WIDTH > 0, key
         assert found.CHANNELS_TOGETHER is CHANNELS_TOGETHER[key], key
         assert found.RESCALES_INPUT is RESCALES_INPUT[key] is base.facts(key)["rescales"], key
+        assert found.RESCALES_BY == RESCALES_BY[key] == base.facts(key)["rescales_by"], key
+        assert found.GAP_EDGES == GAP_EDGES[key] == base.facts(key)["gap_edges"], key
         for length in (found.MAX_SERIES_LENGTH, found.RESAMPLES_TO):
             assert length is None or (isinstance(length, int) and length > 0), key
         assert (found.RESAMPLES_TO is None) == (found.RESAMPLE_METHOD is None), key
         facts = base.facts(key)
-        assert set(facts) == {"width", "max_series_length", "resamples_to", "gaps", "channels", "rescales",
-                              "fitted_input", "reads", "epochs_per_day"}, key
+        assert set(facts) == {"width", "max_series_length", "resamples_to", "shifts_by", "gaps", "gap_edges",
+                              "channels", "rescales", "rescales_by", "fitted_input", "reads", "epochs_per_day",
+                              "whole_blocks"}, key
         declared = (found.FITTED_INPUT, None if found.READS is None else list(found.READS), found.EPOCHS_PER_DAY)
         assert declared == DECLARED_INPUT[key] == (facts["fitted_input"], facts["reads"], facts["epochs_per_day"]), key
         assert facts["gaps"] in base.GAPS and facts["channels"] in base.CHANNELS, key
@@ -232,3 +275,15 @@ def test_moment_s_install_by_hand_is_the_development_environment_s_pin_and_no_ex
     assert pyproject["dependency-groups"]["foundation-git"] == ["momentfm"]
     for extra, requirements in pyproject["project"]["optional-dependencies"].items():
         assert not any(r.startswith("momentfm") for r in requirements), extra
+
+
+def test_pats_card_follows_its_paper_on_the_wrist_devices_value_and_credits_the_unit_to_nhanes():
+    """The paper says the wrist device's three directions were summed into one value a minute and names no unit; the
+    MIMS unit is NHANES's documentation's, and the card says so."""
+    for key in ("pat_small", "pat_medium", "pat_large"):
+        card = catalogue.card_for(key)
+        assert "movement units" not in card.trained_on and "movement units" not in card.worth_knowing, key
+        assert "three directions summed into one value a minute" in card.trained_on, key
+        assert "The makers' paper gives that value no unit" in card.trained_on, key
+        assert "NHANES's documentation gives it in Monitor-Independent Movement Summary (MIMS) units" in (
+            card.trained_on), key

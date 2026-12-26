@@ -85,15 +85,15 @@ def add_sampling_arguments(parser: argparse.ArgumentParser | argparse._ArgumentG
     from riseup.analysis import clustering
 
     parser.add_argument("--sampling", required=True, choices=list(clustering.SAMPLINGS),
-                        help="How the label file's people were chosen: by category (case-control: no AMI or ARI; "
-                             "each category's distribution over the clusters and its odds ratios), drawn from the "
-                             "population (AMI and ARI on everyone read), or those a column of the clustering's split "
-                             "marks (AMI and ARI on them).")
+                        help="How the label file's people were chosen. case-control: by their category. population: "
+                             "drawn from the population the question is about. column: only the people a column of the "
+                             "clustering's split marks were drawn from it.")
     parser.add_argument("--sampling-column", default=None, metavar="COLUMN",
-                        help="With --sampling column: the column of the clustering's split file that marks them.")
+                        help="With --sampling column: the column of the clustering's split file that marks the people "
+                             "drawn from the population.")
     parser.add_argument("--sampling-value", action="append", default=None, metavar="VALUE",
-                        help="With --sampling column: a value of that column marking a person; repeat it for each "
-                             "value. Read as the column's type.")
+                        help="With --sampling column: a value of that column marking a person; give it once for each "
+                             "value.")
 
 
 def parse_sampling(sampling: str, column: str | None = None,
@@ -183,15 +183,14 @@ def _value_of(text: str, column: pd.Series) -> t.Any:
     return value.item() if hasattr(value, "item") else value
 
 
-def _resolve_sampling(answer: t.Any, *, split: str | None, root, filesystem,
-                      byte_budget) -> tuple[t.Any, pd.DataFrame | None]:
+def _resolve_sampling(answer: t.Any, *, split: str | None, root, filesystem, byte_budget,
+                      force_full_read: bool) -> tuple[t.Any, pd.DataFrame | None]:
     """The answer with its column form's values read as the split column's type, and the split file it read
     (``None`` for the other answers, which read none).
 
-    The split file is held to ``byte_budget`` whatever ``--force-full-read`` says, as every read of a split is
-    (``split_files.read_frozen_split``: one row per person, so a file over the budget is not a split file), the
-    planner's own read of the same split among them; force lifts the budget on the sources the clustering is
-    planned from (``readers.clusters``)."""
+    The split file is priced as every read of a split is (``split_files.read_frozen_split``): held to
+    ``byte_budget``, which ``force_full_read`` lifts, as on the sources the clustering is planned from
+    (``readers.clusters``)."""
     from riseup.models import schema
     from riseup.preprocessing.outcomes import split_files
 
@@ -200,7 +199,8 @@ def _resolve_sampling(answer: t.Any, *, split: str | None, root, filesystem,
     if split is None:
         raise ComparisonRefused("--sampling column reads a column of the clustering's split, and this clustering was "
                                 "run with no split (split: null): answer case-control or population")
-    frame = split_files.read_frozen_split(root, split, filesystem=filesystem, byte_budget=byte_budget).frame
+    frame = split_files.read_frozen_split(root, split, filesystem=filesystem, byte_budget=byte_budget,
+                                          force_full_read=force_full_read).frame
     column = answer["column"]
     if column == schema.CV_GROUP_KEY or column not in frame.columns:
         held = sorted(c for c in frame.columns if c != schema.CV_GROUP_KEY)
@@ -287,13 +287,11 @@ class ClusterComparisonPlan:
 
 
 def _evaluate_alpha() -> float:
-    """The central interval every experiment's results were read at: ``analysis.experiment.evaluate``'s ``alpha``,
-    which the experiment pipeline leaves at its default (so the comparison reads at the experiment's own)."""
-    import inspect
-
+    """The central interval every experiment's results were read at (``analysis.experiment.ALPHA``, which the
+    experiment pipeline leaves ``evaluate`` at), so the comparison reads at the experiment's own."""
     from riseup.analysis import experiment as evaluation
 
-    return float(inspect.signature(evaluation.evaluate).parameters["alpha"].default)
+    return float(evaluation.ALPHA)
 
 
 def _price(root, record: t.Mapping[str, t.Any], labelling: str, *, filesystem, byte_budget: int | None,
@@ -418,7 +416,8 @@ def plan_cluster_comparison(
     except (ValueError, support.NotSupported) as error:
         raise ComparisonRefused(f"experiment {analysis_id} cannot be read again on this root: {error}") from error
     representative, split_frame = _resolve_sampling(answer, split=task_spec.get("split"), root=root,
-                                                    filesystem=filesystem, byte_budget=byte_budget)
+                                                    filesystem=filesystem, byte_budget=byte_budget,
+                                                    force_full_read=force_full_read)
     states = pipeline.grouping_frame(root, labelling, found.units, level=found.level, filesystem=filesystem,
                                      byte_budget=byte_budget, force_full_read=force_full_read)
     holding = read.rows.loc[read.rows[preprocessing_schema.LABEL_STATE_COLUMN].notna().to_numpy(dtype=bool)]

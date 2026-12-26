@@ -22,7 +22,17 @@ it is for, what it reads, how it decides, where it came from. What is kept:
   record** (``learner-*/kept/weights-<h16>.json``, beside the pointers), which
   also claims the rounds it keeps: weights a pointer or another weights record
   claims are never deleted by a pool cutting back, so what one experiment kept
-  survives another.
+  survives another;
+- an experiment run with ``--keep-scoring-models``
+  (``models.experiment.ExperimentOptions.keep_scoring_models``) also keeps
+  each **scoring model**: the model of each round whose predictions it scores
+  on people held out from it. Under ``nested_cv`` that is each outer round's
+  refit; under ``single_split`` a rung's scoring model is its deployable model
+  already, and a permutation control's is its refit (its chosen select round
+  when ``refit`` is false). A scoring round holds ``model/`` and no
+  ``kept.json``: it is no deployable model, so no kept reference resolves to
+  it, and it is found through the experiment's record and :func:`holds_model`.
+  Its **scoring record** claims it (below).
 
 What this module writes beside the weights:
 
@@ -63,6 +73,17 @@ the pointer ``learner-*/kept/<analysis_id>.json``
 the weights record ``learner-*/kept/weights-<h16>.json``
     The settings a ``top_k`` or ``all`` keeping holds, ranked, every scored
     trial's score, and the tie at its edge (:class:`SelectKeeper`).
+the scoring record ``learner-*/kept/scoring-<h16>.json``
+    ``{"rounds": [<round id>, ...], "analysis_id"}``: the rounds under the
+    learner an experiment keeps as scoring models, sorted, *h16* the hash of
+    that list (:func:`write_scoring_records`). Written when the experiment's
+    rounds are fitted, with ``analysis_id`` ``null`` (the id does not exist
+    yet), and written again with it once the experiment is recorded, or found
+    recorded already (:func:`record_scoring`). Its rounds are claimed as a
+    pointer's are, so a pool cutting back never deletes a scoring model (under
+    ``single_split`` with ``refit`` false a control's scoring round is a select
+    round, which a pool could reach). One list of rounds is one record: a
+    second experiment keeping the same rounds writes its own id into it.
 
 A **kept reference** names a kept model: ``"<analysis_id>/<rung>"``,
 resolved on the root holding the model, or a path to a round directory holding
@@ -95,6 +116,8 @@ __all__ = [
     "OPTIONAL_KEPT_FIELDS",
     "RULE_IN_POINTER",
     "RULE_SOURCE",
+    "SCORING_RECORD",
+    "SCORING_RECORD_FIELDS",
     "WEIGHTS_SHA256",
     "KeepPlan",
     "KeptModel",
@@ -111,10 +134,14 @@ __all__ = [
     "parse_reference",
     "pointer_path",
     "read_kept",
+    "read_scoring_record",
     "record_experiment",
+    "record_scoring",
     "resolve",
+    "scoring_record_path",
     "weights_record_path",
     "write_kept",
+    "write_scoring_records",
 ]
 
 #: A rung's ``keep_weights``: the deployable model only; or the *k* best settings' select-round
@@ -140,6 +167,10 @@ WEIGHTS_SHA256: str = "weights_sha256"
 KEPT_ID_PATTERN = re.compile(r"^kept-[0-9a-f]{16}$")
 #: A weights record's name under ``learner-*/kept/`` (a pointer is ``ex-<h16>.json``).
 WEIGHTS_RECORD = re.compile(r"^weights-[0-9a-f]{16}\.json$")
+#: A scoring record's name under ``learner-*/kept/`` (:func:`write_scoring_records`).
+SCORING_RECORD = re.compile(r"^scoring-[0-9a-f]{16}\.json$")
+#: A scoring record's fields, exactly.
+SCORING_RECORD_FIELDS: tuple[str, ...] = ("rounds", "analysis_id")
 _POINTER = re.compile(r"^ex-[0-9a-f]{16}\.json$")
 _REFERENCE = re.compile(
     r"^(?P<analysis_id>ex-[0-9a-f]{16})/(?P<rung>[A-Za-z0-9._-]+?)"
@@ -260,7 +291,7 @@ def _check_cluster_rule(rule: t.Mapping[str, t.Any]) -> None:
 ALARM_RULE: str = "alarm_policy"
 
 #: The keys of :data:`ALARM_RULE`'s rule, exactly (the later experiments' rules beside them, ``EXPERIMENT_RULES``).
-ALARM_RULE_FIELDS: tuple[str, ...] = ("rule", "policy", "top_m", "threshold", "refractory_days", "budget",
+ALARM_RULE_FIELDS: tuple[str, ...] = ("rule", "policy", "top_m", "threshold", "quiet_period_days", "budget",
                                       "calibrated_on", "population")
 
 
@@ -270,10 +301,11 @@ def _check_alarm_rule(rule: t.Mapping[str, t.Any]) -> None:
     keys = set(rule) - {EXPERIMENT_RULES}
     if keys != set(ALARM_RULE_FIELDS):
         raise KeptRefused(f"a kept novelty detector's decision_rule holds exactly {list(ALARM_RULE_FIELDS)}, got "
-                          f"{sorted(keys)}")
+                          f"{sorted(keys)}. A {runs.KEPT_NAME} written under earlier names is not read: delete it from "
+                          "its round's folder and run its experiment again with --rescore, which writes it anew")
     if not isinstance(rule["policy"], t.Mapping) or not isinstance(rule["policy"].get("policy"), str):
         raise KeptRefused(f"a kept novelty detector's policy is {{\"policy\": <name>, ...}}, got {rule['policy']!r}")
-    for name in ("top_m", "refractory_days"):
+    for name in ("top_m", "quiet_period_days"):
         value = rule[name]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise KeptRefused(f"a kept novelty detector's {name} is a whole number of at least 1, got {value!r}")
@@ -386,6 +418,9 @@ def record_experiment(plan: t.Any, outcome: t.Any, analysis_id: str) -> None:
     levels do: a setting's library defaults, filled in by ``fit.resolve_params``,
     move a round and not the id.
 
+    The experiment's scoring records are written again with its id
+    (:func:`record_scoring`).
+
     Parameters
     ----------
     plan : models.experiment.ExperimentPlan
@@ -421,6 +456,7 @@ def record_experiment(plan: t.Any, outcome: t.Any, analysis_id: str) -> None:
     for path in _pointer_paths(plan.root, analysis_id, plan.filesystem):
         if str(path) not in written:
             paths.remove_file(path, plan.filesystem)
+    record_scoring(plan, outcome, analysis_id)
 
 
 #: Where ``kept.json``'s ``decision_rule`` holds the rules of the later experiments keeping the round under
@@ -509,9 +545,9 @@ def _refuse_bucket(where: t.Any, target_root: t.Any) -> None:
     """A model kept on a ``gs://`` root is applied on that root only, refused before it is touched."""
     if _is_bucket(where) and not _same_root(where, target_root):
         raise KeptRefused(
-            f"the kept model is on {where}, a gs:// root: a model kept on a gs:// root is applied on that root only, "
-            "and applying it elsewhere waits until the data's terms allow trained weights to leave governed storage. "
-            "Nothing was read")
+            f"the kept model is on {where}, in cloud storage: a model kept there is applied to that dataset folder "
+            "only, and applying it elsewhere waits until the data's terms allow trained weights to leave governed "
+            "storage. Nothing was read")
 
 
 def _round_of_directory(directory: str) -> tuple[str, str]:
@@ -528,8 +564,8 @@ def _round_of_directory(directory: str) -> tuple[str, str]:
     parts = text.split("/")
     if len(parts) < 5 or parts[-5] != runs.RUNS_DIRNAME:
         raise KeptRefused(f"no kept model at {text}: it is not a round directory of a run tree "
-                          "(<root>/runs/task-*/learner-*/setting-*/round-*); name a kept model by <analysis_id>/<rung>, "
-                          "or by its round's directory")
+                          "(<dataset folder>/runs/task-*/learner-*/setting-*/round-*); name a kept model by "
+                          "<analysis_id>/<rung>, or by its round's directory")
     round_id = "/".join(parts[-4:])
     try:
         runs.split_round_id(round_id)
@@ -622,8 +658,8 @@ def resolve(reference: t.Any, *, kept_root: t.Any = None, target_root: t.Any = N
         pointed = _pointers(root, analysis_id, root_fs)
         if not pointed:
             raise KeptRefused(f"no experiment {analysis_id} keeps a model under {root}/runs/ (no "
-                              f"learner-*/kept/{analysis_id}.json): check the analysis id, or name the root that "
-                              "holds it (--kept-root)")
+                              f"learner-*/kept/{analysis_id}.json): check the analysis id, or name the dataset folder "
+                              "that holds it (--kept-root)")
         if rung not in pointed:
             raise KeptRefused(f"experiment {analysis_id} keeps no model for rung {rung!r}; it keeps a model for "
                               f"{sorted(pointed)}")
@@ -671,7 +707,7 @@ def resolve(reference: t.Any, *, kept_root: t.Any = None, target_root: t.Any = N
 def load_model(found: KeptModel, *, device: str = "cpu") -> t.Any:
     """Load a kept model's weights, held to the checksum it was found with (``KeptModel.weights_sha256``).
 
-    The one loader of a kept model (``models.apply``, ``models.explanations``):
+    The one loader of a kept model (``models.apply``, ``models.explain.explanations``):
     ``artifacts.load_model`` compares the checksum on the bytes it reads, before
     building anything, and refuses other bytes (``artifacts.WeightsMismatch``).
     An unknown checksum checks nothing. A round that is no kept model (an outer
@@ -700,17 +736,29 @@ class KeepPlan:
         With ``"top_k"``.
     seed : int
         The rung's seed: it orders settings tied at the pool's edge (:func:`edge_priority`).
+    scoring : bool
+        Keep the job's scoring model, the model whose predictions the
+        experiment scores on the people the job holds out: its refit, or its
+        chosen select round without a refit (module docstring). Its round
+        gets no ``kept.json``: it is kept, not deployable.
     """
 
     deployable: bool = False
     select: str = DEFAULT_KEEP_WEIGHTS
     k: int | None = None
     seed: int = 0
+    scoring: bool = False
 
     @property
     def keeps_select(self) -> bool:
         """Whether select-round weights are kept beside the deployable model (``top_k`` or ``all``)."""
         return self.select in ("top_k", "all")
+
+    @property
+    def keeps_model(self) -> bool:
+        """Whether the job's own model round (its refit, its chosen select round without a refit, or the final
+        round) keeps its weights: it is the deployable model, or a scoring model."""
+        return self.deployable or self.scoring
 
 
 def edge_priority(setting: str, seed: int) -> str:
@@ -729,8 +777,96 @@ def weights_record_path(root: paths.StorePath, round_id: str, *, scope: t.Mappin
                       f"weights-{runs.h16(dict(scope))}.json")
 
 
+def scoring_record_path(root: paths.StorePath, round_ids: t.Sequence[str]) -> paths.StorePath:
+    """A scoring record: ``learner-*/kept/scoring-<h16>.json`` under the rounds' learner, *h16* the hash of their ids
+    sorted (module docstring).
+
+    Raises
+    ------
+    ValueError
+        No round, or rounds under more than one learner (one record is one learner's).
+    """
+    ids = sorted({str(r) for r in round_ids})
+    if not ids:
+        raise ValueError("a scoring record lists at least one round")
+    learners = {(n["task"], n["learner"]) for n in map(runs.split_round_id, ids)}
+    if len(learners) != 1:
+        raise ValueError(f"a scoring record lists the rounds of one learner, got rounds under {len(learners)}")
+    task, learner = learners.pop()
+    return paths.join(runs.runs_dir(root), task, learner, runs.KEPT_DIRNAME, f"scoring-{runs.h16(ids)}.json")
+
+
+def write_scoring_records(root: paths.StorePath, round_ids: t.Iterable[str], *, analysis_id: str | None = None,
+                          filesystem=None) -> list:
+    """Write the scoring records claiming the rounds an experiment keeps as scoring models; return their paths.
+
+    One record per learner the rounds sit under (:func:`scoring_record_path`):
+    ``{"rounds": [<round id>, ...], "analysis_id"}``, the rounds sorted,
+    ``analysis_id`` ``None`` until the experiment's id exists. Written again
+    with the same rounds, it is the same file, holding the id last given; an
+    ``analysis_id`` of ``None`` (unknown) leaves an id it holds as it is.
+    Nothing is written for no round.
+    """
+    by_learner: dict[tuple[str, str], list[str]] = {}
+    for round_id in sorted({str(r) for r in round_ids}):
+        names = runs.split_round_id(round_id)
+        by_learner.setdefault((names["task"], names["learner"]), []).append(round_id)
+    written = []
+    for ids in by_learner.values():
+        path = scoring_record_path(root, ids)
+        paths.mkdir(paths.parent(path), filesystem)
+        named = None if analysis_id is None else str(analysis_id)
+        if named is None and paths.exists(path, filesystem):
+            named = read_scoring_record(path, filesystem=filesystem)["analysis_id"]
+        body = {"rounds": ids, "analysis_id": named}
+        paths.write_bytes(path, json.dumps(body, indent=2, sort_keys=True).encode("utf-8"), filesystem)
+        written.append(path)
+    return written
+
+
+def read_scoring_record(path: paths.StorePath, *, filesystem=None) -> dict:
+    """A scoring record, gated: exactly :data:`SCORING_RECORD_FIELDS`, its rounds sorted, unique round ids of one
+    learner, named by their hash (:func:`scoring_record_path`), and an ``analysis_id`` that is a string or ``null``.
+
+    Raises
+    ------
+    KeptRefused
+        Naming what is off the contract.
+    """
+    record = json.loads(paths.read_text(path, filesystem))
+    if not isinstance(record, t.Mapping) or set(record) != set(SCORING_RECORD_FIELDS):
+        raise KeptRefused(f"a scoring record holds exactly {list(SCORING_RECORD_FIELDS)}, got "
+                          f"{sorted(record) if isinstance(record, t.Mapping) else type(record).__name__} at {path}")
+    rounds = record["rounds"]
+    if not isinstance(rounds, list) or not rounds or not all(isinstance(r, str) for r in rounds) \
+            or rounds != sorted(set(rounds)):
+        raise KeptRefused(f"a scoring record's rounds are round ids, sorted and unique, got {rounds!r} at {path}")
+    if record["analysis_id"] is not None and not isinstance(record["analysis_id"], str):
+        raise KeptRefused(f"a scoring record's analysis_id is a string or null, got {record['analysis_id']!r} "
+                          f"at {path}")
+    try:
+        named = paths.basename(scoring_record_path(".", rounds))
+    except ValueError as error:
+        raise KeptRefused(f"a scoring record at {path}: {error}") from None
+    if named != paths.basename(path):
+        raise KeptRefused(f"the scoring record at {path} lists rounds whose record is {named}: it was not written "
+                          "for these rounds")
+    return dict(record)
+
+
+def record_scoring(plan: t.Any, outcome: t.Any, analysis_id: str | None) -> list:
+    """Write an experiment's scoring records with its id (:func:`write_scoring_records`): the rounds the outcome keeps
+    as scoring models (``models.experiment.ExperimentOutcome.scoring_models``). Called when the experiment is
+    recorded (:func:`record_experiment`), and when it is found recorded already (``experiments.pipeline.record``),
+    so a re-run keeping its scoring models names it too. Writes nothing for an outcome that keeps none."""
+    rounds = [r for ids in (getattr(outcome, "scoring_models", None) or {}).values() for r in ids]
+    if not rounds:
+        return []
+    return write_scoring_records(plan.root, rounds, analysis_id=analysis_id, filesystem=plan.filesystem)
+
+
 def _claims(learner_dir, *, besides: t.Any, filesystem) -> set[str]:
-    """The rounds every pointer and every other weights record under a learner claims."""
+    """The rounds every pointer, every scoring record and every other weights record under a learner claims."""
     base = paths.join(learner_dir, runs.KEPT_DIRNAME)
     claimed: set[str] = set()
     if not paths.exists(base, filesystem):
@@ -745,6 +881,8 @@ def _claims(learner_dir, *, besides: t.Any, filesystem) -> set[str]:
         elif WEIGHTS_RECORD.fullmatch(name):
             body = json.loads(paths.read_text(path, filesystem))
             claimed |= {str(r) for e in body.get("kept") or [] for r in e.get("rounds") or []}
+        elif SCORING_RECORD.fullmatch(name):
+            claimed |= set(read_scoring_record(path, filesystem=filesystem)["rounds"])
     return claimed
 
 
@@ -759,6 +897,19 @@ class SelectKeeper:
     search, for a search replayed from its record (whose trials were not
     offered). The record, written after every change, holds every scored
     trial, the pool and the tie at its edge.
+
+    Two rules keep the record true of the weights on disk. A pool read from a
+    record is kept while it is still a pool the rule could draw (every setting
+    clearly above the band tied at the edge, the rest of it in the band), as a
+    finished search keeps its recorded choice while that choice is still among
+    the best; only ``fresh`` draws the band again. So a rescore, which fits
+    nothing, never moves the pool to a setting whose weights were released.
+    And a setting enters the pool only holding its weights, or given them by
+    its ``ensure``: one that holds none and cannot be given them in this step
+    (its weights released, and no fit here to write them) is passed over for
+    the next in the ranking, so the pool never names a setting without
+    weights. The search's closing :meth:`settle`, which can write every
+    setting's weights, then draws again.
 
     Parameters
     ----------
@@ -797,18 +948,71 @@ class SelectKeeper:
             self.scored = {e["setting"]: {"score": float(e["score"]), "rounds": list(e["rounds"])}
                            for e in body.get("scored") or []}
             self.held = [e["setting"] for e in body.get("kept") or []]
+        # The pool as recorded: kept while the band rule could still draw it (_candidates).
+        self._recorded: list[str] | None = list(self.held) if self.held else None
 
     def _ranked(self) -> list[str]:
-        """Every scored setting, best first; a tie ordered by :func:`edge_priority`."""
+        """Every scored setting, best first; under ``top_k``, the settings tied at the pool's edge drawn by the seed.
+
+        A tolerance is no sort key (three scores can each tie the next while the first and the last do not), so the
+        tie is placed by one rule, the one ``models.search.choose`` follows for the best: rank by score, take the
+        *k*-th best score as the pool's edge, and every setting whose score ties it (``schema.scores_tie``) is in
+        the band tied at the edge. The settings above the band come first, by score; the band follows, ordered
+        among itself by :func:`edge_priority`, so the draw decides which of it the pool keeps; the rest follow, by
+        score. An exact tie elsewhere is ordered by :func:`edge_priority` too.
+        """
+        ranked = self._by_score()
+        band = self._edge_band(ranked)
+        if not band:
+            return ranked
+        first = ranked.index(band[0])
+        above = ranked[:first]
+        below = [s for s in ranked[first:] if s not in band]
+        return above + sorted(band, key=lambda s: edge_priority(s, self.plan.seed)) + below
+
+    def _by_score(self) -> list[str]:
+        """Every scored setting by its score alone, best first; an exact tie ordered by :func:`edge_priority`."""
         def order(setting: str) -> tuple:
             score = float(self.scored[setting]["score"])
             return (-score if self.greater else score, edge_priority(setting, self.plan.seed))
 
         return sorted(self.scored, key=order)
 
-    def _pool(self) -> list[str]:
+    def _edge_band(self, by_score: list[str]) -> list[str]:
+        """The settings whose score ties the *k*-th best of ``by_score`` (``schema.scores_tie``), in its order;
+        empty unless ``top_k`` keeps fewer settings than were scored."""
+        if self.plan.select != "top_k" or len(by_score) <= int(self.plan.k):
+            return []
+        edge = self.scored[by_score[int(self.plan.k) - 1]]["score"]
+        return [s for s in by_score if schema.scores_tie(self.scored[s]["score"], edge)]
+
+    def _limit(self) -> int:
+        return len(self.scored) if self.plan.select == "all" else min(int(self.plan.k), len(self.scored))
+
+    def _candidates(self) -> list[str]:
+        """The ranking the pool is filled from: the recorded pool first while it is still one the rule could draw
+        (:meth:`_drawable`), then the ranking (:meth:`_ranked`). A recorded pool the rule could no longer draw is
+        dropped for good."""
         ranked = self._ranked()
-        return ranked if self.plan.select == "all" else ranked[:int(self.plan.k)]
+        if self._recorded is not None and not self._drawable(self._recorded):
+            self._recorded = None
+        if self._recorded is None:
+            return ranked
+        return [s for s in ranked if s in self._recorded] + [s for s in ranked if s not in self._recorded]
+
+    def _drawable(self, pool: t.Sequence[str]) -> bool:
+        """Whether ``pool`` is one the band rule could draw: as many settings as the pool holds, every setting
+        clearly above the band tied at the edge, the rest of it in the band (all of it under ``all``)."""
+        if not set(pool) <= set(self.scored) or len(set(pool)) != self._limit():
+            return False
+        if self.plan.select == "all":
+            return True
+        by_score = self._by_score()
+        band = self._edge_band(by_score)
+        if not band:
+            return set(pool) == set(by_score[:int(self.plan.k)])
+        above = set(by_score[:by_score.index(band[0])])
+        return above <= set(pool) and set(pool) - above <= set(band)
 
     def _has_weights(self, setting: str) -> bool:
         return all(holds_model(self.root, r, filesystem=self.filesystem) for r in self.scored[setting]["rounds"])
@@ -842,10 +1046,15 @@ class SelectKeeper:
         self._settle_pool({s: ensure_of(s) for s in self.scored})
 
     def _settle_pool(self, ensures: t.Mapping[str, t.Callable[[], None]]) -> None:
-        pool = self._pool()
-        for setting in pool:
+        pool: list[str] = []
+        for setting in self._candidates():
+            if len(pool) == self._limit():
+                break
             if not self._has_weights(setting) and setting in ensures:
                 ensures[setting]()
+            # Passed over when it holds no weights and none could be written here (class docstring).
+            if self._has_weights(setting):
+                pool.append(setting)
         leaving = [s for s in self.scored if s not in pool and (s in self.held or s in ensures)]
         self.held = pool
         self._write()
@@ -867,15 +1076,12 @@ class SelectKeeper:
         """The settings tied at the pool's edge when the tie straddles it (``top_k``): which were kept, and the draw."""
         if self.plan.select != "top_k":
             return None
-        ranked, k = self._ranked(), int(self.plan.k)
-        if len(ranked) <= k:
+        by_score, k = self._by_score(), int(self.plan.k)
+        tied = self._edge_band(by_score)
+        if len(tied) < 2 or all(s in self.held for s in tied):
             return None
-        edge = self.scored[ranked[k - 1]]["score"]
-        tied = [s for s in ranked if self.scored[s]["score"] == edge]
-        if len(tied) < 2 or all(s in ranked[:k] for s in tied):
-            return None
-        return {"settings": sorted(tied), "kept": [s for s in tied if s in ranked[:k]], "score": edge,
-                "drawn_with_seed": int(self.plan.seed)}
+        return {"settings": sorted(tied), "kept": [s for s in tied if s in self.held],
+                "score": self.scored[by_score[k - 1]]["score"], "drawn_with_seed": int(self.plan.seed)}
 
     def _write(self) -> None:
         ranked = self._ranked()

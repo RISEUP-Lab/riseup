@@ -76,7 +76,9 @@ a folder left out reads here as "not listed", never as an error.
 
 import dataclasses
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -117,10 +119,30 @@ STREAM_SUFFIX: str = ".csv"
 #: all, and ``IBI`` in particular is irregularly sampled and belongs in
 #: ``intervals``, never in ``epochs``.
 #:
-#: Reading a stream costs a CSV parse per session; *using* it is
-#: ``extract_epochs(sensors=...)``'s decision, and a caller who wants only the
-#: accelerometer can narrow this through ``fetch_kwargs``.
+#: Reading a stream costs a CSV parse per session, so ``extract_epochs`` reads
+#: only the streams of the sensors it was asked for (:data:`STREAMS_BY_SENSOR`),
+#: and a session without the file of a sensor left out is processed as if the
+#: file were there; a caller can name others through ``fetch_kwargs``.
 DEFAULT_STREAMS: tuple[str, ...] = ("ACC", "TEMP", "EDA", "BVP")
+
+#: The streams each sensor pipeline reads: ``TEMP`` with the accelerometer,
+#: for ``temp_avg``, and with skin conductance, for Kleckner's rule 3.
+#: ``sensors_extraction.extract_epochs`` passes the union for the sensors
+#: asked for as ``streams=``, so the file of a sensor that was not asked for is
+#: never opened.
+STREAMS_BY_SENSOR: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "accelerometer": ("ACC", "TEMP"),
+    "eda": ("EDA", "TEMP"),
+    "bvp": ("BVP",),
+})
+
+#: The streams a session may lack: every stream a run reads but ``ACC``, whose
+#: samples are the session. :func:`read_stream` returns ``None`` for a missing
+#: ``TEMP.csv``, ``EDA.csv`` or ``BVP.csv``, and the session is then processed
+#: without that signal (``temp_avg``, the ``eda_*`` columns, or ``hr_avg``,
+#: ``bvp_quality_mean`` and ``prv_*`` empty for it), as when the file holds no
+#: sample; a missing ``ACC.csv`` fails the read.
+OPTIONAL_STREAMS: tuple[str, ...] = ("TEMP", "EDA", "BVP")
 
 #: Every stream this cohort ships, for callers that want to name one explicitly.
 #: The uppercase names are the streams' identities; a file is matched to one
@@ -256,10 +278,49 @@ def find_stream_file(directory, stream: str) -> Path:
         )
     if len(names) > 1:
         raise ValueError(
-            f"{Path(directory)}: {list(names)} differ only by case, so which one holds "
+            f"{Path(directory)}: {', '.join(names)} differ only by case, so which one holds "
             f"{stream} is ambiguous. Keep one."
         )
     return Path(directory) / names[0]
+
+
+#: The words :func:`files_without_samples` gives each kind of stream file that holds no samples.
+NO_BYTES: str = "empty"
+HEADER_ONLY: str = "a header and no samples"
+
+
+def files_without_samples(directory) -> dict[str, str]:
+    """Which files in one folder, of the streams a run reads, hold no samples, and of which kind.
+
+    Only the streams of :data:`DEFAULT_STREAMS` are looked at: ``HR.csv`` and
+    ``IBI.csv`` are not read by a run.
+
+    A stream file states its start and its rate in its first two rows and holds
+    a sample in each row after them (:func:`read_stream`). One with no third row
+    holds none: an empty file, of no bytes at all (:data:`NO_BYTES`), or one with
+    a header alone (:data:`HEADER_ONLY`, also a file whose header is cut short).
+    Reads at most three lines of each file and parses none.
+
+    Returns
+    -------
+    dict
+        ``{file name: kind}``, names as on disk and sorted; empty when every
+        stream file holds a sample.
+    """
+    found: dict[str, str] = {}
+    for stream, names in stream_files(directory).items():
+        if stream not in DEFAULT_STREAMS:
+            continue
+        for name in names:
+            path = Path(directory) / name
+            if path.stat().st_size == 0:
+                found[name] = NO_BYTES
+                continue
+            with path.open("rb") as handle:
+                rows = [handle.readline() for _ in range(3)]
+            if not rows[2].strip():
+                found[name] = HEADER_ONLY
+    return dict(sorted(found.items()))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -421,7 +482,7 @@ def ensure_extracted(data_root, *, overwrite: bool = False, progress: bool = Tru
     if detect_layout(data_root) != LAYOUT_VENDOR:
         raise ValueError(
             f"{data_root} is in the generic layout (sourcedata/sub-*/ses-*/wearable/), read "
-            "as laid out; extracting session archives is for the vendor export's layout only."
+            "as laid out; extracting session archives is for Empatica's export layout only."
         )
     source = sourcedata_dir(data_root)
     archives = sorted(source.glob("*.zip"))
@@ -487,7 +548,7 @@ def read_session_index(data_root, *, layout_name: str | None = None) -> pd.DataF
     if missing:
         raise ValueError(
             f"{participants_table.find_participants_file(data_root)}: the E4 pathway needs "
-            f"{missing}. The CSVs carry UTC timestamps with no zone, so the zone comes from "
+            f"{', '.join(missing)}. The CSVs carry UTC timestamps with no zone, so the zone comes from "
             "the participants file, and its participant_id and session_id name each "
             "recording (an Empatica export code carries no participant identity)."
         )
@@ -518,8 +579,8 @@ def read_session_index(data_root, *, layout_name: str | None = None) -> pd.DataF
         if conflicting:
             raise ValueError(
                 f"{len(conflicting)} {named} appear more than once in the "
-                f"participants file with DISAGREEING deployment details {checkable}: "
-                f"{sorted(conflicting)[:5]}. One recording described two ways is a data "
+                f"participants file with DISAGREEING deployment details ({', '.join(checkable)}): "
+                f"{', '.join(map(str, sorted(conflicting)[:5]))}. One recording described two ways is a data "
                 "error, not something this adapter may pick between."
             )
     index = index[~index.index.duplicated(keep="last")]
@@ -528,7 +589,7 @@ def read_session_index(data_root, *, layout_name: str | None = None) -> pd.DataF
     if empty:
         raise ValueError(
             f"{len(empty)} {named} have no timezone in the participants file: "
-            f"{sorted(empty)[:5]}. Every E4 recording needs an IANA zone, e.g. 'Europe/London'."
+            f"{', '.join(map(str, sorted(empty)[:5]))}. Every E4 recording needs an IANA zone, e.g. 'Europe/London'."
         )
     index["timezone"] = [timebase.validate_timezone(str(z)) for z in index["timezone"]]
 
@@ -559,7 +620,8 @@ def measure_duration_hours(session_dir, stream: str = "ACC") -> float:
     Returns
     -------
     float
-        Hours. ``0.0`` for a file with a header and no samples.
+        Hours. ``0.0`` for a file with a header and no samples, and for an
+        empty file (0 bytes), which states no rate either.
     """
     path = find_stream_file(session_dir, stream)
     with path.open("rb") as handle:
@@ -577,6 +639,9 @@ def measure_duration_hours(session_dir, stream: str = "ACC") -> float:
         # newline reports 0 samples rather than inventing one.
         if n_bytes and not trailing_newline:
             n_lines += 1
+    if n_lines == 0:
+        # No samples, so no duration, whether or not the file states its rate.
+        return 0.0
     fs = float(rate_row.decode("utf-8").split(",")[0])
     return n_lines / fs / 3600.0
 
@@ -799,7 +864,7 @@ def skip_lines(handle, n_lines: int) -> None:
 
 def read_stream(
     session_dir, stream: str, *, start: float | None = None, duration: float | None = None
-) -> dict:
+) -> dict | None:
     """Read one E4 CSV, whole or over a window.
 
     Every E4 CSV has the same three-part shape: row 0 is the session start as a
@@ -842,18 +907,26 @@ def read_stream(
 
     Returns
     -------
-    dict
+    dict or None
         ``{"t0_unix": float, "fs": float, "values": np.ndarray, "n_samples":
         int}``, where ``t0_unix`` is **the first sample returned**, not the
         session start, so a windowed read carries its own time origin.
         ``values`` is 1-D for a scalar stream, ``(n, 3)`` for ``ACC``.
+        ``None`` for a stream of :data:`OPTIONAL_STREAMS` whose file is not in
+        this session directory: the session has no temperature, skin
+        conductance or pulse wave. A file holding
+        no samples (a header and nothing after it, or no bytes at all) reads as
+        a stream with ``n_samples`` 0, which ``adapt.adapt_session`` processes
+        as a session without that signal; a file too short to state its start
+        and rate (an empty one) gives ``None`` for ``t0_unix`` and ``fs``.
 
     Raises
     ------
     ValueError
         For ``IBI``, or an unknown stream name.
     FileNotFoundError
-        If the file is not in this session directory.
+        If the file of a stream other than those of :data:`OPTIONAL_STREAMS`
+        is not in this session directory.
     ValueError
         Also if two files there hold the stream, their names differing only by
         case (:func:`find_stream_file`).
@@ -867,10 +940,24 @@ def read_stream(
     if stream not in KNOWN_STREAMS:
         raise ValueError(f"unknown E4 stream {stream!r}; known: {KNOWN_STREAMS}")
 
-    path = find_stream_file(session_dir, stream)
+    try:
+        path = find_stream_file(session_dir, stream)
+    except FileNotFoundError:
+        # A session without its temperature, skin conductance or pulse file is
+        # a session without that signal, processed as one (`adapt_session` warns
+        # and records it); the accelerometer's file is required.
+        if stream in OPTIONAL_STREAMS:
+            return None
+        raise
 
     if start is None and duration is None:
-        record = pd.read_csv(path, header=None).to_numpy()
+        try:
+            record = pd.read_csv(path, header=None).to_numpy()
+        except pd.errors.EmptyDataError:
+            # An empty file (0 bytes): no start, no rate and no samples.
+            return _no_samples(stream)
+        if len(record) < 2:
+            return _no_samples(stream)
         if record.ndim == 1:
             t0, fs, values = record[0], record[1], record[2:]
         else:
@@ -883,7 +970,12 @@ def read_stream(
             "n_samples": int(len(values)),
         }
 
-    header = pd.read_csv(path, header=None, nrows=2).to_numpy()
+    try:
+        header = pd.read_csv(path, header=None, nrows=2).to_numpy()
+    except pd.errors.EmptyDataError:
+        return _no_samples(stream)
+    if len(header) < 2:
+        return _no_samples(stream)
     t0 = float(header[0, 0] if header.ndim > 1 else header[0])
     fs = float(header[1, 0] if header.ndim > 1 else header[1])
     # The window is [start, start + duration) on this file's own clock, and
@@ -925,6 +1017,12 @@ def read_stream(
     }
 
 
+def _no_samples(stream: str) -> dict:
+    """What :func:`read_stream` returns for a file too short to state its start and rate."""
+    values = np.empty((0, 3)) if stream == "ACC" else np.empty(0)
+    return {"t0_unix": None, "fs": None, "values": values, "n_samples": 0}
+
+
 def fetch_session(
     session_dir,
     meta: dict,
@@ -943,8 +1041,8 @@ def fetch_session(
     meta : dict
         That recording's row from :func:`read_session_index`, as a dict. Must
         carry ``session_id``, ``participant_id`` and ``timezone``: the CSVs
-        contain none of them, and ``info.txt`` is byte-identical across every
-        session so it carries nothing either. The session id is taken from
+        contain none of them, and ``info.txt`` describes the files' format,
+        so it carries nothing either. The session id is taken from
         here, **never from the folder's name**, which is ``wearable`` in the
         generic layout.
     streams : tuple of str, optional
@@ -961,7 +1059,9 @@ def fetch_session(
     dict
         ``{"streams": {name: read_stream(...)}, "meta": dict, "session_id":
         str, "participant_id": str, "dataset_acronym": str | None}`` -- the
-        shape ``adapt.adapt_session`` consumes.
+        shape ``adapt.adapt_session`` consumes. A stream asked for whose file
+        is missing and optional (:data:`OPTIONAL_STREAMS`) is ``None``: asked
+        for and absent, which is different from not asked for.
 
     Raises
     ------

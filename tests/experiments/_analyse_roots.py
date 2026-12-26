@@ -14,6 +14,10 @@ parts, a third ``unwell`` and walking less, a steps feature store), with:
   linear models, one keeping only its kept model (the default, as a spec the dashboard writes) and one
   keeping every round's trained models too (``keep_weights: "all"``), for explanations under nested
   cross-validation;
+- :func:`applied_root`: the supervised root's kept models applied to it again by an ``apply``
+  experiment: ``own``, the ``single_split`` experiment's tree (scored on that experiment's
+  evaluation set only), and ``final``, a ``nested_cv`` experiment's kept logistic regression
+  (scored on nobody: it was fitted on everyone);
 - :func:`readout_root`: heart rate never recorded for the people of :data:`NO_HR`, and a
   ``single_split`` experiment with the floor, a logistic regression on the steps features and a
   **readout** of the weight-free fake embedder (``tests/models/foundation/_fake``, registered by the
@@ -162,6 +166,18 @@ def nested_supervised_root(base: pathlib.Path) -> tuple[pathlib.Path, str]:
     root = kr.write_root(base / "root")
     kr.build_features(root)
     path = kr.spec(base / "specs", "nested_cv", "holdout", rungs=NESTED_SUPERVISED, name="nested.json")
+    return root, experiments.run(root, path, progress=False).scored["analysis_id"]
+
+
+def applied_root(base: pathlib.Path) -> tuple[pathlib.Path, str]:
+    """The applied root (module docstring) and its ``apply`` experiment's id; some seconds."""
+    from riseup import experiments
+
+    root, single_id = supervised_root(base)
+    nested = kr.spec(base / "specs", "nested_cv", "holdout", rungs={"logreg_n": SUPERVISED["logreg"]},
+                     name="nested_kept.json")
+    nested_id = experiments.run(root, nested, progress=False).scored["analysis_id"]
+    path = kr.apply_spec(base / "specs", kept={"own": f"{single_id}/hgb", "final": f"{nested_id}/logreg_n"})
     return root, experiments.run(root, path, progress=False).scored["analysis_id"]
 
 

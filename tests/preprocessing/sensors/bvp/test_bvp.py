@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from riseup.preprocessing.sensors.bvp import beats, epoching, quality
+from riseup.preprocessing.sensors.bvp import beats, epoching, prv, quality
 
 FS = 64.0
 SEED = 20260831
@@ -48,6 +48,28 @@ def test_implausible_intervals_are_discarded_rather_than_averaged_in():
     assert ((narrow["rate_bpm"] >= 69.0) & (narrow["rate_bpm"] <= 71.0)).all()
 
 
+def test_an_interval_implying_210_bpm_is_implausible_by_default():
+    """The default range is the beat intervals the hrv-analysis library keeps as
+    plausible, 300 to 2000 ms: 30 to 200 beats a minute. A regular train at 210
+    bpm (intervals of 0.29 s) leaves PRV no plausible interval, though the old
+    upper bound of 220 measured it; one at 190 bpm is measured."""
+    assert beats.DEFAULT_HR_RANGE_BPM == (30.0, 200.0)
+    rng = np.random.default_rng(SEED)
+
+    def train(bpm):
+        times = np.cumsum(60.0 / bpm + rng.normal(0.0, 0.002, int(330 * bpm / 60)))
+        return times[times < 300.0]
+
+    def windows(times, **kwargs):
+        out = prv.summarise_episode(times, start_s=0.0, end_s=300.0, min_window_quality=None, **kwargs)
+        return out["prv_n_windows_valid"]
+
+    fast = train(210)
+    assert windows(fast) == 0
+    assert windows(fast, hr_range_bpm=(30.0, 220.0)) == 1
+    assert windows(train(190)) == 1
+
+
 def test_a_rate_is_attributed_to_the_beat_that_closes_its_interval():
     # A rate is a property of an interval. Attributing it to the opening beat
     # would place it before the samples it was measured over, which matters at
@@ -74,7 +96,7 @@ def _with_missed_beats(signal, waves=(30, 60, 90), half_width=24):
 
 def test_hr_avg_is_built_from_kubios_corrected_peaks():
     """A missed beat doubles an interval: at 70 bpm the halved rate, ~35 bpm,
-    lies inside 30-220 and was averaged into ``hr_avg``. The rate now reads
+    lies inside 30-200 and was averaged into ``hr_avg``. The rate now reads
     NeuroKit2's Kubios-corrected train -- the one ``ppg_peaks(correct_artifacts=
     True)`` returns -- while the detected peaks stay what quality, PRV and
     ``n_peaks`` read."""
@@ -158,11 +180,11 @@ def test_a_recording_neurokit_cannot_template_returns_none_rather_than_raising()
 
 
 def test_an_unknown_quality_method_still_raises():
-    # The guard is narrow: NeuroKit's own unknown-method error is a
-    # ``ValueError`` too, and a caller's typo must not read as "no template".
+    # The guard is narrow: an unknown method is refused by name before NeuroKit2
+    # is called, and a caller's typo must not read as "no template".
     pytest.importorskip("neurokit2")
     detected = beats.detect_beats(_simulated(duration_s=30), fs=FS)
-    with pytest.raises(ValueError, match="not recognised"):
+    with pytest.raises(ValueError, match="quality_method must be one of"):
         quality.pulse_quality(detected["cleaned"], detected["peak_index"], fs=FS, method="nope")
 
 

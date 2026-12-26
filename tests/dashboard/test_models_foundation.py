@@ -3,11 +3,11 @@
 On the minute stranger root (``_journey.labelled_root``: one-day windows of 1,440 values per measure) and the hourly
 kept-models root (``tests.models._kept_root``: weeks of 168 values per measure, steps and pulse rate):
 
-- the fourth kind is offered; on a minute day Chronos-2 and MantisV2 are offered and the three MOMENT models listed
-  with what would unlock them, the three PAT models too (no movement measure on this root); on an hourly week every
-  model but PAT is offered, and PAT is listed with how to get windows of minutes; on a minute day with movement, PAT
-  is offered under Hold-out and under nested cross-validation choosing on the next fold, and listed under
-  cross-validation over the remaining folds with the answer that unlocks it (the loader's rule); under nested
+- the fourth kind is offered; on a minute day Chronos-2, Chronos-3 and MantisV2 are offered and the three MOMENT
+  models listed with what would unlock them, the three PAT models too (no movement measure on this root); on an hourly
+  week every model but PAT is offered, and PAT is listed with how to get windows of minutes; on a minute day with
+  movement, PAT is offered under Hold-out and under nested cross-validation choosing on the next fold, and listed
+  under cross-validation over the remaining folds with the answer that unlocks it (the loader's rule); under nested
   cross-validation it waits for ① like every kind, and one added on the next fold has a warning beside it once ①
   turns to cross-validation over the remaining folds;
 - a model's card opens from its option, its sentences follow its facts and the study's windows, and adding it writes
@@ -158,8 +158,9 @@ def test_on_a_minute_day_chronos_and_mantis_are_offered_and_moment_and_pat_liste
     assert kind.proto.captions[-1] == foundation_view.KIND_CAPTION
     models = cache.foundation_models()
     picker = j.by_key(app.selectbox, j.models_key("add.model.foundation", root))
-    assert list(picker.options) == [foundation_view.option(models["chronos2"]),
-                                    foundation_view.option(models["mantis_v2"])]
+    assert list(picker.options) == [foundation_view.option(models[key])
+                                    for key in ("chronos2", "chronos3_small", "chronos3_tiny", "mantis_v2",
+                                                "timesfm_2p5")]
     for key in ("moment_small", "moment_base", "moment_large"):
         assert any(c.startswith(f"**{foundation_view.option(models[key])}**: Not offered for these windows: it reads "
                                 "at most 512 values per measure and these have 1,440.") for c in _captions(app)), key

@@ -53,7 +53,8 @@ def _with_intervals(rec: recording.Recording, **changes) -> recording.Recording:
 
 
 def test_every_night_flag_the_pipeline_writes_has_words():
-    assert set(sleep.FLAG_WORDS) == set(sleep_episodes.NIGHT_QC_FLAGS) | {schema.MULTI_LOG_FLAG}
+    assert set(sleep.FLAG_WORDS) == (
+        set(sleep_episodes.NIGHT_QC_FLAGS) | set(sleep_episodes.RETIRED_NIGHT_QC_FLAGS) | {schema.MULTI_LOG_FLAG})
 
 
 def test_every_intervals_column_has_a_table_heading():
@@ -117,8 +118,22 @@ def test_flag_words_take_their_numbers_from_the_record_and_invent_none():
     bounds = {"min_tso_duration_min": 240.0}
     assert sleep.flag_words("TSO_TOO_SHORT", bounds) == "sleep window under 4 h"
     assert sleep.flag_words("TSO_TOO_SHORT", None) == "sleep window shorter than the minimum"
+    assert sleep.flag_words("TOO_FEW_VALID_HOURS", {"min_night_valid_hours": 16.0}) == (
+        "under 16 valid hours in the night's noon-to-noon day")
+    assert sleep.flag_words("TOO_FEW_VALID_HOURS", bounds) == "too few valid hours in the night's noon-to-noon day"
+    assert sleep.flag_words("SLEEP_AT_RECORDING_EDGE") == "sleep runs up to the start or the end of the recording"
+    # A code only older tables hold still has its words.
+    assert sleep.flag_words("TRUNCATED_DAY_WINDOW") == "cut off at the edge of the recording"
     assert sleep.flag_words("SOMETHING_NEW") == "SOMETHING_NEW"
     assert sleep.flags_in_words("") == "passed"
+
+
+def test_the_limits_in_words_name_only_what_the_record_says_was_applied():
+    older = {"min_tso_duration_min": 180.0, "sleep_efficiency_bounds": [0.0, 100.0]}
+    assert not any("valid hours" in s or "recording" in s for s in sleep.bounds_words(older))
+    now = sleep.bounds_words({**older, "min_night_valid_hours": 16.0})
+    assert any("holds under 16 valid hours" in s for s in now)
+    assert any("start or the end of the recording" in s for s in now)
 
 
 def test_the_diary_tells_nights_no_sleep_and_gaps_apart(rec):

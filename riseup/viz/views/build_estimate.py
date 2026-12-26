@@ -99,9 +99,10 @@ BUILD_RATES: dict[str, Rates] = {
                     COMPONENT_PULSE_QUALITY: 0.683},
         measured="2026-10-28, Apple M4 Pro: a sample of Empatica E4 recordings spread over the "
                  "range of sizes; a second run gave every rate within 6 %",
-        checked="no full build with the current pulse correction (Kubios) has been timed; with "
-                "the one before it, the model came within 5 % of a full build's time. The "
-                "correction made pulse about four times as costly per MB",
+        checked="a full build of 265 recordings with every sensor and pulse quality, one "
+                "participant at a time, with the current pulse correction (Kubios), took 7 h 20 min "
+                "on the same computer; the model gives 7 h 30 min, about 2 % high. The correction "
+                "made pulse about four times as costly per MB",
     ),
     "eplus": Rates(
         per_recording_s=0.0,
@@ -140,8 +141,8 @@ class BuildEstimate:
         The same build with movement alone, for comparison.
     n_recordings : int
     n_participants : int or None
-        ``None`` where recordings cannot be told apart by person from a listing
-        (an E4 vendor export, keyed by export code).
+        ``None`` where some recording's person is not known (on an E4 vendor
+        export, keyed by export code, one no participants row names).
     """
 
     seconds: float
@@ -182,7 +183,7 @@ def estimate_build(sizes: pd.DataFrame, pathway: str, values: t.Mapping[str, t.A
     pathway : str
     values : mapping
         The pane's settings by ``dest``: ``sensors``, ``no_bvp_quality``, and
-        ``participants`` or ``subjects`` (only those people's recordings).
+        ``participants`` (only those people's recordings).
     """
     rates = BUILD_RATES.get(pathway)
     if rates is None:

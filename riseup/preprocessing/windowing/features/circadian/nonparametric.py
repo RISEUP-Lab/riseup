@@ -10,12 +10,8 @@ L5/M10/RA are computed from the 24-bin mean hourly profile per window
 (IS additionally requires the raw hourly-by-day matrix).
 
 IV is computed from the raw sequential hourly series (all days in the
-window, in chronological order), NOT from the mean profile -- consecutive
-differences must cross day boundaries to capture overnight fragmentation.
-This is the formulation of van Someren (1996), GGIR's ``g.IVIS`` and
-pyActigraphy's ``_intradaily_variability``. (ADA's ``SimpleNonparametric``
-differences the series at whatever resolution it is given, so on minute data
-its IV is a different quantity.)
+window, in chronological order), NOT from the mean profile. Witting's formula
+indexes the whole recording, so its differences run across midnight.
 
 ``raw_hourly``'s contract (all functions here that take it): shape
 ``(n_days, 24)``, one row per **calendar day in the window, in strict
@@ -34,30 +30,28 @@ Formulas:
         (both computed on the 24-bin mean diurnal profile, with circular
         wrap-around -- see compute_l5_m10)
 
-    IV  = mean( diff(x)² over only genuinely adjacent-hour pairs ) / var(x)
-        where x is the full sequential hourly series across all days in the
-        window (days concatenated in chronological order per the
-        ``raw_hourly`` contract above). A pair (x_i, x_{i+1}) contributes to
-        the numerator only when both are non-NaN -- see compute_iv's
-        docstring for why the naive "drop NaN then diff" approach is wrong.
+    IV  = [(1/|P|) Σ_{i in P} (x_{i+1} - x_i)²] / [(1/N) Σ_{(d,h) in O} (x_{d,h} - x̄)²]
+        where x_1 ... x_{24D} is the full sequential hourly series across all
+        days in the window (days concatenated in chronological order per the
+        ``raw_hourly`` contract above), O the observed pairs (d, h), N their
+        number, and P the positions i at which x_i and x_{i+1} are both
+        observed -- see compute_iv for why the naive "drop NaN then diff"
+        approach is wrong.
 
-    IS  = [Σ_h n_h · (x̄_h - x̄)²] / [Σ_{h,d} (x_{h,d} - x̄)²]
+    IS  = [Σ_h n_h · (x̄_h - x̄)²] / [Σ_{(d,h) in O} (x_{d,h} - x̄)²]
         the share of the window's variance that hour of day explains: n_h is
-        the number of valid observations at hour h, x̄_h their mean, x_{h,d}
-        the observed value at hour h on day d, and x̄ the grand mean of all
-        valid observations. On complete data n_h = n_days for every h, and
-        this is exactly van Someren's N · Σ_h (x̄_h - x̄)² / (24 · Σ (x - x̄)²)
+        the number of days on which hour h is observed, x̄_h their mean (the
+        average day), x_{d,h} the observed value of day d at hour h, and x̄
+        the mean of every observed value. On complete data n_h = n_days for
+        every h, and this is exactly Witting's
+        N · Σ_h (x̄_h - x̄)² / (24 · Σ (x - x̄)²)
         -- see compute_is for why the count-weighted form is used
 
 No ``skdh`` equivalent exists for any of these (confirmed by inspecting
 ``skdh.features.lib``/``skdh.utility`` directly). Hand-rolled, under the
-package's build-only-where-no-implementation-exists rule, and cross-checked
-numerically against GGIR 3.3.2, pyActigraphy 1.2.2 and ADA 1.0.4 on shared
-inputs: on complete hourly data
-IS and IV equal GGIR's exactly, and L5 and M10 do wherever neither span
-crosses midnight (GGIR's spans cannot, so where the least active hours
-straddle midnight it scores a later span); every difference elsewhere is
-definitional.
+package's build-only-where-no-implementation-exists rule. On complete hourly
+data IS and IV equal the values of GGIR 3.3-2's function ``g.IVIS`` given the
+same hourly series and no threshold.
 
 References
 ----------
@@ -79,9 +73,17 @@ import numpy as np
 
 
 # Minimum fraction of an L5/M10 span's hour bins that must be populated for
-# that span to be scored. 0.5 is skdh's own default for the L5hr/M10hr
-# instances of skdh.activity.endpoints.MinAcceleration/MaxAcceleration.
+# that span to be scored. 0.5 is this package's setting. In skdh 0.17.15 the
+# classes skdh.activity.endpoints.MinAcceleration/MaxAcceleration default to
+# 1.0, and skdh's own activity pipeline (skdh/activity/core.py) passes 0.5 to
+# the instances behind its L5hr, M5hr and M10hr endpoints.
 DEFAULT_REQUIRED_POINTS = 0.5
+
+# How near the best mean another L5/M10 span's mean may lie and still tie with
+# it, as a share of the average day's largest absolute value. Two spans whose
+# means are equal on paper differ by the rounding of their sums, a few parts in
+# 1e16; a difference in the data is many orders of magnitude above 1e-12.
+TIE_TOLERANCE = 1e-12
 
 
 class L5M10Result(NamedTuple):
@@ -96,44 +98,144 @@ def compute_l5_m10(
     *,
     required_points: float = DEFAULT_REQUIRED_POINTS,
 ) -> L5M10Result | None:
-    """
-    L5/M10: mean activity and onset clock-hour of the least/most active
-    consecutive 5-/10-hour spans of the day.
+    """Compute L5 and M10, and the hour at which each begins, from an average day.
 
-    M10 = mean of the most active consecutive 10 hours in the mean diurnal
-    profile; M10_onset = the clock hour that 10-hour span starts at.
-    L5  = mean of the least active consecutive 5 hours; L5_onset likewise.
+    L5 is the mean level of the least active 5 hours of the average day, and
+    M10 that of the most active 10 hours: how quiet a person's rest is, and
+    how active their day. The *average day* is a window's 24 hourly values,
+    each the mean of that hour of the day over the window's days. The
+    function slides a run of 5 consecutive hours, and one of 10, round the
+    average day, and returns the lowest 5-hour mean and the highest 10-hour
+    mean, each with the clock hour at which its run begins.
 
-    Both searches wrap circularly across midnight (a duplicated profile is
-    searched so a span straddling hour 23 -> hour 0 is found correctly).
+    The definition is that of van Someren et al. (1996): the mean of the
+    5-hour period with the lowest level, and of the 10-hour period with the
+    highest level, in the average 24-hour pattern. That a run may span
+    midnight, how many of its hours must hold a value, and which run is taken
+    among several with the same mean are RISE UP's own rules (see Notes).
 
-    Missing hour bins are tolerated (GGIR computes its own non-parametric
-    metrics with ``na.rm = TRUE`` and imposes no all-24-bins requirement).
-    A span is scored from whichever of its bins are populated, provided at
-    least ``required_points`` of them are; spans below that are excluded
-    from the search rather than scored from too little data.
+    ``python -m riseup.run.windowing`` and
+    ``riseup.preprocessing.extract_classical_features`` compute both for
+    every window, as the columns ``L5``, ``L5_onset``, ``M10`` and
+    ``M10_onset``, from an average day they build themselves. Call this
+    function to compute them on an average day of your own.
 
     Parameters
     ----------
-    mean_profile : np.ndarray, shape (24,)
-        Mean hourly value at hours 0-23, averaged across valid days in the
-        window. ``NaN`` marks an hour-of-day that was never valid across
-        the window (see ``windowing/classical.py``'s ``hourly_profile``
-        construction). How many bins may be missing before the window is
-        rejected outright is the caller's decision, not this function's --
-        ``windowing/classical.py``'s ``min_populated_profile_bins`` gate.
-    required_points : float, optional
-        Minimum fraction of a span's bins that must be populated for that
-        span to be scored, in ``(0, 1]``. Default ``0.5``, which is
-        ``skdh``'s own default for the ``L5hr``/``M10hr`` instances of
-        ``skdh.activity.endpoints.MinAcceleration``/``MaxAcceleration`` --
-        a wrapped convention rather than an invented one.
+    mean_profile : numpy.ndarray, shape (24,)
+        The average day: one value for each hour of the day, hour 0 (midnight
+        to 01:00) first, in the signal's own unit and not transformed.
+        ``NaN`` marks an hour of the day with no value. In a build it is the
+        mean of each hour over the window's valid days, each hour's value
+        being the signal's mean over the hour's worn epochs; from an array of
+        hourly values with one row per day it is
+        ``numpy.nanmean(hourly, axis=0)``.
+    required_points : float, default 0.5
+        The share of a run's hours that must hold a value for the run to
+        count, above 0 and at most 1. The number of hours is rounded up: at
+        the default, 3 of a 5-hour run and 5 of a 10-hour run. A run that
+        counts is averaged over the hours that hold a value; a run with fewer
+        is left out of the search. ``1.0`` asks for every hour of a run, so
+        that one missing hour removes every run that crosses it. The default
+        is RISE UP's own setting, and the one the commands use.
 
     Returns
     -------
     L5M10Result or None
-        None if ``mean_profile`` isn't a 24-bin array, or if no span has
-        enough populated bins to score.
+        A named tuple of four numbers:
+
+        - ``l5``: the lowest mean of a 5-hour run, in the signal's unit.
+        - ``l5_onset``: the hour at which that run begins, a whole clock hour
+          from 0 to 23 (2.0 is 02:00).
+        - ``m10``: the highest mean of a 10-hour run, in the signal's unit.
+        - ``m10_onset``: the hour at which that run begins, from 0 to 23.
+
+        ``None`` when ``mean_profile`` is not an array of 24 values, or when
+        no 5-hour run, or no 10-hour run, has enough hours with a value.
+
+    Raises
+    ------
+    ValueError
+        If ``required_points`` is 0 or less, or above 1 (checked once
+        ``mean_profile`` is seen to be an array of 24 values); or if
+        ``mean_profile`` holds something that is not a number, such as text.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.compute_ra``: the contrast between M10 and L5.
+    - ``riseup.preprocessing.compute_is``: how alike the days are.
+    - ``riseup.preprocessing.compute_iv``: how fragmented the rhythm is.
+    - ``riseup.preprocessing.extract_classical_features``: computes every
+      window's features for one participant.
+
+    Notes
+    -----
+    With x̄_h the average day at hour h, read round midnight
+    (x̄_{h+24} = x̄_h), and H_w(s) the hours among s, s+1, ..., s+w-1 at which
+    it has a value, the mean of the run of w hours starting at hour s is
+
+    ```text
+    m_w(s) = (1/|H_w(s)|) Σ_{h in H_w(s)} x̄_h        for s = 0, ..., 23
+    L5  = min over s of m_5(s)         l5_onset  = the s of that minimum
+    M10 = max over s of m_10(s)        m10_onset = the s of that maximum
+    ```
+
+    The page *Circadian and descriptive features* of the user guide gives
+    the same formula with its reading.
+
+    A run counts only when at least ``required_points`` of its w hours,
+    rounded up, have a value: at the default, 3 of 5 and 5 of 10. A run that
+    counts is averaged over the hours that have a value.
+
+    A run may span midnight: one that begins at 22:00 ends at 03:00.
+
+    Among runs whose means are equal, the earliest starting hour is returned,
+    counted from midnight. Means count as equal when they differ by no more
+    than the rounding of their sums: by 1e-12 of the average day's largest
+    absolute value or less. On a count such as hourly steps, a night without a
+    step makes several 5-hour runs equal to 0, ``l5`` is then 0, and
+    ``l5_onset`` is the earliest of their starting hours. With no step from
+    23:00 to 06:00 that is 0.0, not 23.0.
+
+    The two onsets are clock hours on a circle, where 23 and 0 are an hour
+    apart: average or compare them with circular statistics.
+
+    Examples
+    --------
+    The examples use a demo dataset of 20 invented people, each recorded for
+    several months with a wristband that reports hourly steps and, for 18 of
+    them, pulse rate. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    One participant's first week of hourly pulse rate, as an array with a
+    row for each day and a column for each hour, and its average day:
+
+    >>> import numpy as np
+    >>> from riseup.preprocessing import compute_l5_m10, read_canonical_tables
+    >>> epochs = read_canonical_tables(
+    ...     "riseup-demo-study",
+    ...     tables=["epochs"],
+    ...     epoch_length_s=3600,
+    ...     participant_ids=["demo-006"],
+    ... )["epochs"]
+    >>> week = epochs[epochs["timestamp"] < "2025-01-29"]
+    >>> week = week.assign(day=week["timestamp"].dt.date, hour=week["timestamp"].dt.hour)
+    >>> hourly = week.pivot(index="day", columns="hour", values="hr_avg").to_numpy()
+    >>> hourly.shape
+    (7, 24)
+    >>> average_day = np.nanmean(hourly, axis=0)
+
+    The least active 5 hours begin at 02:00, at 62 beats a minute, and the
+    most active 10 hours at 10:00, at 81:
+
+    >>> result = compute_l5_m10(average_day)
+    >>> round(result.l5, 1), result.l5_onset
+    (61.8, 2.0)
+    >>> round(result.m10, 1), result.m10_onset
+    (81.3, 10.0)
     """
     x = np.asarray(mean_profile, dtype=float)
     if x.ndim != 1 or len(x) != 24:
@@ -141,6 +243,13 @@ def compute_l5_m10(
     if not 0.0 < required_points <= 1.0:
         raise ValueError(f"required_points must be in (0, 1], got {required_points}")
 
+    # Missing hours are tolerated: a run is scored from whichever of its hours
+    # hold a value, provided at least ``required_points`` of them do, and is
+    # otherwise left out of the search rather than scored from too little
+    # data. How many hours of the average day may be missing before a window
+    # is rejected outright is the sweep's decision
+    # (``min_populated_profile_bins``), not this function's.
+    #
     # Duplicate profile to handle wrap-around (circular sliding window)
     xx = np.concatenate([x, x])
     populated = ~np.isnan(xx)
@@ -158,15 +267,18 @@ def compute_l5_m10(
     if np.all(np.isnan(m10_means)) or np.all(np.isnan(l5_means)):
         return None
 
-    m10_onset = int(np.nanargmax(m10_means))
-    l5_onset = int(np.nanargmin(l5_means))
+    largest = np.nanmax(np.abs(x))
+    tolerance = TIE_TOLERANCE * largest if np.isfinite(largest) else 0.0
 
+    def _first_start(means: np.ndarray, best: float) -> float:
+        """The earliest start whose mean ties with ``best``. Only the start: the value returned is ``best`` itself."""
+        with np.errstate(invalid="ignore"):  # an infinite value minus itself
+            ties = (means == best) | (np.abs(means - best) <= tolerance)
+        return float(np.flatnonzero(ties)[0])
+
+    l5, m10 = float(np.nanmin(l5_means)), float(np.nanmax(m10_means))
     return L5M10Result(
-        l5=float(l5_means[l5_onset]),
-        l5_onset=float(l5_onset),
-        m10=float(m10_means[m10_onset]),
-        m10_onset=float(m10_onset),
-    )
+        l5=l5, l5_onset=_first_start(l5_means, l5), m10=m10, m10_onset=_first_start(m10_means, m10))
 
 
 def ra_from_l5_m10(result: L5M10Result) -> float | None:
@@ -187,14 +299,16 @@ def ra_from_l5_m10(result: L5M10Result) -> float | None:
     Returns
     -------
     float or None
-        RA in ``[0, 1]`` for a non-negative signal, or ``None`` when
-        ``M10 + L5 == 0`` (a degenerate profile).
+        RA, or ``None`` when ``M10 + L5`` is 0 or less (below ``1e-12``). It
+        lies in ``[0, 1]`` for a non-negative signal whose average day held a
+        value in every hour; with missing hours M10 can fall below L5, and RA
+        below 0.
 
     Notes
     -----
     On a signal that is zero during rest -- hourly step counts above all --
-    ``L5 = 0`` and RA is exactly 1 whatever M10 is: RA then says only that the
-    least active five hours held no activity.
+    ``L5 = 0`` and RA is exactly 1 whenever M10 is above 0: RA then says only
+    that the least active five hours held no activity.
     """
     denom = result.m10 + result.l5
     if denom < 1e-12:
@@ -203,29 +317,111 @@ def ra_from_l5_m10(result: L5M10Result) -> float | None:
 
 
 def compute_ra(mean_profile: np.ndarray) -> float | None:
-    """
-    Relative Amplitude of the rest-activity rhythm, from a mean profile.
+    """Compute relative amplitude (RA) from an average day.
 
-    RA = (M10 - L5) / (M10 + L5)
+    Relative amplitude says how large the contrast is between the active and
+    the quiet part of the day: the difference between M10, the mean level of
+    the most active 10 hours of the average day, and L5, that of the least
+    active 5 hours, as a share of their sum. The *average day* is a window's
+    24 hourly values, each the mean of that hour of the day over the window's
+    days. The formula is that of van Someren et al. (1999).
 
-    RA ranges from 0 (no contrast between active and rest phases) to 1 (maximum
-    contrast). A convenience over :func:`compute_l5_m10` (at its default
-    ``required_points``) and :func:`ra_from_l5_m10`; a caller already holding
-    an :class:`L5M10Result` should use the latter, which is what the sweep does.
+    The function finds L5 and M10 as
+    ``riseup.preprocessing.compute_l5_m10`` does, with its default
+    ``required_points``, and returns their ratio.
+    ``python -m riseup.run.windowing`` and
+    ``riseup.preprocessing.extract_classical_features`` compute it for every
+    window, as the column ``RA``, from an average day they build themselves.
+    Call this function to compute it on an average day of your own.
 
     Parameters
     ----------
-    mean_profile : np.ndarray, shape (24,)
-        Mean hourly value at hours 0-23, averaged across valid days in the
-        window. ``NaN`` bins are tolerated -- :func:`compute_l5_m10` scores a
-        span from whichever of its bins are populated.
+    mean_profile : numpy.ndarray, shape (24,)
+        The average day: one value for each hour of the day, hour 0 (midnight
+        to 01:00) first, in the signal's own unit and not transformed.
+        ``NaN`` marks an hour of the day with no value. In a build it is the
+        mean of each hour over the window's valid days, each hour's value
+        being the signal's mean over the hour's worn epochs; from an array of
+        hourly values with one row per day it is
+        ``numpy.nanmean(hourly, axis=0)``.
 
     Returns
     -------
     float or None
-        RA, or ``None`` if :func:`compute_l5_m10` returns ``None`` (not a
-        24-bin array, or no span with enough populated bins to score), or if
-        the profile is degenerate (``M10 + L5 == 0``).
+        RA. For a signal that is never negative and an average day with a
+        value in every hour, it lies from 0, no contrast, to 1. ``None`` when
+        ``riseup.preprocessing.compute_l5_m10`` returns ``None``
+        (``mean_profile`` is not an array of 24 values, or no run has enough
+        hours with a value), or when M10 and L5 add up to 0 or less.
+
+    Raises
+    ------
+    ValueError
+        If ``mean_profile`` holds something that is not a number, such as
+        text.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.compute_l5_m10``: L5 and M10 themselves, and the
+      hour at which each begins.
+    - ``riseup.preprocessing.compute_is``: how alike the days are.
+    - ``riseup.preprocessing.compute_iv``: how fragmented the rhythm is.
+    - ``riseup.preprocessing.extract_classical_features``: computes every
+      window's features for one participant.
+
+    Notes
+    -----
+    ```text
+    RA = (M10 - L5) / (M10 + L5)
+    ```
+
+    The page *Circadian and descriptive features* of the user guide gives
+    the same formula with its reading, and the formula of L5 and M10.
+
+    RA is exactly 1 whenever L5 is 0 and M10 is above 0. Hourly step counts
+    are 0 through a night without a step, so on steps RA is often 1 and then
+    says only that the least active 5 hours held no step.
+
+    Where hours of the average day are missing, each run is averaged over
+    the hours it has, M10 can then fall below L5, and RA below 0.
+
+    RA depends on where the signal's zero lies, so compare it only within
+    one signal: a pulse rate never comes near 0, and its RA is small.
+
+    Examples
+    --------
+    The examples use a demo dataset of 20 invented people, each recorded for
+    several months with a wristband that reports hourly steps and, for 18 of
+    them, pulse rate. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    One participant's first week of hourly pulse rate, as an array with a
+    row for each day and a column for each hour, and its average day:
+
+    >>> import numpy as np
+    >>> from riseup.preprocessing import compute_ra, read_canonical_tables
+    >>> epochs = read_canonical_tables(
+    ...     "riseup-demo-study",
+    ...     tables=["epochs"],
+    ...     epoch_length_s=3600,
+    ...     participant_ids=["demo-006"],
+    ... )["epochs"]
+    >>> week = epochs[epochs["timestamp"] < "2025-01-29"]
+    >>> week = week.assign(day=week["timestamp"].dt.date, hour=week["timestamp"].dt.hour)
+    >>> hourly = week.pivot(index="day", columns="hour", values="hr_avg").to_numpy()
+    >>> average_day = np.nanmean(hourly, axis=0)
+    >>> round(compute_ra(average_day), 2)
+    0.14
+
+    The same week's steps: this person took no step between 01:00 and
+    07:00, so L5 is 0 and RA is 1:
+
+    >>> steps = week.pivot(index="day", columns="hour", values="steps").to_numpy()
+    >>> compute_ra(np.nanmean(steps, axis=0))
+    1.0
     """
     result = compute_l5_m10(mean_profile)
     if result is None:
@@ -234,57 +430,114 @@ def compute_ra(mean_profile: np.ndarray) -> float | None:
 
 
 def compute_iv(raw_hourly: np.ndarray) -> float | None:
-    """
-    Intradaily Variability — within-day fragmentation of the rhythm.
+    """Compute intradaily variability (IV) from a window's hourly values.
 
-    IV = mean(diff(x)²) / var(x, ddof=0)
+    Intradaily variability says how fragmented a rest-activity rhythm is: how
+    large the changes from one hour to the next are, compared with the
+    overall variation of the hourly values. A person who is active by day
+    and still by night changes level twice a day, and has a low IV; frequent
+    switches between rest and activity raise it. The measure is that of
+    Witting et al. (1990), with RISE UP's own rule for missing hours (see
+    Notes).
 
-    where x is the full sequential hourly series across all days in the
-    window, with days concatenated in chronological order (see this
-    module's docstring for ``raw_hourly``'s full contract). Consecutive
-    differences cross real day boundaries (hour 23 of day d → hour 0 of
-    day d+1), which is essential for capturing overnight fragmentation.
-
-    where ``var`` is the **population** variance (``ddof=0``). This matches
-    the literal van Someren (1996) formulation and GGIR's ``g.IVIS.R``;
-    pyActigraphy uses the sample variance (``ddof=1``) instead and so runs
-    low by ``(n-1)/n``. See the inline note at the denominator.
-
-    Note: this is NOT computed on the 24-bin mean diurnal profile. Using
-    the mean profile would collapse all day-to-day information and make
-    the day-boundary transitions meaningless.
-
-    Gap handling: a diff is only taken between two
-    positions that are genuinely adjacent in time. Naively dropping every
-    NaN out of the flattened sequence before diffing -- what an earlier
-    version of this function did -- silently treats two hours as adjacent
-    even when a missing hour, or an entire invalid/missing day, separates
-    them in real time, which inflates or deflates IV. Per this module's
-    ``raw_hourly`` contract, an invalid/missing day is a full NaN row
-    (never dropped from the array by the caller), so gaps of any size are
-    visible here and both diff endpoints must be real (non-NaN) for that
-    diff to count. On a window with no missing data at all, this reduces
-    to byte-identical output to the pre-fix formula. The mean is over the
-    pairs actually observed; GGIR's ``g.IVIS`` drops the same pairs but
-    still divides by ``N - 1``, which reads isolated missing hours as
-    smoothness (mean error -0.14 against the complete data when 19:00 and
-    10 % of hours are missing).
+    ``python -m riseup.run.windowing`` and
+    ``riseup.preprocessing.extract_classical_features`` compute it for every
+    window, as the column ``IV``, from an array they build themselves. Call
+    this function to compute it on hourly values of your own.
 
     Parameters
     ----------
-    raw_hourly : np.ndarray, shape (n_days, 24)
-        Raw hourly values, one row per calendar day in the window (in
-        chronological order, including invalid/missing days as an all-NaN
-        row -- see this module's docstring). 24 columns for hours 0-23;
-        an individual missing/invalid hour within an otherwise-valid day
-        is also NaN.
+    raw_hourly : numpy.ndarray, shape (n_days, 24)
+        The hourly values, in the signal's own unit and not transformed: one
+        row for each calendar day, in calendar order, and one column for each
+        hour of the day, hour 0 (midnight to 01:00) first. ``NaN`` marks a
+        missing hour. A day with no usable hour keeps its row, filled with
+        ``NaN``: do not leave the row out, since the function reads the rows
+        as one series, day after day, and a dropped row would make the hours
+        on either side of the missing day look like neighbours. In a build,
+        an hour's value is the signal's mean over the hour's worn epochs, and
+        the hours that are not valid, and every hour of a day that is not
+        valid, are ``NaN``.
 
     Returns
     -------
     float or None
-        IV value (≥ 0), or None if fewer than 2 valid observations, no
-        genuinely adjacent valid pair exists, or the series has zero
-        variance (completely flat).
+        IV, 0 or more; higher means more fragmented. ``None`` when it cannot
+        be computed: ``raw_hourly`` is not an array with 24 columns, it holds
+        fewer than two values, no two values follow each other in time, or
+        every value is the same.
+
+    Raises
+    ------
+    ValueError
+        If ``raw_hourly`` holds something that is not a number, such as text.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.compute_is``: how alike the days are.
+    - ``riseup.preprocessing.compute_l5_m10``: the least active 5 hours and
+      the most active 10 hours of the average day.
+    - ``riseup.preprocessing.fit_cosinor_series``: a 24-hour cosine fitted to
+      the same array.
+    - ``riseup.preprocessing.extract_classical_features``: computes every
+      window's features for one participant.
+
+    Notes
+    -----
+    With x_1, ..., x_{24D} the values of the D days as one series in time
+    order, O the observed pairs (d, h) of day and hour, N their number, x̄
+    the mean of every observed value, and P the positions i at which x_i and
+    x_{i+1} are both observed:
+
+    ```text
+    IV = [ (1/|P|) Σ_{i in P} (x_{i+1} - x_i)² ] / [ (1/N) Σ_{(d,h) in O} (x_{d,h} - x̄)² ]
+    ```
+
+    The mean squared change between successive hours, divided by the
+    variance of the hourly values. The page *Circadian and descriptive
+    features* of the user guide gives the same formula with its reading.
+
+    When nothing is missing, |P| = N - 1 and this is the formula of Witting
+    et al. (1990): N Σ (x_i - x_{i-1})² / ((N - 1) Σ (x_i - x̄)²). The
+    differences run across midnight, from hour 23 of one day to hour 0 of
+    the next. A difference is taken only between two observed hours that
+    follow each other, never across a missing hour or a missing day, and the
+    sum is divided by the number of differences taken: RISE UP's own rule,
+    since the papers do not say how to compute IV once hours are missing.
+
+    van Someren et al. (1999) give two landmarks: IV is near 0 for a perfect
+    sine wave and about 2 for Gaussian noise.
+
+    Examples
+    --------
+    The examples use a demo dataset of 20 invented people, each recorded for
+    several months with a wristband that reports hourly steps and, for 18 of
+    them, pulse rate. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    One participant's first week of hourly steps, as an array with a row for
+    each day and a column for each hour:
+
+    >>> from riseup.preprocessing import compute_iv, read_canonical_tables
+    >>> epochs = read_canonical_tables(
+    ...     "riseup-demo-study",
+    ...     tables=["epochs"],
+    ...     epoch_length_s=3600,
+    ...     participant_ids=["demo-006"],
+    ... )["epochs"]
+    >>> week = epochs[epochs["timestamp"] < "2025-01-29"]
+    >>> week = week.assign(day=week["timestamp"].dt.date, hour=week["timestamp"].dt.hour)
+    >>> hourly = week.pivot(index="day", columns="hour", values="steps").to_numpy()
+    >>> hourly.shape
+    (7, 24)
+    >>> round(compute_iv(hourly), 2)
+    1.35
+
+    One hour of the week has no row in the table, and is ``NaN`` in the
+    array; the two differences that would touch it are not taken.
     """
     X = np.asarray(raw_hourly, dtype=float)
     if X.ndim != 2 or X.shape[1] != 24:
@@ -312,7 +565,18 @@ def compute_iv(raw_hourly: np.ndarray) -> float | None:
 
     # Only count a diff between two positions that are BOTH real
     # observations -- this is what stops a diff from silently bridging a
-    # missing hour or an invalid/missing day.
+    # missing hour or an invalid/missing day. Dropping every NaN out of the
+    # flattened sequence before diffing would treat two hours as adjacent even
+    # when a missing hour, or an entire invalid/missing day, separates them in
+    # real time, which inflates or deflates IV. An invalid/missing day is a
+    # full NaN row (never dropped from the array by the caller), so gaps of
+    # any size are visible here. The mean is over the pairs actually observed;
+    # GGIR's ``g.IVIS`` drops the same pairs but still divides by ``N - 1``,
+    # which reads isolated missing hours as smoothness (mean error -0.14
+    # against the complete data when 19:00 and 10 % of hours are missing).
+    #
+    # Not computed on the 24-value average day: that would collapse all
+    # day-to-day information and make the day-boundary transitions meaningless.
     pair_valid = valid[:-1] & valid[1:]
     if not np.any(pair_valid):
         return None
@@ -326,54 +590,120 @@ def compute_is(
     mean_profile: np.ndarray,
     raw_hourly: np.ndarray,
 ) -> float | None:
-    """
-    Interdaily Stability -- day-to-day consistency of the rest-activity pattern.
+    """Compute interdaily stability (IS) from a window's hourly values.
 
-    IS = Σ_h n_h (x̄_h - x̄)² / Σ_{h,d} (x_{h,d} - x̄)²
+    Interdaily stability says how alike the days of a recording are: the
+    share of the variance of the hourly values that the *average day*
+    accounts for, the average day being the mean of each hour of the day over
+    the days. It is 1 when every day repeats the average day exactly, and it
+    falls as the days differ from one another. The measure is that of
+    Witting et al. (1990), with RISE UP's own rule for missing hours (see
+    Notes).
 
-    the share of the window's variance explained by hour of day (the
-    between-hour sum of squares over the total sum of squares). Higher IS
-    means a more consistent, repeating 24-hour pattern across days.
-
-    **Rule, and its reason.** On complete data, where every hour of day has
-    ``n_days`` observations, this is *exactly* van Someren's
-    ``N · Σ_h (x̄_h - x̄)² / (24 · Σ (x - x̄)²)`` and GGIR's ``g.IVIS``. They
-    part only when observations are missing, and then van Someren's form
-    weights every hour-of-day equally in the numerator while the denominator
-    counts the hours actually observed -- so when the missing hours cluster at
-    one time of day (nights without the device, a daily charging slot) it is
-    no longer a share of variance at all and can exceed 1. Weighting each
-    hour's squared deviation by its own count keeps IS the share it is
-    defined to be, bounded in ``[0, 1]``, and needs no special case for an
-    empty hour-of-day bin (``n_h = 0`` contributes nothing). Measured against
-    the complete-data value over 2,000 simulated 7-day windows per missing
-    pattern, it has the
-    smallest bias and error of the forms in use -- van Someren's equal-weight
-    form over the populated bins, GGIR's profile-mean form, pyActigraphy's
-    ``ddof=1`` ratio: mean error -0.024 against +0.104, +0.051 and +0.095 when
-    four nights in seven are missing, +0.014 against +0.088, +0.061 and +0.094
-    on an AoU-like pattern.
+    ``python -m riseup.run.windowing`` and
+    ``riseup.preprocessing.extract_classical_features`` compute it for every
+    window, as the column ``IS``, from arrays they build themselves. Call
+    this function to compute it on hourly values of your own.
 
     Parameters
     ----------
-    mean_profile : np.ndarray, shape (24,)
-        Mean hourly value at hours 0-23, derived from ``raw_hourly``
-        (``mean_profile[h] = nanmean(raw_hourly[:, h])``) so that ``x̄_h`` is
-        consistent with the counts. ``NaN`` marks an hour of day with no valid
-        observation; how many may be missing before the window is rejected is
-        the caller's decision -- ``windowing/classical.py``'s
-        ``min_populated_profile_bins`` gate.
-    raw_hourly : np.ndarray, shape (n_days, 24)
-        Raw hourly values, one row per calendar day in the window (see this
-        module's docstring for the full ``raw_hourly`` contract), 24 columns
-        for hours 0-23. Missing/invalid hours (and entire invalid/missing
-        days) are ``NaN``.
+    mean_profile : numpy.ndarray, shape (24,)
+        The average day of ``raw_hourly``: for each hour of the day, the mean
+        of that hour's values over the days that have one, which is
+        ``numpy.nanmean(raw_hourly, axis=0)``. ``NaN`` marks an hour of the
+        day that no day observed. Pass the column means of ``raw_hourly``
+        and nothing else: only then is the result a share of variance, from
+        0 to 1.
+    raw_hourly : numpy.ndarray, shape (n_days, 24)
+        The hourly values, in the signal's own unit and not transformed: one
+        row for each calendar day and one column for each hour of the day,
+        hour 0 (midnight to 01:00) first. ``NaN`` marks a missing hour, and a
+        day with no usable hour is a row of ``NaN``. In a build, an hour's
+        value is the signal's mean over the hour's worn epochs, and the hours
+        that are not valid, and every hour of a day that is not valid, are
+        ``NaN``.
 
     Returns
     -------
     float or None
-        IS in ``[0, 1]``, or ``None`` if a shape is wrong, nothing is valid,
-        or the window has zero variance.
+        IS, from 0 to 1 when ``mean_profile`` holds the column means of
+        ``raw_hourly``. ``None`` when it cannot be computed:
+        ``mean_profile`` is not an array of 24 values, ``raw_hourly`` is not
+        an array with 24 columns, no hour of the day holds a value, or every
+        value is the same.
+
+    Raises
+    ------
+    ValueError
+        If either array holds something that is not a number, such as text.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.compute_iv``: how fragmented the rhythm is, from
+      the same array.
+    - ``riseup.preprocessing.compute_l5_m10``: the least active 5 hours and
+      the most active 10 hours of the average day.
+    - ``riseup.preprocessing.fit_cosinor_series``: a 24-hour cosine fitted to
+      the same array.
+    - ``riseup.preprocessing.extract_classical_features``: computes every
+      window's features for one participant.
+
+    Notes
+    -----
+    With x_{d,h} the value of day d at hour h, O the observed pairs (d, h),
+    n_h the number of days on which hour h is observed, x̄_h the average day
+    at hour h, and x̄ the mean of every observed value:
+
+    ```text
+    IS = Σ_h n_h (x̄_h - x̄)² / Σ_{(d,h) in O} (x_{d,h} - x̄)²
+    ```
+
+    The numerator's sum runs over the hours of the day that are observed at
+    least once. The page *Circadian and descriptive features* of the user
+    guide gives the same formula with its reading.
+
+    When every hour is observed, n_h is the number of days D, and this is
+    the formula of Witting et al. (1990): N Σ_h (x̄_h - x̄)² / (24 Σ (x - x̄)²),
+    with N = 24 D the number of values. Counting each hour of the day by its
+    own number of observations is RISE UP's own rule for missing hours, on
+    which the papers are silent: it keeps IS a share of variance, between 0
+    and 1, however the missing hours fall.
+
+    A short window does not reach 0: seven complete days of Gaussian noise
+    give 0.14 on average.
+
+    Examples
+    --------
+    The examples use a demo dataset of 20 invented people, each recorded for
+    several months with a wristband that reports hourly steps and, for 18 of
+    them, pulse rate. Make it first, in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-study --kind longitudinal --participants 20
+    ```
+
+    One participant's first week of hourly steps, as an array with a row for
+    each day and a column for each hour, and its average day:
+
+    >>> import numpy as np
+    >>> from riseup.preprocessing import compute_is, read_canonical_tables
+    >>> epochs = read_canonical_tables(
+    ...     "riseup-demo-study",
+    ...     tables=["epochs"],
+    ...     epoch_length_s=3600,
+    ...     participant_ids=["demo-006"],
+    ... )["epochs"]
+    >>> week = epochs[epochs["timestamp"] < "2025-01-29"]
+    >>> week = week.assign(day=week["timestamp"].dt.date, hour=week["timestamp"].dt.hour)
+    >>> hourly = week.pivot(index="day", columns="hour", values="steps").to_numpy()
+    >>> hourly.shape
+    (7, 24)
+    >>> average_day = np.nanmean(hourly, axis=0)
+    >>> round(compute_is(average_day, hourly), 2)
+    0.45
+
+    The average day accounts for a little under half of the variance of this
+    week's hourly steps.
     """
     x_bar_h = np.asarray(mean_profile, dtype=float)
     X = np.asarray(raw_hourly, dtype=float)  # shape (n_days, 24)
@@ -383,6 +713,23 @@ def compute_is(
     if X.ndim != 2 or X.shape[1] != 24:
         return None
 
+    # The rule, and its reason. On complete data, where every hour of day has
+    # ``n_days`` observations, this is exactly Witting's
+    # ``N · Σ_h (x̄_h - x̄)² / (24 · Σ (x - x̄)²)``. The two part only when
+    # observations are missing, and then the paper's form weights every
+    # hour-of-day equally in the numerator while the denominator counts the
+    # hours actually observed -- so when the missing hours cluster at one time
+    # of day (nights without the device, a daily charging slot) it is no
+    # longer a share of variance at all and can exceed 1. Weighting each
+    # hour's squared deviation by its own count keeps IS the share it is
+    # defined to be, bounded in ``[0, 1]``, and needs no special case for an
+    # empty hour-of-day bin (``n_h = 0`` contributes nothing). Measured against
+    # the complete-data value over 2,000 simulated 7-day windows per missing
+    # pattern, it has the smallest bias and error of the forms compared -- the
+    # equal-weight form over the populated bins, GGIR's profile-mean form, a
+    # ratio of sample variances (``ddof=1``): mean error -0.024 against +0.104,
+    # +0.051 and +0.095 when four nights in seven are missing, +0.014 against
+    # +0.088, +0.061 and +0.094 on a pattern like a consumer tracker's.
     n_h = np.sum(~np.isnan(X), axis=0)  # valid observations per hour of day
     populated = (n_h > 0) & ~np.isnan(x_bar_h)
     if not np.any(populated):

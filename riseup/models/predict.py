@@ -224,6 +224,11 @@ def predict(
     ``byte_budget`` is the budget the run was allowed, ``None`` when it was
     lifted; recorded as ``byte_budget_bytes``, not hashed.
 
+    ``overwrite_run`` discards a complete prediction of this plan and redoes it, but only once this call holds the
+    run marker, and only if the directory still holds a complete run then (``runs.recorded_state``, re-read under
+    the marker; ``runs.clear_run_dir``): a refusal before that point, or another run taking the marker first, leaves
+    it whole.
+
     Returns
     -------
     dict
@@ -233,6 +238,8 @@ def predict(
     ------
     pretrain.RunComplete
         This prediction already exists and ``overwrite_run`` is False.
+    run_marker.RunInProgress
+        A live run holds the directory, or one on another machine does.
     """
     import torch
     from tqdm.auto import tqdm
@@ -242,12 +249,8 @@ def predict(
     root, filesystem = plan_.planned.root, plan_.planned.filesystem
     base, base_filesystem = (root, filesystem) if output_dir is None else paths.resolve(output_dir)
     directory = runs.run_dir(base, plan_.run_id)
-    state = runs.run_state(directory, filesystem=base_filesystem)
-    if state == "complete":
-        if not overwrite_run:
-            existing = runs.read_manifest(directory, filesystem=base_filesystem) or {}
-            raise pretrain_verb.RunComplete(plan_.run_id, directory, existing.get("code_version"))
-        paths.remove_tree(directory, base_filesystem)
+    if runs.run_state(directory, filesystem=base_filesystem) == "complete" and not overwrite_run:
+        raise pretrain_verb._run_complete(plan_.run_id, directory, base_filesystem)
 
     train_config = plan_.source_manifest["train_config"]
     objective = registry.OBJECTIVES.build(train_config["objective"], **train_config["objective_params"])
@@ -262,6 +265,14 @@ def predict(
     paths.mkdir(directory, base_filesystem)
 
     with run_marker.hold(directory, command=command or "predict", filesystem=base_filesystem):
+        # Read again under the marker, which no other run can now hold: a complete prediction is discarded only by
+        # the run holding the marker, never while another run writes it, nor by a run refused before this point.
+        state = runs.recorded_state(directory, filesystem=base_filesystem)
+        if state == "complete" and not overwrite_run:
+            raise pretrain_verb._run_complete(plan_.run_id, directory, base_filesystem)
+        if state != "resumable":
+            # With no manifest, at most what a clear killed midway left: the clear is finished.
+            runs.clear_run_dir(directory, filesystem=base_filesystem)
         resolved = devices.resolve_device(device)
         model = _load_model(plan_, device=resolved, base_filesystem=base_filesystem)
         loader = pretrain_verb.make_loader(

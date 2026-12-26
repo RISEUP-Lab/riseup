@@ -73,7 +73,7 @@ class Weights:
         hashed spec.
     licence : str
         Of the weights, from the model card's metadata (checked 2026-10-08,
-        again at the pinned commits 2026-11-09); for weights RISE UP converted
+        again at the pinned commits 2026-11-09; Chronos-3's on 2026-12-14); for weights RISE UP converted
         and keeps on Hugging Face (PAT), from the authors' repository's licence.
     code_licence : str
         Of the package that runs them.
@@ -171,6 +171,15 @@ WEIGHTS: dict[str, Weights] = {}
 #: Each embedder's card, by key.
 CARDS: dict[str, Card] = {}
 
+#: The libraries that compute each embedder's numbers, by key, as the **distributions** pip installs them
+#: (``chronos-forecasting``, not the import name ``chronos``): what an embedding run records the versions of
+#: (``foundation.cache.compute``, the manifest's ``packages``) beside the packages every run records
+#: (``models.io.runs.RECORDED_PACKAGES``, torch among them), so a cached run reused under another release of one of
+#: them says so (``runs.version_drift``). The embedder's own package, the libraries it builds on to compute or load,
+#: and ``huggingface-hub``, which finds the checkpoint (``foundation.weights``). One declaration per embedder, given
+#: at :func:`_register`.
+LIBRARIES: dict[str, tuple[str, ...]] = {}
+
 #: What every embedder's builder takes beside its own parameters: the window's
 #: shape, as for a trained model (``registry.INPUT_SHAPE_KWARGS``).
 INPUT_SHAPE_KWARGS: tuple[str, ...] = registry.INPUT_SHAPE_KWARGS
@@ -190,7 +199,7 @@ MOMENT_INSTALL: str = ('pip install "momentfm @ git+https://github.com/moment-ti
 BY_HAND: dict[str, str] = {}
 
 
-def _register(key: str, *, builder: str, summary: str, requires: tuple[str, ...],
+def _register(key: str, *, builder: str, summary: str, requires: tuple[str, ...], libraries: tuple[str, ...],
               params: tuple[str, ...], weights: Weights, notes: str, card: Card,
               by_hand: str | None = None) -> None:
     if weights.licence not in PERMITTED_LICENCES or weights.code_licence not in PERMITTED_LICENCES:
@@ -217,6 +226,7 @@ def _register(key: str, *, builder: str, summary: str, requires: tuple[str, ...]
     )
     WEIGHTS[key] = weights
     CARDS[key] = card
+    LIBRARIES[key] = tuple(libraries)
     if by_hand is not None:
         BY_HAND[key] = by_hand
 
@@ -241,13 +251,14 @@ _CHECKED = "2026-11-09"
 #   random forest on each layer's embeddings, accuracy averaged over the 128 UCR classification datasets, is about
 #   0.80 at Chronos-2's layer 4 and lowest, about 0.735, at its final layer 12 ("their final layers appear to be
 #   more specialized for forecasting"); Chronos2Pipeline.embed returns that final layer (after the encoder's last
-#   block and final layer norm, chronos-forecasting 2.3.2), which the adapter reads; and Table 6 (no health or
+#   block and final layer norm, chronos-forecasting 2.3.2 and 3.0.0), which the adapter reads; and Table 6 (no health or
 #   wearable dataset).
 _register(
     "chronos2",
     builder="riseup.models.foundation.chronos2:Chronos2Embedder",
     summary="Amazon Chronos-2 (120 M): multivariate, NaN-masked; 768 numbers per channel.",
     requires=("torch", "chronos"),
+    libraries=("chronos-forecasting", "transformers", "huggingface-hub"),
     params=("pooling",),
     weights=Weights(
         repo_id="amazon/chronos-2",
@@ -275,6 +286,68 @@ _register(
                        "from is a health or wearable recording."),
     ),
 )
+
+# Chronos-3's cards. There is no paper yet (the model card links a blog post only), so every value is from the model
+# cards amazon/chronos-3-{small,tiny} at the pinned commits and the TRAINING_DATA.md beside them. Sources, read
+# 2026-12-14:
+# - name, maker: the model card's size table ("chronos-3-small", "chronos-3-tiny"); the repositories are Amazon's.
+# - reference, url: the model card at the pinned commit, which says what the paper would (no paper exists yet).
+# - parameters: the model card's size table, "156M" (small) and "25M" (tiny).
+# - trained_on: the model card, "trained on a mix of real-world and synthetic data", and TRAINING_DATA.md's source
+#   table (about 75 rows): electricity grids and smart meters, wind farms and solar, transport and traffic, weather,
+#   climate and hydrology, computing clusters and cloud services, retail, web and Wikipedia traffic, economic,
+#   financial and official statistics, battery cycling and astronomy. Its health rows (NHS England, Public Health
+#   Scotland, the US CDC, openFDA) are public statistics about whole populations; no row is a wearable or other
+#   recording of a person's body. The amount is not stated.
+# - trained_to: the model card, "a family of pretrained time series forecasting models", forecasting quantiles.
+# - worth_knowing: the model card (no paper; the blog post its only other source) and its benchmarks (forecasting
+#   only); the training table above.
+_CHRONOS3_CHECKED = "2026-12-14"
+_CHRONOS3_CARD = dict(
+    maker="Amazon",
+    trained_on=("Public time series of electricity grids and household meters, wind and solar farms, transport and "
+                "traffic, weather, climate and rivers, computer clusters and cloud services, retail sales, web and "
+                "Wikipedia traffic, economic, financial and official statistics, battery ageing and astronomy, and "
+                "many computer-generated series. Its health series are public statistics about whole populations "
+                "(NHS England, Public Health Scotland, the US CDC and FDA)."),
+    trained_to="forecast",
+    checked=_CHRONOS3_CHECKED,
+    worth_knowing=("No paper describes it yet: what is said here is from its makers' model card. Built to forecast "
+                   "the next values, not to tell series apart, and no published result yet reads its numbers with "
+                   "the model unchanged. None of the real series it learned from is a wearable or other recording "
+                   "of a person's body."),
+)
+
+for _size, _revision, _bytes, _width, _parameters in (
+    ("small", "807c03969daac1d7048aa2af2b7dadcee11d4747", 311_325_628, 768, 156_000_000),
+    ("tiny", "2e83f1493447bff4ff28c9e810298afca3d52273", 49_500_804, 384, 25_000_000),
+):
+    _register(
+        f"chronos3_{_size}",
+        builder=f"riseup.models.foundation.chronos3:Chronos3{_size.capitalize()}Embedder",
+        summary=(f"Amazon Chronos-3-{_size} ({_parameters / 1e6:.0f} M): multivariate, NaN-masked, up to 32,768 "
+                 f"values; {_width} numbers per channel."),
+        requires=("torch", "chronos"),
+        libraries=("chronos-forecasting", "transformers", "huggingface-hub"),
+        params=("pooling",),
+        weights=Weights(
+            repo_id=f"amazon/chronos-3-{_size}",
+            revision=_revision,
+            licence="Apache-2.0",
+            code_licence="Apache-2.0",
+            size_bytes=_bytes,
+        ),
+        notes=(f"Weights Apache-2.0 (model card amazon/chronos-3-{_size}); code Apache-2.0 "
+               "(chronos-forecasting 3, without its text extras)."),
+        card=Card(
+            name=f"Chronos-3-{_size}",
+            reference=(f"No paper yet. Amazon (2026). The Chronos-3 model card, amazon/chronos-3-{_size} on Hugging "
+                       f"Face, at commit {_revision[:12]}."),
+            url=f"https://huggingface.co/amazon/chronos-3-{_size}/blob/{_revision}/README.md",
+            parameters=_parameters,
+            **_CHRONOS3_CARD,
+        ),
+    )
 
 # MOMENT-1's cards. Sources, read 2026-11-09:
 # - name, maker: the model cards AutonLab/MOMENT-1-{small,base,large} at the pinned commits ("Developed by: Auton
@@ -310,6 +383,7 @@ for _size, _revision, _bytes, _width, _parameters in (
         builder=f"riseup.models.foundation.moment:Moment{_size.capitalize()}Embedder",
         summary=f"CMU MOMENT-1-{_size}: channel by channel, padded to 512; {_width} numbers per channel.",
         requires=("torch", "momentfm"),
+        libraries=("momentfm", "transformers", "huggingface-hub"),
         params=("pooling",),
         weights=Weights(
             repo_id=f"AutonLab/MOMENT-1-{_size}",
@@ -342,6 +416,7 @@ _register(
     builder="riseup.models.foundation.mantis:MantisV2Embedder",
     summary="Mantis V2 (4.2 M): a classification encoder, univariate, no mask; 256 numbers per channel.",
     requires=("torch", "mantis"),
+    libraries=("mantis-tsfm", "safetensors", "huggingface-hub"),
     params=("pooling", "gap_fill"),
     weights=Weights(
         repo_id="paris-noah/MantisV2",
@@ -368,6 +443,73 @@ _register(
     ),
 )
 
+# TimesFM 2.5's card. The checkpoint is the transformers port (google/timesfm-2.5-200m-transformers at the pinned
+# commit), whose model card names the original (google/timesfm-2.5-200m-pytorch, read at its revision of 2025-10-02) and
+# the paper; the original's card lists the training data. TimesFM 2.5 has no paper of its own: both cards cite the
+# paper of the first TimesFM (Das et al., ICML 2024, arXiv:2310.10688). Sources, read 2026-12-14:
+# - name: the pinned card ("the official TimesFM 2.5 PyTorch release"); maker: the original's card ("Authors: Google
+#   Research").
+# - reference, url: both cards' citation and links; the pinned card for the url, being the checkpoint loaded.
+# - parameters: the checkpoint's name in both cards, "timesfm-2.5-200m" (its decoder alone, which the adapter
+#   loads, counts 198,521,280).
+# - trained_on: the original's card only, "Data": GiftEvalPretrain, Wikimedia Pageviews (cutoff Nov 2023), Google
+#   Trends top queries (cutoff end of 2022), "Synthetic and augmented data"; the amount is not stated. The pinned
+#   card lists no data, so the text names the card it comes from.
+# - trained_to: the pinned card ("pretrained decoder-only model for time-series forecasting").
+# - worth_knowing: the paper of the first TimesFM, not of 2.5; the decoder's causal attention (the transformers
+#   model's create_causal_mask); its mask built for front padding (timesfm.py, gaps filled by the makers' rule); each
+#   series shifted to start at 0, so a measure constant from a window's start is read as constant rather than as
+#   rounding noise, and a varying one moves by the unshifted path's rounding, which grows with level over spread
+#   (timesfm.py's module docstring, measured there and in test_timesfm.py).
+
+_TIMESFM_REVISION = "5a9806b9b291fad9233b5249d88263f1846304d3"
+_TIMESFM_CHECKED = "2026-12-14"
+
+_register(
+    "timesfm_2p5",
+    builder="riseup.models.foundation.timesfm:TimesFm25Embedder",
+    summary=("Google TimesFM 2.5 (200 M): a forecasting decoder, univariate, gaps filled, up to 16,384 values; "
+             "1280 numbers per channel."),
+    requires=("torch", "transformers"),
+    libraries=("transformers", "huggingface-hub"),
+    params=("pooling", "gap_fill"),
+    weights=Weights(
+        repo_id="google/timesfm-2.5-200m-transformers",
+        revision=_TIMESFM_REVISION,
+        licence="Apache-2.0",
+        code_licence="Apache-2.0",
+        size_bytes=925_187_448,
+    ),
+    notes=("Weights Apache-2.0 (model card google/timesfm-2.5-200m-transformers); code Apache-2.0 (transformers; "
+           "the makers' timesfm package, whose rule for gaps the adapter follows, is not installed)."),
+    card=Card(
+        name="TimesFM 2.5",
+        maker="Google Research",
+        reference=("No paper of its own. Das et al. (2024). A decoder-only foundation model for time-series "
+                   "forecasting. ICML 2024, arXiv:2310.10688: the first TimesFM, which the makers cite."),
+        url=f"https://huggingface.co/google/timesfm-2.5-200m-transformers/blob/{_TIMESFM_REVISION}/README.md",
+        parameters=200_000_000,
+        trained_on=("As listed on the card of the original weights, google/timesfm-2.5-200m-pytorch, which this "
+                    "checkpoint converts: public series gathered for a forecasting benchmark (GIFT-Eval's "
+                    "pre-training collection), "
+                    "page views of Wikipedia and its sister sites to November 2023, Google Trends' top searches to the "
+                    "end of 2022, and "
+                    "computer-generated and altered series; no wearable or body recording is named."),
+        trained_to="forecast",
+        checked=_TIMESFM_CHECKED,
+        worth_knowing=("Built to forecast the next values, not to tell series apart, and no paper describes this "
+                       "version. Each part of a series is read with only the parts before it, so the last part is "
+                       "the one that has read the whole window. It cannot be told which values are missing inside "
+                       "a window: RISE UP fills them first, by its makers' rule. RISE UP also subtracts each "
+                       "measure's first recorded value in the window from all its values, so a measure that holds "
+                       "one value from the start (a heart rate recorded once, a constant 63.28) is read as constant, "
+                       "as a constant zero is: the model scales each part by the spread of the values so far, which "
+                       "for most other constants is only rounding error. For a measure that varies, the vector moves "
+                       "by rounding only and becomes slightly more exact, most where a measure's level is large "
+                       "against its spread."),
+    ),
+)
+
 # PAT's cards. The model cards at RISEUP-Lab/pat-{small,medium,large}-29k are RISE UP's own (the authors' weights
 # converted to safetensors, values unchanged), so every value is from the paper (Ruan et al., IEEE J Biomed Health
 # Inform, doi:10.1109/JBHI.2026.3694809; arXiv:2411.15240v5, the accepted version) and the authors' repository
@@ -383,10 +525,10 @@ _register(
 #   (N=29,307)", the set registered here (29k); the paper §III.A (the four cycles' participants, 7,176 + 7,455 +
 #   6,907 + 7,769, each record at least 10,080 consecutive minutes) and §III.B.1 (2003-06 a hip-mounted ActiGraph
 #   AM-7164, "summed activity counts per minute"; 2011-14 a wrist-worn ActiGraph GT3X+, "triaxial measurements were
-#   summed into a single count per minute"). NHANES's documentation of the 2011-14 minute file (Physical Activity
-#   Monitor - Minute, PAXMIN_G for 2011-12): the per-minute value is PAXMTSM, "MIMS triaxial value for the minute", the
-#   sum of the three axes' Monitor-Independent Movement Summary units, not activity counts (pat.py's docstring says
-#   the same).
+#   summed into a single count per minute", no unit named: the card says so). NHANES's documentation of the 2011-14
+#   minute file (Physical Activity Monitor - Minute, PAXMIN_G for 2011-12): the per-minute value is PAXMTSM, "MIMS
+#   triaxial value for the minute", the sum of the three axes' Monitor-Independent Movement Summary units, not
+#   activity counts (pat.py's docstring says the same); the card credits the unit to it.
 # - trained_to: the paper §III.D, a masked autoencoder reconstructing the hidden minutes (mean squared error), with
 #   90 % of a week's patches hidden (Supplementary Table 1).
 # - worth_knowing: §III.B.1 (the devices' own per-minute summaries only, never another measure), with NHANES's
@@ -406,19 +548,20 @@ _PAT_CARD = dict(
     url="https://arxiv.org/abs/2411.15240",
     trained_on=("A week of movement, one value per minute, from each of 29,307 people in the US National Health and "
                 "Nutrition Examination Survey (NHANES, 2003 to 2006 and 2011 to 2014): activity counts from a hip-worn "
-                "ActiGraph AM-7164 in the earlier years, and in the later ones a wrist-worn ActiGraph GT3X+'s movement "
-                "units in its three directions, added into one value."),
+                "ActiGraph AM-7164 in the earlier years, and in the later ones a wrist-worn ActiGraph GT3X+'s three "
+                "directions summed into one value a minute. The makers' paper gives that value no unit; NHANES's "
+                "documentation gives it in Monitor-Independent Movement Summary (MIMS) units."),
     trained_to="fill_in",
     checked=_PAT_CHECKED,
     worth_knowing=("It learned from the ActiGraph devices' own per-minute movement summaries only (activity counts on "
-                   "the hip-worn device, summed movement units on the wrist-worn one), never from ENMO or another "
-                   "device's measure, and its makers tested it on those alone. They compared each minute with the same "
-                   "minute in other people wearing the same device, to lessen the differences between devices, and "
-                   "note that some remain. This version also learned from the 2013 to 2014 recordings its makers "
-                   "tested on: their published results are for another version, trained without those recordings "
-                   "(the makers' 21k set, which they recommend for a study of the 2013 to 2014 recordings; not offered "
-                   "here), and a study of NHANES recordings from 2003 to 2014 includes people this one has already "
-                   "seen."),
+                   "the hip-worn device, the three directions summed on the wrist-worn one), never from ENMO or "
+                   "another device's measure, and its makers tested it on those alone. They compared each minute with "
+                   "the same minute in other people wearing the same device, to lessen the differences between "
+                   "devices, and note that some remain. This version also learned from the 2013 to 2014 recordings "
+                   "its makers tested on: their published results are for another version, trained without those "
+                   "recordings (the makers' 21k set, which they recommend for a study of the 2013 to 2014 recordings; "
+                   "not offered here), and a study of NHANES recordings from 2003 to 2014 includes people this one "
+                   "has already seen."),
 )
 
 for _size, _letter, _revision, _bytes, _parameters in (
@@ -432,6 +575,7 @@ for _size, _letter, _revision, _bytes, _parameters in (
         summary=(f"Dartmouth PAT-{_letter} ({_parameters / 1e6:.2f} M): movement only, one value a minute, at most a "
                  "week, each minute z-scored on people; 96 numbers per channel."),
         requires=("torch", "safetensors"),
+        libraries=("safetensors", "huggingface-hub"),
         params=("pooling",),
         weights=Weights(
             repo_id=f"RISEUP-Lab/pat-{_size}-29k",
@@ -454,6 +598,13 @@ def weights_for(key: str) -> Weights:
     """The pinned checkpoint of one embedder, refusing an unknown key by name."""
     EMBEDDERS.get(key)
     return WEIGHTS[key]
+
+
+def libraries_for(key: str) -> tuple[str, ...]:
+    """The distributions computing one embedder's numbers (:data:`LIBRARIES`), refusing an unknown key by name;
+    none for an embedder registered without :func:`_register`."""
+    EMBEDDERS.get(key)
+    return LIBRARIES.get(key, ())
 
 
 def card_for(key: str) -> Card:
@@ -492,6 +643,7 @@ __all__ = [
     "FOUNDATION_EXTRA",
     "INPUT_SHAPE_KWARGS",
     "LAYOUT",
+    "LIBRARIES",
     "MOMENT_INSTALL",
     "PERMITTED_LICENCES",
     "TRAINED_TO",
@@ -499,6 +651,7 @@ __all__ = [
     "Weights",
     "card_for",
     "install_words",
+    "libraries_for",
     "unavailable_words",
     "weights_for",
 ]

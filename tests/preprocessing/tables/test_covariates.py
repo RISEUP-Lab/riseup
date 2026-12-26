@@ -197,6 +197,30 @@ def test_the_gate_refuses_each_dictionary_defect(entry, expected):
     assert any(expected in issue for issue in issues), issues
 
 
+def test_the_gate_names_columns_names_and_keys_in_words_not_python_lists():
+    """The covariates' gate and its dictionary's: names separated by commas, a value that a file holds quoted."""
+    (missing,) = cv.check_covariates(_example().drop(columns=["name", "value"]), DICTIONARY)
+    assert missing == "covariates: missing required column(s) name, value. Required: participant_id, date, name, value."
+    duplicated = cv.check_covariates(pd.concat([_example(), _example().iloc[[0]]], ignore_index=True), DICTIONARY)
+    assert any(i.startswith("covariates: key (participant_id, date, name) must be unique") for i in duplicated)
+    entries = {**DICTIONARY, "a": {"kind": "event"}, "b": 3,
+               "c": {"kind": "level", "unit": None, "derived_from": [], "description": "x"}}
+    issues = cv.check_covariates(_example(), entries)
+    assert "covariates.json['a']: keys must be exactly kind, unit, derived_from, description, got kind" in issues
+    assert "covariates.json['b']: must be a mapping with keys kind, unit, derived_from, description" in issues
+    assert "covariates.json['c']: kind must be one of measurement, event, count, got 'level'" in issues
+    table = _example().assign(name=lambda t: t["name"].replace({"event_a": "event_b"}))
+    table.loc[table["name"] == "event_b", "value"] = 2.0
+    assert cv.check_covariates(table, DICTIONARY) == [
+        "covariates: an event or count row has value 1.0; 1 row(s) of event_b do not"]
+    tokens = _example().astype({"value": object})
+    tokens.loc[[0, 6], "value"] = ["NA", "None"]
+    assert cv.check_covariates(tokens, DICTIONARY)[0].startswith(
+        "covariates: 'value' holds 'NA', 'None' on 2 row(s) of 2 participant(s): ")
+    with pytest.raises(cv.CovariateSetError, match="not in covariates.json: bmi, height$"):
+        cv.check_set(DICTIONARY, ["weight", "bmi", "height"], FAMILIES)
+
+
 def test_a_name_ending_in_the_missing_suffix_is_refused():
     entry = {"kind": "event", "unit": None, "derived_from": [], "description": "x"}
     issues = cv.check_covariates(_example(), {**DICTIONARY, "weight__missing": entry})
@@ -250,7 +274,7 @@ def test_set_conflicts_is_the_intersection_and_never_raises_on_one():
 
 
 def test_check_set_refuses_a_conflict_naming_the_covariate_and_family():
-    with pytest.raises(cv.CovariateSetError, match=r"'event_a' is derived from \['condition_a'\]"):
+    with pytest.raises(cv.CovariateSetError, match=r"'event_a' is derived from condition_a, which decide"):
         cv.check_set(DICTIONARY, ["weight", "event_a"], ["condition_a"])
     # The same set is allowed where the family decides nothing.
     cv.check_set(DICTIONARY, ["weight", "event_a"], ["condition_c", "group_x"])
@@ -261,12 +285,12 @@ def test_check_set_allows_an_exempt_only_set():
 
 
 def test_an_exemption_cannot_ride_inside_a_larger_set():
-    with pytest.raises(cv.CovariateSetError, match="only exempt names; not exempt: \\['weight'\\]"):
+    with pytest.raises(cv.CovariateSetError, match="only exempt names; not exempt: weight$"):
         cv.check_set(DICTIONARY, ["weight", "contact_day"], ["condition_a"], exempt=["contact_day"])
 
 
 def test_an_exempt_name_the_set_does_not_read_is_refused():
-    with pytest.raises(cv.CovariateSetError, match="does not read: \\['event_a'\\]"):
+    with pytest.raises(cv.CovariateSetError, match="does not read: event_a$"):
         cv.check_set(DICTIONARY, ["contact_day"], ["condition_a"], exempt=["contact_day", "event_a"])
 
 
@@ -451,6 +475,111 @@ def test_read_covariates_can_read_only_some_names(tmp_path, fmt):
         cv.read_covariates(tmp_path, names="weight")
 
 
+def _write_text(root, rows, fmt):
+    sep = "\t" if fmt == "tsv" else ","
+    (root / f"covariates.{fmt}").write_text(
+        sep.join(schema.COVARIATES_COLUMNS) + "\n" + "".join(sep.join(row) + "\n" for row in rows),
+        encoding="utf-8", newline="\n")
+    (root / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_text_files_date_in_iso_basic_form_is_read_as_that_day(tmp_path, fmt):
+    """``20250218`` is the 18th of February 2025, not a number read as nanoseconds after 1970."""
+    _write_text(tmp_path, [["p1", "2020-01-01", "weight", "30.0"], ["p2", "20250218", "weight", "32.0"]], fmt)
+    table, dictionary = cv.read_covariates(tmp_path)
+    assert str(table["date"].dtype) == "datetime64[ns]"
+    assert table["date"].tolist() == [pd.Timestamp("2020-01-01"), pd.Timestamp("2025-02-18")]
+    cv.assert_covariates(table, dictionary)
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+@pytest.mark.parametrize("written", ["03/04/2025", "2025", "2025-04-03T00:00:00Z"])
+def test_a_text_files_date_in_another_form_is_left_as_written_and_named_by_its_row(tmp_path, fmt, written):
+    """Never read as a day it might not be (``03/04/2025`` was read month first, as the 4th of March, and
+    passed): the reader leaves the column as written, and the check names the row instead of the type."""
+    _write_text(tmp_path, [["p1", "2020-01-01", "weight", "30.0"], ["p1", written, "weight", "31.0"],
+                           ["p2", "05/04/2025" if written == "03/04/2025" else "2020-06-01", "weight", "32.0"]], fmt)
+    table, dictionary = cv.read_covariates(tmp_path)
+    assert table["date"].tolist()[:2] == ["2020-01-01", written]
+    problems = cv.check_covariates(table, dictionary)
+    [dates] = [p for p in problems if "'date'" in p]
+    assert dates.startswith("covariates: 'date' holds a value that is not a calendar date in ISO 8601 without a "
+                            "time zone on ")
+    assert f"row 2 ({written!r})" in dates
+    assert "counting the table's first row as row 1 (the file's first row of values, when every name was read)" in dates
+    if written == "03/04/2025":
+        assert "on 2 row(s): row 2 ('03/04/2025'), row 3 ('05/04/2025')," in dates
+    assert not any("wrong dtype" in p for p in problems), problems
+    with pytest.raises(schema.SchemaError, match="'date' holds a value that is not a calendar date"):
+        cv.assert_covariates(table, dictionary)
+
+
+def test_a_date_named_by_its_row_still_lets_the_other_columns_types_be_checked(tmp_path):
+    table = _example().astype({"date": object, "value": object})
+    table.loc[0, "date"] = "03/04/2025"
+    problems = cv.check_covariates(table, DICTIONARY)
+    assert len(problems) == 2 and "row 1 ('03/04/2025')" in problems[0]
+    assert "wrong dtype(s) -- value: expected 'float64'" in problems[1] and "date:" not in problems[1]
+    # With the other types right, the checks that do not read a date still run.
+    table = table.astype({"value": "float64"}).assign(name=lambda f: f["name"].replace({"weight": "height"}))
+    problems = cv.check_covariates(table, DICTIONARY)
+    assert len(problems) == 2 and "row 1 ('03/04/2025')" in problems[0]
+    assert problems[1] == "covariates: 1 name(s) not in covariates.json: height"
+
+
+def test_after_a_read_of_some_names_the_rows_are_the_tables_and_the_words_say_so(tmp_path):
+    """``read_covariates(names=)`` keeps some rows, so the table's row 1 need not be the file's first row of values:
+    the words count the table's rows and say when they are the file's."""
+    _write_text(tmp_path, [["p1", "2020-01-01", "event_a", "1.0"], ["p1", "03/04/2025", "weight", "31.0"]], "csv")
+    table, dictionary = cv.read_covariates(tmp_path, names=["weight"])
+    [problem] = cv.check_covariates(table, dictionary)
+    assert "row 1 ('03/04/2025'), counting the table's first row as row 1 (the file's first row of values, when " \
+           "every name was read)" in problem
+
+
+def test_the_advice_for_a_date_in_another_form_holds_for_a_parquet_file(tmp_path):
+    """A parquet file's dates are read by the text files' rule, so the advice is the same, and names its own types."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"participant_id": ["p1"], "date": ["03/04/2025"], "name": ["weight"], "value": [1.0]}),
+                   tmp_path / "covariates.parquet")
+    (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+    table, dictionary = cv.read_covariates(tmp_path)
+    [problem] = cv.check_covariates(table, dictionary)
+    assert "row 1 ('03/04/2025')" in problem
+    assert ("Write each date in full, as 2025-02-18 or 20250218 with no time of day; a parquet file may store it as a "
+            "date or a timestamp instead.") in problem
+
+
+def test_a_date_column_the_check_cannot_key_is_reported_not_raised(tmp_path):
+    """A parquet ``date`` of lists: the check names the rows, and makes no check that would need the value as a key
+    (the table's key holds the date)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"participant_id": ["p1", "p1"], "date": pa.array([["2025-02-18"], ["2025-02-18"]]),
+                             "name": ["weight", "weight"], "value": [1.0, 2.0]}), tmp_path / "covariates.parquet")
+    (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+    table, dictionary = cv.read_covariates(tmp_path)
+    [problem] = cv.check_covariates(table, dictionary)
+    assert problem.startswith("covariates: 'date' holds a value that is not a calendar date in ISO 8601 without a "
+                              "time zone on 2 row(s): row 1 (")
+
+
+def test_pyarrow_dates_in_a_parquet_file_are_read_as_dates(tmp_path):
+    """A frame holding pyarrow's own dates, saved by pandas, reads back in that type: restored, as a label file's."""
+    import pyarrow as pa
+
+    table = _example().assign(date=lambda f: pd.array(list(f["date"].dt.date), dtype=pd.ArrowDtype(pa.date32())))
+    table.to_parquet(tmp_path / "covariates.parquet", index=False)
+    (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+    read, dictionary = cv.read_covariates(tmp_path)
+    pd.testing.assert_frame_equal(read, _example())
+    assert cv.check_covariates(read, dictionary) == []
+
+
 @pytest.mark.parametrize("fmt", ["csv", "tsv"])
 def test_a_missing_looking_value_in_a_text_file_is_named_with_the_rule(tmp_path, fmt):
     """A csv covariates table with NA in value reads as text, and the refusal says why."""
@@ -462,6 +591,68 @@ def test_a_missing_looking_value_in_a_text_file_is_named_with_the_rule(tmp_path,
     (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
     table, dictionary = cv.read_covariates(tmp_path)
     problems = cv.check_covariates(table, dictionary)
-    token = [p for p in problems if "['NA']" in p]
+    token = [p for p in problems if "'value' holds 'NA' on" in p]
     assert len(token) == 1 and "'value'" in token[0] and "2 row(s) of 2 participant(s)" in token[0]
     assert pt.MISSING_RULE in token[0] and "p1" not in token[0]
+
+
+# --- types a file did not keep are restored as a label file's are ----------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_text_files_whole_numbers_are_read_as_numbers(tmp_path, fmt):
+    """A table of events alone, its ``1`` written without a point: read as integers before, and refused."""
+    _write_text(tmp_path, [["p1", "2020-01-01", "event_a", "1"], ["p2", "2020-06-01", "event_b", "1"]], fmt)
+    table, dictionary = cv.read_covariates(tmp_path)
+    assert str(table["value"].dtype) == "float64" and table["value"].tolist() == [1.0, 1.0]
+    assert cv.check_covariates(table, dictionary) == []
+
+
+def _parquet_dates(form, days):
+    import pyarrow as pa
+
+    stamps = pd.to_datetime(pd.Series(days))
+    return {"date32": lambda: pa.array(stamps.dt.date.tolist(), pa.date32()),
+            "timestamp_us": lambda: pa.array(stamps, pa.timestamp("us")),
+            "timestamp_ns": lambda: pa.array(stamps, pa.timestamp("ns")),
+            "text": lambda: pa.array(days, pa.string())}[form]()
+
+
+@pytest.mark.parametrize("names", [None, ["weight"]])
+@pytest.mark.parametrize("value_type", ["int64", "int32", "float32", "float64"])
+@pytest.mark.parametrize("form", ["date32", "timestamp_us", "timestamp_ns", "text"])
+def test_every_form_a_parquet_file_stores_a_date_and_a_number_in_is_read(tmp_path, form, value_type, names):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    days = ["2020-01-01", "2020-06-01"]
+    pq.write_table(pa.table({"participant_id": ["p1", "p2"], "date": _parquet_dates(form, days),
+                             "name": ["weight", "weight"], "value": pa.array([30, 32], getattr(pa, value_type)())}),
+                   tmp_path / "covariates.parquet")
+    (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+    table, dictionary = cv.read_covariates(tmp_path, names=names)
+    pd.testing.assert_frame_equal(table, _table([("p1", days[0], "weight", 30.0), ("p2", days[1], "weight", 32.0)]))
+    assert cv.check_covariates(table, dictionary) == []
+    # The identity of what was read is the same whatever the file stored: a restored type moves none.
+    assert cv.source_version(table, dictionary, ["weight"]) == cv.source_version(
+        _table([("p1", days[0], "weight", 30.0), ("p2", days[1], "weight", 32.0)]), DICTIONARY, ["weight"])
+
+
+@pytest.mark.parametrize("column, stored, problem", [
+    ("date", "tz", "'date' holds a value that is not a calendar date"),
+    ("date", "number", "'date' holds a value that is not a calendar date"),
+    ("value", "text", "value: expected 'float64'"),
+    ("value", "truth", "value: expected 'float64'"),
+])
+def test_a_type_that_is_not_a_date_or_a_number_is_still_refused(tmp_path, column, stored, problem):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    arrays = {"date": _parquet_dates("date32", ["2020-01-01"]), "value": pa.array([30.0])}
+    arrays[column] = {"tz": lambda: pa.array(pd.to_datetime(["2020-01-01"]), pa.timestamp("ns", tz="UTC")),
+                      "number": lambda: pa.array([20200101]), "text": lambda: pa.array(["30"]),
+                      "truth": lambda: pa.array([True])}[stored]()
+    pq.write_table(pa.table({"participant_id": ["p1"], "name": ["weight"], **arrays}), tmp_path / "covariates.parquet")
+    (tmp_path / "covariates.json").write_text(json.dumps(DICTIONARY), encoding="utf-8", newline="\n")
+    problems = cv.check_covariates(*cv.read_covariates(tmp_path))
+    assert any(problem in p for p in problems), problems

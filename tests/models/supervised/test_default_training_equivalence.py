@@ -8,7 +8,9 @@ at its default, and compares:
 - every weight of the fitted network and every prediction on the held-out set;
 - how the loop ended: its epochs, its best epoch, whether it stopped early, and each epoch's
   training loss, tuning loss and score;
-- the parameters the model records: today's, unchanged, beside the new ones;
+- the parameters the model records: today's, unchanged, beside the new ones -- but for the LSTMs'
+  ``dropout``, whose default moved to 0 (:data:`MOVED_DEFAULTS`), a value one layer never read, so
+  the weights and predictions still match the fixture's;
 
 and the refit's path once more, its constant rate **replayed** (``rates``, how a refit is now
 fitted) instead of run.
@@ -44,6 +46,12 @@ RTOL, ATOL = 1e-3, 1e-5
 WEIGHTS_RTOL, WEIGHTS_ATOL = 1e-3, 1e-3
 
 CASES = eq.cases()
+
+#: Defaults that moved since the fixture with no effect on the fit, by model: each model's recorded value then and
+#: now. An LSTM's dropout is applied between stacked layers only (torch's ``nn.LSTM``), so at the default one layer
+#: neither value was read; the identical weights and predictions are the proof. Above one layer its default is
+#: still 0.1.
+MOVED_DEFAULTS = {key: {"dropout": (0.1, 0.0)} for key in ("lstm", "lstm_regressor")}
 
 
 @pytest.fixture(scope="module")
@@ -97,8 +105,13 @@ def test_a_seeded_fit_under_the_defaults_is_todays(case, fixture):
         old["n_epochs"], old["best_epoch"], old["stopped_early"]), name
     if exact:
         assert loop["history"] == old["history"], name
-    # Today's parameters are recorded as they were; the menus' are added beside them, at their defaults.
-    assert {k: loop["params"][k] for k in old["params"]} == old["params"], name
+    # Today's parameters are recorded as they were, but for a default that moved with no effect on the fit; the
+    # menus' are added beside them, at their defaults.
+    moved = MOVED_DEFAULTS.get(case[0], {})
+    for k, (then, now) in moved.items():
+        assert (old["params"][k], loop["params"][k]) == (then, now), (name, k)
+    assert {k: loop["params"][k] for k in old["params"] if k not in moved} == {
+        k: v for k, v in old["params"].items() if k not in moved}, name
     added = set(loop["params"]) - set(old["params"])
     assert {"optimiser", "scheduler"} <= added and "loss" in loop["params"], name
     assert (loop["params"]["optimiser"], loop["params"]["scheduler"], loop["params"]["loss"]) == (

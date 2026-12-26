@@ -328,7 +328,7 @@ def test_the_test_subsets_names_are_the_outcome_contracts_and_spelled_nowhere_el
     import pathlib
 
     import riseup.models
-    from riseup.models import explanations
+    from riseup.models.explain import explanations
     from riseup.preprocessing.outcomes import splits
 
     assert ex.SINGLE_SPLIT_SUBSETS is splits.TASK_SET_SHORT_NAMES

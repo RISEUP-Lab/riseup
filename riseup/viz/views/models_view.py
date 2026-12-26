@@ -14,6 +14,10 @@ and hands this module their answers as plain data (``viz`` imports neither ``mod
   (:mod:`riseup.viz.views.split_use` maps each design to its protocol), so ① states no fact of it; under Hold-out and
   Describe it says what is chosen and that nothing is asked, and under nested cross-validation it asks how each round
   chooses its best model, each answer with what it costs and what the experiment loader refuses under it;
+  :data:`INNER_ADVICE`, :func:`fold_sizes`, :func:`fold_sizes_words`, :func:`inner_advice_words` and
+  :func:`candidates_words` -- above that question, one fixed line of advice with the study's own sizes (how many
+  people of each group one fold holds, counted from the study's units) and how many candidate settings each round
+  compares, with no answer marked as recommended;
 - :data:`EXPERIMENT_SEED`, :data:`SEARCH_SEED` and :func:`read_only_settings` -- the seeds the page picks for the
   reader and never asks, shown read only with the other settings it does not ask, in
   three columns: the setting, its value and what it does, in Study design's words where it says them
@@ -97,6 +101,7 @@ import typing as t
 
 import pandas as pd
 
+from riseup.preprocessing import schema
 from riseup.viz.views import cohort_summary as cohort_summary_view
 from riseup.viz.views import features as features_view
 from riseup.viz.views import foundation as foundation_view
@@ -111,6 +116,10 @@ from riseup.viz.views import study_design as study_design_view
 from riseup.viz.words import plural
 
 __all__ = [
+    "KEEPS_SCORING_WORDS",
+    "LAUNCH_WEIGHTS_BUDGET_GIB",
+    "keeps_scoring_models",
+    "launch_flags",
     "ADD_CARD_READY",
     "ADD_CARD_TITLE",
     "ADD_WAIT_KIND",
@@ -118,6 +127,7 @@ __all__ = [
     "ADD_WAIT_REFUSED",
     "ADD_WAIT_SETTINGS",
     "BASELINE_NAME",
+    "CANDIDATES_LATER",
     "CARD_READY",
     "CARD_TO_FIX",
     "CHECK_WAITS_INNER",
@@ -144,11 +154,15 @@ __all__ = [
     "ENDED_WORDS",
     "EXPERIMENT_SEED",
     "FAMILIES_MISSING",
+    "REFUSED_SET_MISSING",
+    "store_option",
     "FIXED_WORDS",
+    "FOLD_PEOPLE",
     "FOCAL_WORDS",
     "HOLD_OUT_SELECTION_WORDS",
     "HOW_WORDS",
     "HYPERPARAMETER_WORDS",
+    "INNER_ADVICE",
     "INNER_QUESTION",
     "INNER_WORDS",
     "INPUTS_HEADING",
@@ -214,6 +228,7 @@ __all__ = [
     "add_card_state_words",
     "asked_settings",
     "baseline_words",
+    "candidates_words",
     "card_nights_words",
     "card_state_words",
     "card_wont_compete_words",
@@ -238,9 +253,12 @@ __all__ = [
     "demographic_none_words",
     "demographic_words",
     "families_offered",
+    "fold_sizes",
+    "fold_sizes_words",
     "gathered_sources",
     "free_name",
     "hyperparameter_words",
+    "inner_advice_words",
     "inner_captions",
     "inputs_missing",
     "kind_captions",
@@ -369,8 +387,8 @@ INNER_WORDS: dict[str, str] = {
 _INNER_COST: dict[str, str] = {
     "holdout": "Quicker: fewer models to train.",
     "cv": ("Every combination of hyperparameters is tried on each remaining fold in turn, so the choice rests on more "
-           "people: on a small dataset, the more reliable of the two. Slower: each combination is trained once per "
-           "remaining fold (the plan in ⑤ counts every model trained)."),
+           "people and is steadier. Slower: each combination is trained once per remaining fold (the plan in ⑤ counts "
+           "every model trained)."),
 }
 #: What each answer takes, for a study of labels: an array rung (a network) is refused under ``inner: "cv"``, whose
 #: inner rounds are not built for it (``models.experiment.load_experiment``).
@@ -409,6 +427,101 @@ def inner_captions(*, clustering: bool, tuned_cutoff_refused: bool) -> list[str]
             words.append(_INNER_NO_TUNED_CUTOFF)
         out.append(" ".join(words))
     return out
+
+
+#: Said above :data:`INNER_QUESTION` for a study of labels or values: one fixed line of advice, the same for every
+#: study, then the study's own sizes (:func:`fold_sizes_words`). It states only what the methods literature agrees
+#: on: choosing on one small part is unbiased but noisy, and averaging over several parts is steadier (Cawley and
+#: Talbot 2010, JMLR 11:2079; Arlot and Celisse 2010, Statistics Surveys 4:40). No published threshold says when a
+#: fold is too small, so the page marks neither answer as recommended. Its last clause is the experiment loader's
+#: refusal of a network (an array rung) under ``inner: "cv"`` (``models.experiment.load_experiment``), which
+#: :func:`inner_captions` also says. Never said for a clustering (:func:`inner_advice_words`).
+INNER_ADVICE: str = ("Each round chooses its model on people it was not trained on. Choosing on a single fold is "
+                     "quicker, but with few people in it the choice depends heavily on who happens to be there. "
+                     "Averaging over the remaining folds is steadier and is the usual choice when groups are small; "
+                     "it takes longer and is not yet available for deep-learning models.")
+
+#: The one column of :func:`fold_sizes` for a study with no groups (a value, a clustering): its people.
+FOLD_PEOPLE: str = "people"
+
+
+def fold_sizes(units: pd.DataFrame, *, groups: t.Sequence[str] | None) -> pd.DataFrame | None:
+    """How many people each fold holds, of each group: one row per fold, every count exact. **Pure.**
+
+    ``units`` is the study's units as an experiment's plan builds them (``tasks.support.build_task``'s ``units``: one
+    row per window, with ``participant_id``, ``outer_fold``, the fold of its person in the split, and ``target``), so
+    the folds are those the rounds of nested cross-validation choose on, one at a time: the next fold, or each
+    remaining fold in turn (``models.experiment.rounds_for``). ``groups`` are the study's groups in ②'s order (the
+    task spec's ``classes``), a column each, every one even where a fold holds nobody of it; a person with windows in
+    two groups is counted in both, as the plan counts the people per part (``compose.plan_summary``'s ``people``).
+    ``groups`` ``None`` (a value, or a clustering) gives one column, :data:`FOLD_PEOPLE`. The rows are indexed by the
+    fold's number, in order; ``None`` where no unit has a fold.
+    """
+    pid = schema.PARTICIPANT_ID_COLUMN
+    if "outer_fold" not in units.columns or not units["outer_fold"].notna().any():
+        return None
+    held = units.loc[units["outer_fold"].notna().to_numpy(dtype=bool)]
+    folds = held["outer_fold"].astype(int).to_numpy()
+    people = pd.DataFrame({pid: held[pid].astype(str).to_numpy(), "fold": folds})
+    if groups is None:
+        table = people.groupby("fold")[pid].nunique().to_frame(FOLD_PEOPLE)
+    else:
+        people["group"] = held["target"].astype("string").to_numpy()
+        pairs = people.dropna(subset=["group"]).drop_duplicates()
+        table = (pairs.groupby(["fold", "group"])[pid].nunique().unstack(fill_value=0)
+                 .reindex(index=sorted(set(folds)), columns=[str(g) for g in groups], fill_value=0))
+    table = table.sort_index().fillna(0).astype(int)
+    table.index.name = "fold"
+    table.columns.name = None
+    return table
+
+
+def _counts_words(values: t.Iterable[t.Any]) -> tuple[str, bool]:
+    """``"8"``, or ``"7 to 8"`` where the folds differ, and whether it reads as one (a single 1)."""
+    counts = [int(v) for v in values]
+    low, high = min(counts), max(counts)
+    return (f"{low:,}" if low == high else f"{low:,} to {high:,}"), low == high == 1
+
+
+def fold_sizes_words(table: pd.DataFrame | None) -> str | None:
+    """The study's own sizes, in a sentence (:func:`fold_sizes`): how many people one fold holds of each group, a
+    group by its name as the page writes one (``Here, one fold holds 8 *patients* and 7 *controls*.``), or how many
+    people where the study has no groups (``Here, one fold holds 15 people.``); a range where the folds differ
+    (``7 to 8``). Every count exact. ``None`` without a table. **Pure.**"""
+    if table is None or not len(table):
+        return None
+    if list(table.columns) == [FOLD_PEOPLE]:
+        said, one = _counts_words(table[FOLD_PEOPLE])
+        return f"Here, one fold holds {said} {'person' if one else 'people'}."
+    return "Here, one fold holds " + _and([f"{_counts_words(table[g])[0]} *{g}*" for g in table.columns]) + "."
+
+
+def inner_advice_words(sizes: pd.DataFrame | None, *, clustering: bool) -> str | None:
+    """What Models ① says above :data:`INNER_QUESTION`: :data:`INNER_ADVICE`, then the study's own sizes
+    (:func:`fold_sizes_words`) where they are known. **Pure.**
+
+    For a clustering, the sizes alone, ``None`` without them: the advice speaks of groups and of deep-learning models,
+    and no clustering model is a network; nor does the literature hold a usual way for a clustering to choose.
+    """
+    said = fold_sizes_words(sizes)
+    if clustering:
+        return said
+    return INNER_ADVICE if said is None else f"{INNER_ADVICE} {said}"
+
+
+#: Said under the advice while the models are still to choose (``experiments.design.candidate_settings`` gives
+#: ``None``): the number of candidate settings is known only once ② holds a model that learns.
+CANDIDATES_LATER: str = "How many candidate settings each round compares is known once the models are chosen in ②."
+
+
+def candidates_words(n: int | None) -> str:
+    """How many candidate settings each round compares, ``n`` (``experiments.design.candidate_settings``: each
+    model that competes, once for each combination of hyperparameters it tries); :data:`CANDIDATES_LATER` where it
+    is ``None``. **Pure.**"""
+    if n is None:
+        return CANDIDATES_LATER
+    return (f"Each round compares {plural(int(n), 'candidate setting')}: each model chosen in ②, once for each "
+            "combination of hyperparameters it tries.")
 
 
 # --- ③ where the cut-off between the two groups comes from -------------------------------------------------------
@@ -605,8 +718,8 @@ _EXTREME_WORDS: dict[str, str] = {
 
 def objectives_same_cutoff_words(offered: t.Sequence[str]) -> str | None:
     """:data:`SAME_CUTOFF_WORDS` where both Youden's J and balanced accuracy are offered (:func:`objectives_offered`);
-    ``None`` otherwise. ``analysis.thresholds.tune_threshold`` takes the highest cut-off on a tie for both, within
-    ``analysis.thresholds.TIE_TOLERANCE``. **Pure.**"""
+    ``None`` otherwise. ``analysis.thresholds.tune_threshold`` takes the highest cut-off on a tie for both, two values
+    tying by ``models.schema.scores_tie``. **Pure.**"""
     return SAME_CUTOFF_WORDS if {"youden", "balanced_accuracy"} <= set(offered) else None
 
 
@@ -931,7 +1044,8 @@ def rung_line(name: str, body: t.Mapping[str, t.Any], role: str,
     elif body.get("channels"):
         reads = "the recording's " + _and([_channel_words(str(c)) for c in body["channels"]])
     else:
-        reads = "no wearable data"  # a trivial baseline, the one model reading neither sources nor channels
+        # a trivial baseline, the one model reading neither sources nor channels
+        reads = "neither the wearable data nor any other table"
     settings = []
     if body.get("params"):
         settings.append("fixed " + ", ".join(f"{k}={json.dumps(v)}" for k, v in body["params"].items()))
@@ -956,7 +1070,7 @@ def rung_line(name: str, body: t.Mapping[str, t.Any], role: str,
 # --- ② the models in plain words: by kind, then by name -----------------------------------------------------------
 
 #: The add form's first question, and its answers by the kind of model (:func:`model_kind`), in the page's order: a
-#: trivial baseline (``compose.models_for``' ``floor``, ``registry.NO_INPUT_MODELS``: it reads no wearable data);
+#: trivial baseline (``compose.models_for``' ``floor``, ``registry.NO_INPUT_MODELS``: it reads no input);
 #: classical machine learning, trained on a table of features, one row per window (``registry.describe_models``'
 #: ``input_kind`` ``"table"``: a feature set's features, demographics, a night set); and deep learning, networks
 #: trained on the recording's own measures at the study's resolution (``"array"``: the canonical ``epochs`` channels a
@@ -982,7 +1096,8 @@ INPUTS_HEADING: str = "Select the inputs to the model (at least one)"
 
 #: The heading in its place over a model reading nothing, where there is nothing to select, and the words under it.
 NOTHING_READ_HEADING: str = "What it reads"
-NOTHING_READ_WORDS: str = "Nothing: a trivial baseline reads no wearable data."
+NOTHING_READ_WORDS: str = ("Nothing: a trivial baseline reads neither the wearable data nor any other table. It "
+                           "predicts from the labels of the training set alone, or at random.")
 
 #: Each model a composed experiment may name (``compose.models_for``, ``compose.clustering_models``), by its registry
 #: key: its name on the page and what it does, in one line made plain from its ``registry.Entry.summary``. The option a
@@ -993,7 +1108,7 @@ NOTHING_READ_WORDS: str = "Nothing: a trivial baseline reads no wearable data."
 #: ``mean_value``): ``dummy_random`` draws each window's score (``tabular.models.unit_uniforms``), so a unit's is a mean
 #: of draws; the others give every window one score, so every unit has it too.
 MODEL_WORDS: dict[str, tuple[str, str]] = {
-    # trivial baselines: they read no wearable data (dummy_prior, dummy_mean and dummy_median read the labels of
+    # trivial baselines: they read no input (dummy_prior, dummy_mean and dummy_median read the labels of
     # the people they learn from; dummy_random and dummy_cluster draw from the seed and each unit's key alone)
     "dummy_prior": ("Frequency of each group",
                     "Gives every window, and so every {unit}, the same score, drawing nothing at random: the frequency "
@@ -1138,6 +1253,16 @@ CIRCADIAN_TAIL: str = ("To use them, choose longer windows in step ③ of the St
 #: own (a source naming none reads all three, ``models.data.tabular.parse_source``, which a set too short for the daily
 #: rhythm then refuses at planning).
 FAMILIES_MISSING: str = "which families of the feature set it reads"
+
+#: What is still to choose while a feature set models can't read is chosen (``compose.refused_feature_sets``; the
+#: reason is said under the picker, ``study_design.refused_set_words``): the page adds no source from it.
+REFUSED_SET_MISSING: str = "a feature set models can read"
+
+
+def store_option(slug: str, refused: str | None = None) -> str:
+    """A feature set as a model's inputs list it: its name, and, where models can't read it (``refused``, the
+    library's reason: ``compose.refused_feature_sets``), why (``study_design.refused_mark``). **Pure.**"""
+    return slug if refused is None else f"{slug} {study_design_view.refused_mark(refused)}"
 
 
 def families_offered(families: t.Sequence[str], circadian: t.Collection[str],
@@ -2506,6 +2631,38 @@ SAVE_HELP: str = ("Saves the experiment's two files in the dataset folder and st
                   "from this tab, or run it from a terminal.")
 LAUNCH_LABEL: str = "Launch"
 LAUNCH_HELP: str = "Saves the experiment under its name, then starts it. You can close the page while it runs."
+
+#: The weights, in GiB, an experiment launched from this tab may keep (the runner's ``--weights-budget-gib``): its
+#: plan refuses above it and says how to keep less, so a large model's weights never fill a disk unannounced.
+LAUNCH_WEIGHTS_BUDGET_GIB: int = 5
+
+#: Said with the plan of an experiment launched keeping each round's trained model (:func:`keeps_scoring_models`).
+KEEPS_SCORING_WORDS: str = ("Each round's trained model is kept, so the model can be explained on the people each "
+                            "round held out.")
+
+#: The designs that hold nobody out: an experiment under one keeps no round's model to explain on held-out people,
+#: and the runner refuses to be asked to.
+_NOTHING_HELD_OUT: frozenset[str] = frozenset({"descriptive", "apply"})
+
+#: The questions whose models are not explained (a clustering, a novelty detector).
+_NOT_EXPLAINED: frozenset[str] = frozenset({"clustering", "novelty"})
+
+
+def keeps_scoring_models(task: t.Mapping[str, t.Any] | None, experiment: t.Mapping[str, t.Any] | None) -> bool:
+    """Whether this tab launches an experiment keeping each round's trained model (the runner's
+    ``--keep-scoring-models``), so the Explain tab can read it on the people each round held out: a question with a
+    label to predict, under a design that holds people out, and only where the app shows that tab
+    (``views.model.explain_shown``). Pure but for that switch, read from the environment."""
+    question = (task or {}).get("question") or "prediction"
+    return (model_view.explain_shown() and question not in _NOT_EXPLAINED
+            and (experiment or {}).get("protocol") not in _NOTHING_HELD_OUT)
+
+
+def launch_flags(task: t.Mapping[str, t.Any] | None, experiment: t.Mapping[str, t.Any] | None) -> list[str]:
+    """The options this tab plans and launches an experiment with, after its spec: each round's trained model kept
+    where it applies (:func:`keeps_scoring_models`), and the weights kept within :data:`LAUNCH_WEIGHTS_BUDGET_GIB`."""
+    keep = ["--keep-scoring-models"] if keeps_scoring_models(task, experiment) else []
+    return [*keep, "--weights-budget-gib", f"{LAUNCH_WEIGHTS_BUDGET_GIB:g}"]
 #: The tick replacing a saved experiment of the same name whose content differs.
 REPLACE_LABEL: str = "Replace the saved experiment of this name"
 

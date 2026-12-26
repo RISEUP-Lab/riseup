@@ -20,13 +20,18 @@ pytestmark = pytest.mark.weights
 #: Settings per embedder for these tests (every one a required setting).
 PARAMS = {
     "chronos2": {"pooling": "reg"},
+    "chronos3_small": {"pooling": "reg"},
+    "chronos3_tiny": {"pooling": "reg"},
     "moment_small": {"pooling": "mean"},
     "moment_base": {"pooling": "mean"},
     "moment_large": {"pooling": "mean"},
     "mantis_v2": {"pooling": "cls", "gap_fill": "linear"},
+    "timesfm_2p5": {"pooling": "last", "gap_fill": "linear"},
 }
 #: The embedders the (slower) probe runs on: one per family.
-PROBED = ("chronos2", "moment_small", "mantis_v2")
+PROBED = ("chronos2", "chronos3_tiny", "moment_small", "mantis_v2", "timesfm_2p5")
+#: The Chronos family: poolings ``reg`` and ``mean`` over the patches holding an observed slot.
+CHRONOS = ("chronos2", "chronos3_small", "chronos3_tiny")
 
 _LOADED: dict = {}
 
@@ -100,6 +105,22 @@ def test_the_batch_size_moves_values_by_float_rounding_only(key):
                                embedder.embed(values, mask, batch_size=4), rtol=1e-3, atol=1e-4)
 
 
+@pytest.mark.parametrize("key, pooling", [(key, None) for key in sorted(PARAMS)] + [(key, "mean") for key in CHRONOS])
+def test_the_batch_size_moves_values_by_float_rounding_only_when_windows_have_gaps(key, pooling):
+    """Each window its own gaps, one with a stretch where no channel is observed: a window's vector is its own.
+
+    Chronos-2's and Chronos-3's group attention averages over the whole batch at a patch where no channel of a window
+    is observed; neither pooling reads such a patch (``chronos3.py``), and this holds both.
+    """
+    embedder = _embedder(key, pooling)
+    values, mask = _windows(4)
+    mask[0, 1, :, :] = False  # a whole day of both channels missing
+    mask[1, 4, 6:18, 1] = False  # twelve hours of heart rate missing
+    mask[2, 0, :12, 0] = False  # the first twelve hours of steps missing
+    np.testing.assert_allclose(embedder.embed(values, mask, batch_size=1),
+                               embedder.embed(values, mask, batch_size=4), rtol=1e-3, atol=1e-4)
+
+
 @pytest.mark.parametrize("key", sorted(PARAMS))
 def test_what_lies_under_the_mask_changes_nothing(key):
     """A missing slot is missing: its stored value (zero, or anything) never reaches the vector."""
@@ -132,8 +153,9 @@ def test_a_wholly_unobserved_channel_gives_a_nan_row(key):
     assert np.isnan(out[0]).all() and np.isfinite(out[1]).all()
 
 
-def test_chronos2_poolings_differ_and_mean_ignores_unobserved_patches():
-    reg, mean = _embedder("chronos2", "reg"), _embedder("chronos2", "mean")
+@pytest.mark.parametrize("key", CHRONOS)
+def test_chronos_poolings_differ_and_mean_ignores_unobserved_patches(key):
+    reg, mean = _embedder(key, "reg"), _embedder(key, "mean")
     values, mask = _windows(1)
     assert not np.allclose(reg.embed(values, mask, batch_size=1), mean.embed(values, mask, batch_size=1))
     mask[:, 0, :, :] = False  # the first day missing: the first patch holds nothing observed
@@ -163,7 +185,8 @@ def _minute_day(n: int, seed: int = 2):
 
 @pytest.mark.parametrize("key", sorted(PARAMS))
 def test_a_one_day_minute_window_is_read_whole_or_refused_never_truncated(key):
-    """1,440 values per channel: Chronos-2 reads them, Mantis resamples them to 512, MOMENT refuses them."""
+    """1,440 values per channel: Chronos-2, -3 and TimesFM read them, Mantis resamples them to 512, MOMENT refuses
+    them."""
     from riseup.models.foundation import base
 
     found = base.embedder_class(key)
@@ -177,6 +200,22 @@ def test_a_one_day_minute_window_is_read_whole_or_refused_never_truncated(key):
     out = embedder.embed(values, mask, batch_size=2)
     assert out.shape == (2, embedder.d) and out.dtype == np.float32 and np.isfinite(out).all()
     assert not np.allclose(out[0], out[1])
+
+
+@pytest.mark.parametrize("key", ("chronos3_small", "chronos3_tiny"))
+def test_chronos3_reads_a_week_at_one_value_a_minute_whole(key):
+    """10,080 values per channel, past Chronos-2's 8,192: Chronos-3's context of 32,768 reads the week whole."""
+    from riseup.models.foundation import base
+
+    with pytest.raises(base.EmbedderError, match="reads at most 8192 slots"):
+        base.embedder_class("chronos2")(n_channels=2, epochs_per_day=1440, window_len=7, pooling="reg")
+    _skip_unless_runnable(key)
+    embedder = catalogue.EMBEDDERS.build(key, n_channels=2, epochs_per_day=1440, window_len=7, **PARAMS[key])
+    days = [_minute_day(2, seed=10 + day) for day in range(7)]
+    values = np.concatenate([v for v, _ in days], axis=1)
+    mask = np.concatenate([m for _, m in days], axis=1)
+    out = embedder.embed(values, mask, batch_size=2)
+    assert out.shape == (2, embedder.d) and np.isfinite(out).all() and not np.allclose(out[0], out[1])
 
 
 @pytest.mark.parametrize("key", PROBED)
@@ -204,6 +243,17 @@ def test_mps_agrees_with_the_cpu(key):
 
     if not torch.backends.mps.is_available():
         pytest.skip("no MPS device")
+    from riseup.models.foundation import base
+
+    if base.embedder_class(key).MPS_PROBLEM is not None:  # its own code cannot run there: auto takes the CPU
+        _skip_unless_runnable(key)
+        values, mask = _windows(1)
+        auto = catalogue.EMBEDDERS.build(key, n_channels=2, epochs_per_day=24, window_len=7, **PARAMS[key])
+        assert np.isfinite(auto.embed(values, mask, batch_size=1, device="auto")).all() and auto.device == "cpu"
+        named = catalogue.EMBEDDERS.build(key, n_channels=2, epochs_per_day=24, window_len=7, **PARAMS[key])
+        with pytest.raises(base.EmbedderError, match="cannot run on Apple's MPS"):
+            named.embed(values, mask, batch_size=1, device="mps")
+        return
     cpu = _embedder(key)
     values, mask = _windows(2)
     expected = cpu.embed(values, mask, batch_size=2, device="cpu")

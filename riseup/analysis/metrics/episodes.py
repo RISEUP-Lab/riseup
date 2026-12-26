@@ -28,7 +28,9 @@ rules:
   averaged over the starts. Beside it, the form without a quiet period, ``1 − exp(−λ d /
   365.25)`` (:func:`chance_random_poisson`), a measures row only.
 - **The within-person reference** (:func:`mantel_haenszel_ratio`): each case's share of hot days in
-  alarm against their share of cold days in alarm, pooled across cases as a Mantel-Haenszel ratio.
+  alarm against the share in alarm of their own cold days on which the detector had learned for about
+  as long, pooled as a Mantel-Haenszel ratio over person and band of days learned
+  (``analysis.novelty.within_person``).
 
 The registered metrics (task kind ``novelty``, family ``novelty``) take the per-start or per-person
 arrays the evaluation builds, with a people-resampling draw as whole-number weights
@@ -232,8 +234,8 @@ def chance_random(y_true, y_score, *, quiet_period, sample_weight=None, threshol
     a detector raising one-day alarms at random times, as many a year as the detector under study, would hit, **with
     the same quiet period**: the weighted mean over the starts of each start's share, ``y_true`` its hot days *d* (all
     of them, with data or not), ``y_score`` the rate *λ* it is read at (the controls' false alarms per person-year at
-    the same threshold on the same set, the same for every start) and ``quiet_period`` the detector's *q* (its
-    ``refractory``, ``analysis.novelty.alarms``: an alarm on day *t* holds every other off until day *t* + *q*, so
+    the same threshold on the same set, the same for every start) and ``quiet_period`` the detector's *q*
+    (``analysis.novelty.alarms``: an alarm on day *t* holds every other off until day *t* + *q*, so
     alarms are at least *q* days apart). With ``p = λ / 365.25``, a start's share is
 
     - ``p d`` where ``d ≤ q``: alarms at least *q* days apart fall at most once in *d* consecutive days, so the chance
@@ -315,19 +317,19 @@ def chance_random_poisson(y_true, y_score, *, sample_weight=None, threshold=None
 
 
 def mantel_haenszel_ratio(a, n1, b, n0, *, sample_weight=None) -> float:
-    """The within-person reference: per case *i*, ``a`` of ``n1`` hot days in
-    alarm and ``b`` of ``n0`` cold days in alarm, ``N = n1 + n0``; the ratio ``Σ w·a·n0/N ÷ Σ w·b·n1/N``, the
-    Mantel-Haenszel estimator of a ratio of proportions stratified by person. A case without a cold day (or without a
-    hot day) adds nothing to either sum.
+    """The within-person reference: per stratum (one case's days in one band of days learned,
+    ``analysis.novelty.within_person``), ``a`` of ``n1`` hot days in alarm and ``b`` of ``n0`` cold days in alarm,
+    ``N = n1 + n0``; the ratio ``Σ w·a·n0/N ÷ Σ w·b·n1/N``, the Mantel-Haenszel estimator of a ratio of proportions
+    pooled over the strata. A stratum without a cold day (or without a hot day) adds nothing to either sum.
 
     Examples
     --------
-    Case 1: 9 of 90 hot, 9 of 900 cold; case 2: 0 of 45 hot, 3 of 300 cold: 8.182 / 1.209 = 6.77.
+    One stratum with 9 of 90 hot and 9 of 900 cold, another with 0 of 45 and 3 of 300: 8.182 / 1.209 = 6.77.
 
     Raises
     ------
     ValueError
-        A denominator of 0 (no case with a cold day in alarm and a hot day).
+        A denominator of 0 (no stratum with a cold day in alarm and a hot day).
     """
     a, n1, b, n0 = (np.asarray(v, dtype="float64") for v in (a, n1, b, n0))
     weights = _weights(len(a), sample_weight)
@@ -336,13 +338,13 @@ def mantel_haenszel_ratio(a, n1, b, n0, *, sample_weight=None) -> float:
     num = float((weights[keep] * a[keep] * n0[keep] / total[keep]).sum())
     den = float((weights[keep] * b[keep] * n1[keep] / total[keep]).sum())
     if den <= 0:
-        raise ValueError("a Mantel-Haenszel ratio needs a case with a cold day in alarm")
+        raise ValueError("a Mantel-Haenszel ratio needs a hot day and a cold day in alarm in one stratum")
     return num / den
 
 
 def within_person_ratio(y_true, y_score, *, sample_weight=None, threshold=None) -> float:
-    """:func:`mantel_haenszel_ratio` in the registry's form: ``y_true`` ``(cases, 2)`` each case's hot and cold days
-    (``n1``, ``n0``), ``y_score`` ``(cases, 2)`` those in alarm (``a``, ``b``)."""
+    """:func:`mantel_haenszel_ratio` in the registry's form: ``y_true`` ``(strata, 2)`` each stratum's hot and cold
+    days (``n1``, ``n0``), ``y_score`` ``(strata, 2)`` those in alarm (``a``, ``b``)."""
     days = np.asarray(y_true, dtype="float64").reshape(-1, 2)
     alarmed = np.asarray(y_score, dtype="float64").reshape(-1, 2)
     return mantel_haenszel_ratio(alarmed[:, 0], days[:, 0], alarmed[:, 1], days[:, 1], sample_weight=sample_weight)
@@ -422,7 +424,7 @@ def chance_analytic(chances: np.ndarray, daily_rate: float, *, sample_weight=Non
     readings pass its scored, non-frozen windows) -- and ``p`` the alarms' rate over such windows, so a day the
     detector cannot alarm on is no chance for the random alarm either.
 
-    **Why ``min(1, p · L)``**: after an alarm the refractory period *R* holds every other
+    **Why ``min(1, p · L)``**: after an alarm the quiet period *R* holds every other
     alarm off for *R* days (``analysis.novelty.alarms``), so a stretch of at most *R* calendar days holds at most one
     alarm, and the chance that it holds one is the expected number of alarms in it, ``p · L``. The independent-days
     form ``1 − (1 − p)^L`` understates it by about ``(p · L)² / 2`` (0.014 at one alarm a year over 60 days). The form
@@ -447,29 +449,29 @@ def _longest(stretch_days: np.ndarray) -> int:
     return int(days.max()) if days.size else 0
 
 
-def analytic_floor_applies(stretch_days: np.ndarray, refractory: int) -> bool:
+def analytic_floor_applies(stretch_days: np.ndarray, quiet_period: int) -> bool:
     """Whether floor (a) is exact for these starts: every start's stretch, in calendar days at the lead read, is
-    at most the refractory period *R*, so no stretch can hold two alarms (:func:`chance_analytic`). The longest is
+    at most the quiet period *R*, so no stretch can hold two alarms (:func:`chance_analytic`). The longest is
     taken over the stretches not emptied (``stretch_days`` 0); true for no start, or none left.
 
     The calendar length decides it, not the scored windows: two alarms *R* days apart fit in any stretch longer than
     *R* days, scored or not between them.
     """
-    return _longest(stretch_days) <= int(refractory)
+    return _longest(stretch_days) <= int(quiet_period)
 
 
-def analytic_floor_note(stretch_days: np.ndarray, refractory: int) -> str | None:
+def analytic_floor_note(stretch_days: np.ndarray, quiet_period: int) -> str | None:
     """What a reading says in place of an analytic floor that does not apply (:func:`analytic_floor_applies`), or
     ``None`` where it applies: the one wording of the not-applicable row (``analysis.novelty.readings``)."""
-    if analytic_floor_applies(stretch_days, refractory):
+    if analytic_floor_applies(stretch_days, quiet_period):
         return None
     longest = _longest(stretch_days)
-    return (f"{NOT_APPLICABLE}: a stretch longer than the refractory period (R = {int(refractory)} < {longest} days) can "
+    return (f"{NOT_APPLICABLE}: a stretch longer than the quiet period (R = {int(quiet_period)} < {longest} days) can "
             "hold two alarms; read chance_time_shift (floor b)")
 
 
-def budget_note(budget: float, refractory: int) -> str | None:
-    """What a reading at a false-alarm budget says when the refractory period puts the budget out of reach, or ``None``.
+def budget_note(budget: float, quiet_period: int) -> str | None:
+    """What a reading at a false-alarm budget says when the quiet period puts the budget out of reach, or ``None``.
 
     After an alarm none fires for *R* days (``analysis.novelty.alarms``), so a detector raises at most one alarm every
     *R* days: at most ``365.25 / R`` a person-year over a long run of cold days (about 6 at *R* = 60). A budget above that
@@ -477,10 +479,10 @@ def budget_note(budget: float, refractory: int) -> str | None:
     (``analysis.novelty.calibrate.threshold_at``) and the rows read the detector alarming as often as *R* lets it:
     unreachable by construction, not a failure of the detector.
     """
-    ceiling = PERSON_YEAR_DAYS / int(refractory)
+    ceiling = PERSON_YEAR_DAYS / int(quiet_period)
     if float(budget) <= ceiling:
         return None
-    return (f"unreachable by construction: at R = {int(refractory)} a detector raises at most 365.25 / R = "
+    return (f"unreachable by construction: at R = {int(quiet_period)} a detector raises at most 365.25 / R = "
             f"{ceiling:.2f} alarms a cold person-year, below this budget of {float(budget):g}, so every candidate "
             "meets it and these rows read the smallest; not a failure")
 
@@ -567,8 +569,8 @@ for _metric in (
            description="the share of a population's cold days spent in alarm, pooled"),
     Metric("within_person_ratio", _N, False, False, within_person_ratio, reads=DECISIONS, family=_NOVELTY,
            selectable=False,
-           description="the Mantel-Haenszel ratio, stratified by case, of the share of hot days in alarm to the "
-                       "share of cold days in alarm"),
+           description="the Mantel-Haenszel ratio, stratified by case and band of days learned, of the share of hot "
+                       "days in alarm to the share of cold days in alarm"),
     Metric("lead_time_median", _N, False, False, lead_time_median, reads=DECISIONS, family=_NOVELTY,
            selectable=False,
            description="a development diagnostic: the median, over hits, of the anchor minus the first alarm in "

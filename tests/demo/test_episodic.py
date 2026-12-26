@@ -10,14 +10,16 @@ marked ``slow``. The models are the acceptance's (``test_acceptance_episodic.py`
 from __future__ import annotations
 
 import re
+import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from riseup.demo import cohort, episodic, longitudinal, sessions, write
-from riseup.preprocessing import schema
+from riseup.preprocessing import schema, sensors_extraction
 from riseup.preprocessing.io import canonical
+from riseup.preprocessing.tables import daily as daily_table
 from riseup.preprocessing.tables import participants as participants_table
 from tests.demo import _effects
 
@@ -26,7 +28,10 @@ MINUTES_A_DEPLOYMENT: int = episodic.SESSION_HOURS * 60
 
 @pytest.fixture(scope="module")
 def small():
-    return episodic.build(0, n_participants=8, progress=False)
+    # The package's own calls name no deprecated parameter: a FutureWarning about one fails the build here.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*signal_column is deprecated", category=FutureWarning)
+        return episodic.build(0, n_participants=8, progress=False)
 
 
 @pytest.fixture(scope="module")
@@ -51,6 +56,18 @@ def test_every_table_passes_its_gate(small):
     assert small.sourcedata is None and set(small.canonical) == {"epochs", "intervals", "daily"}
 
 
+@pytest.mark.parametrize("column", ["steps", "hr_avg", "source"])
+def test_daily_is_the_same_whichever_signal_column_is_named(small, column):
+    """The deprecated parameter changes no value: a numeric column, one of text, against the stored daily."""
+    epochs, stored = small.canonical["epochs"], small.canonical["daily"]
+    for pid in epochs["participant_id"].drop_duplicates().iloc[:2]:
+        with pytest.warns(FutureWarning, match="build_daily_table: signal_column is deprecated"):
+            given = daily_table.build_daily_table(epochs[epochs["participant_id"] == pid], signal_column=column)
+        expected = stored[stored["participant_id"] == pid].reset_index(drop=True)
+        assert len(expected) > 0
+        pd.testing.assert_frame_equal(given.astype(schema.DAILY_DTYPES), expected)
+
+
 def test_check_tables_passes_with_both_resolutions(small_root):
     result = _effects.runner("check_tables", "--data-root", str(small_root))
     assert result.returncode == 0, result.stdout + result.stderr
@@ -66,8 +83,13 @@ def test_the_minute_epochs_keep_the_e4_pathways_null_pattern(small):
     assert worn.notna().all() and worn.any() and (~worn).any()
     worn = worn.astype(bool)
     assert epochs["steps"].isna().all() and epochs["n_valid_minutes"].isna().all()
-    for column in ("enmo", "mad", "temp_avg", "eda_valid_fraction"):
+    for column in ("enmo", "mad", "eda_valid_fraction"):
         assert epochs[column].notna().all(), column
+    # temp_avg keeps the skin's range: off the wrist the band reads the room, and the minute is missing.
+    temp = epochs["temp_avg"]
+    assert episodic.TEMP_AVG_RANGE_C == sensors_extraction.SKIN_TEMPERATURE_RANGE_C
+    assert temp.dropna().between(*episodic.TEMP_AVG_RANGE_C).all()
+    assert temp[worn].notna().mean() >= 0.99 and temp[~worn].isna().any()
     for column in ("hr_avg", "bvp_quality_mean", "sleep_stage"):
         assert (epochs[column].notna() == worn).all(), column
     eda_valid = epochs["eda_valid_fraction"] == 1.0

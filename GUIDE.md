@@ -1,15 +1,15 @@
 # A guide to the RISE UP dashboard
 
-This guide to RISE UP 0.1.0a2, an alpha release, walks through the dashboard tab by tab: what each
-step does, in a few lines, and which library does the work. It is a short introduction; fuller
-documentation comes in a later release.
+This guide to RISE UP 0.1.0a3, an alpha release, walks through the dashboard tab by tab: what each
+step does, in a few lines, and which library does the work. It is a short introduction; the pages
+named at its end go into more detail.
 
 ## What is RISE UP
 
 RISE UP is an open-source research tool for clinical researchers who work with data from wearable
 devices. It turns the recordings into tables that every analysis can read, then helps you ask
 clinical questions of them with machine learning, from telling groups apart to spotting when a
-person's pattern changes (under development, and run from a terminal).
+person's pattern changes (under development).
 
 It comes in two forms: a Python package, and a dashboard built on top of it, which you can use
 without writing any code. RISE UP is free to use and adapt under the CC BY 4.0 licence.
@@ -25,14 +25,11 @@ What it offers:
   is sent anywhere, and once installed it works offline.
 - **One format, whatever the device.** RISE UP reads recordings from Axivity, Empatica E4 and
   Empatica EmbracePlus devices, and tables you have already made from other devices. All of them
-  become the same **canonical tables**:
-  - **epochs**: measures at regular, fixed intervals (from every second to every hour), with
-    whether the device was worn;
-  - **intervals**: one row per night, measured over the main sleep episode;
-  - **daily**: one row per calendar day, with its totals, its wear time and whether it counts as a
-    valid day.
-
-  Everything after the canonical tables works the same whatever the device.
+  become the same **canonical tables**: `epochs`, measures at regular, fixed intervals (from every
+  second to every hour), with whether the device was worn; `intervals`, one row per night, measured
+  over the main sleep episode; and `daily`, one row per calendar day, with its totals, its wear time
+  and whether it counts as a valid day. Everything after the canonical tables works the same
+  whatever the device.
 - **Three analyses in the dashboard**: classification (two groups or more), regression (a number,
   such as a symptom score) and clustering (groups found without labels). Each offers several
   models, from simple linear ones and tree ensembles to neural networks and pre-trained foundation
@@ -116,7 +113,7 @@ RISE UP works on one **dataset folder** per study:
 ```text
 my-study/
 ├── dataset_description.json   the dataset's name, and how its tables are saved
-├── participants.tsv           one row per participant, or per visit (or .csv, or .parquet)
+├── participants.tsv           one row per participant, or per session (or .csv, or .parquet)
 ├── participants.json          what each column of the participants file means (optional)
 ├── sourcedata/                the recordings, as the devices saved them
 └── wearables/                 the canonical tables
@@ -129,8 +126,8 @@ The **canonical tables** are the one format every part of RISE UP reads, whateve
 `epochs` cuts the recording into fixed time slots (**epochs**, from one second to one hour), with
 one row per person per slot saying what was measured and whether the device was worn. `intervals`
 has one row per night of sleep, and `daily` one row per day, with wear time and whether the day
-counts as valid. `coverage`, which RISE UP derives itself, records which days hold data. Their
-columns are defined in `riseup/preprocessing/schema.py`.
+counts as valid. `coverage`, which RISE UP derives itself, records which days hold data. The
+documentation's page on the canonical tables describes every column.
 
 As you work, RISE UP adds `features/`, `labels/`, `splits/`, `specs/`, `runs/`, `analysis/` and
 `figures/` to the folder. Experiments share some of these, so moving or deleting them by hand can
@@ -175,14 +172,19 @@ EmbracePlus (its Avro files), or **My own canonical tables**; the page suggests 
 folder matches and lists what passed and what is missing. The **Settings** come next, the common
 ones first (the epoch length, the signals, an optional coarser second table) and the advanced ones
 by topic, each at RISE UP's default until you change it. A setting with no default, because it
-changes what the tables contain, is marked **needs your decision**. The page then shows the
-**Command** exactly as it will run, and **Run** starts it, with an estimate of the time it will take.
+changes what the tables contain, is marked **needs your decision**; so is the **Source label** where
+the folder's `dataset_description.json` gives no `Acronym`, since every row needs one. The page then
+shows the **Command** exactly as it will run, says under it any setting the command would refuse
+(a range whose lower end is above its upper, say), and **Run** starts it once nothing is refused,
+with an estimate of the time it will take.
 The **Effort level** sets how many participants are processed at once: one on Low, up to two on
 Medium and up to four on High, fewer when the computer's free memory would not hold them. The
 tables come out the same at every level; only the time changes.
 
 A build runs as its own process, so you can close the page. When you come back it shows the
-progress, **Stop** ends it, and starting it again carries on where it stopped. A finished build
+progress, **Stop** ends it, and starting it again carries on where it stopped. A build that left
+every participant out makes no tables: the page lists the reasons, and **Build again** starts over
+with the settings you change. A finished build
 shows when it was built, and **Settings used** lists every setting, for a methods section.
 **Check my tables** checks a sample of tables you supply against the standard RISE UP's own tables
 meet. Movement, wear and sleep are computed with
@@ -201,7 +203,7 @@ Take care over this step: the windows are what every model reads. Study design (
 set's windows or lets you set them by hand, and in Models a model reading features can only use a
 feature set whose windows match the study's. Compute one feature set for each signal you want to
 model, with the same window choices each time, and pick windows that suit the study: 7 days for
-recordings of weeks or months, 1 day for short visits.
+recordings of weeks or months, 1 day for short recording sessions.
 
 ## Explore
 
@@ -235,22 +237,21 @@ at a time, with **Back** and **Next**, and a step opens once the ones before it 
 **Step 1. Which analysis do you want to run?** The page says whether each analysis is ready on this
 dataset or what it still needs. Three are built:
 
-- **Classification** asks which group a person, or a visit, belongs to: a case or a healthy control,
-  say, or a visit during an episode or not. You choose the groups in step 2, and results come per person
-  or per recording session (step 4). It is scored with measures such as the AUROC, where 0.5 is chance.
-  On the long demo study, try case against control.
-- **Regression** asks what number goes with a visit, such as a rating-scale total. Its label file
-  holds numbers, and its results come per recording session, since a person has a number at each
-  visit. It is scored by how far its guesses fall from the true numbers, compared with a baseline
-  that always guesses the average (R² and the RMSE, for instance).
+- **Classification** asks which group a person, or a recording session, belongs to: a case or a
+  healthy control, say, or a session during an episode or not. You choose the groups in step 2,
+  and results come per person or per recording session (step 4). It is scored with measures such
+  as the AUROC, where 0.5 is chance. On the long demo study, try case against control.
+- **Regression** asks what number goes with a recording session, such as a rating-scale total. Its
+  label file holds numbers, and its results come per recording session, since a person has a
+  number at each study visit. It is scored by how far its guesses fall from the true numbers,
+  compared with a baseline that always guesses the average (R² and the RMSE, for instance).
 - **Clustering** looks for groups of people whose data look alike, with no label guiding it, and
   gives one result per person or per recording session (step 4). You choose how many clusters to
   look for; afterwards, Results can compare them with any label file of categories, such as how
   active people say they are.
 
 The page also lists ranking and normative modelling, which are not built, and online novelty
-detection, which flags the days a person's data depart from their usual pattern: it is in the
-package, still under development, and runs from a terminal.
+detection, which is under development.
 
 **Step 2. Which labels do you want to use?** A **label** is what is known about a person apart from the
 wearable data, such as a diagnosis or a score, and it is either a **category** or a **number**. Each
@@ -303,11 +304,15 @@ Models trains models for the study you designed, in five steps on a step bar lik
 (Selection, Models, Score, Controls, Launch), with **Your study** summed up above them.
 
 **Step 1. Model selection** says how the best model is chosen: on the model-selection set, in one of two
-ways you pick under nested cross-validation, or not at all under Describe.
+ways you pick under nested cross-validation, or not at all under Describe. Under nested cross-validation
+it also says how many people one fold holds (of each group, where the study has groups) and how many
+candidate settings each round compares, and, for a study with labels or values, gives one line of advice
+on the two ways; neither is marked as recommended.
 
-**Step 2. The models.** A **trivial baseline** is added for you. It reads no wearable data and guesses
-from the labels alone, for example from how often each group occurs, and a model that does not
-clearly beat it has not shown that the wearable data say anything about the label. **Add a model**
+**Step 2. The models.** A **trivial baseline** is added for you. It reads neither the wearable
+data nor any other table, and guesses from the labels of the training set alone, for
+example from how often each group occurs, or at random. A model that does not clearly beat it has
+not shown that the wearable data say anything about the label. **Add a model**
 offers four families:
 
 - **Classical machine learning** from [scikit-learn](https://scikit-learn.org/): logistic
@@ -353,7 +358,8 @@ says what it compares, such as `mood-steps-vs-heart-rate`, and a sentence saying
 **Save without launching** keeps the recipe in `specs/`, to reopen or run from a terminal;
 **Launch** saves it and runs it in the background, with **Stop**, and launching again resumes it. A
 model that turns out not to be scorable in some round is left out of that round, and Results says
-why.
+why. The check refuses an experiment whose kept models would take more than 5 GiB, and says how to
+keep less.
 
 Below, **Experiments on this dataset** lists the experiments already run, and any of them can be
 reopened and changed.
@@ -391,14 +397,6 @@ Last, **Where this experiment's files are** lists its files and says which hold 
 individual people. Testing a kept model on another dataset is done from a terminal, with
 `python -m riseup.run.apply`.
 
-### What a model relies on
-
-This version of the dashboard does not explain models; a kept model is explained from a terminal
-with `python -m riseup.run.explain`, which needs the `explain` extra. Every model gets **permutation
-importance**, how much its score drops when an input is shuffled. A tree model also gets
-[SHAP](https://shap.readthedocs.io/) values, a linear model its own terms, and a network
-[integrated gradients](https://captum.ai/).
-
 ## Contact
 
 Contact opens by asking what you think of RISE UP: what works, what does not, and what you would
@@ -411,10 +409,15 @@ every page), and never include data about participants.
 
 ## Where to go next
 
-The [README](https://github.com/RISEUP-Lab/riseup/blob/main/README.md) covers installing, the
-dataset folder, the licence and citing, and `python -m riseup.run.<name> --help` lists each
-command's settings. In the code, `riseup/dashboard/` lays out the pages and `riseup/viz/views/`
-decides what each one says.
+This guide is one page of the [RISE UP documentation](https://riseup-lab.github.io/riseup/), whose
+other pages go into more detail.
+*Getting started* takes you from installing RISE UP to a first look at the canonical tables of a
+demo dataset. *Preprocessing* explains how a study's recordings become the canonical tables and
+which methods do the work, and *Devices* and *Sensors* give a page to each device and each sensor.
+*Tables* describes the dataset folder and every column of the canonical tables, and *Reference*
+documents the functions and commands that make, read and check a dataset folder's tables, and the
+one that makes a demo dataset. From a terminal, `python -m riseup.run.<name> --help` lists a
+command's settings.
 
 Where this guide and the dashboard disagree, or something does not work as described, please tell
 us in an [issue](https://github.com/RISEUP-Lab/riseup/issues).

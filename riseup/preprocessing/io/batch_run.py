@@ -17,10 +17,18 @@ A refusal and a crash are different answers
 -- every deployment refused for a recorded reason, a local hour that repeats. It is
 the same answer on every run, so it is **recorded and does not block completion**:
 the participant is absent from the store, and :class:`BatchRunResult` says who and
-why.
+why in this run. The build record keeps every participant the build refused, in
+any of its runs (``canonical.record_refusals``): each batch's members are set in
+it before the batch's shards are written, as its quality records are, so a
+refusal survives a run stopped afterwards, a batch written is never met again,
+and a participant refused in a batch that never landed and built by the resume
+leaves the list. The participants built without a sensor they were asked for,
+in some or every one of their sessions, are kept beside them by the same rule
+(``canonical.record_without_sensors``), read from the batch's quality records
+(``qc_summary.sensors_lacking``), and :func:`print_result` names them.
 
 Any other exception is a **crash**. A batch with a crashed member writes
-**nothing** -- no QC file, no feature shard, no canonical shard -- because a shard is
+**nothing** -- no quality record, no feature shard, no canonical shard -- because a shard is
 every one of its participants or none: written without the crashed one, it would be
 indistinguishable from a batch whose member was legitimately absent. The plan still
 names the batch, so it stays pending, nothing is finalized, and a re-run without
@@ -29,25 +37,55 @@ still processed, so one run surfaces every crash rather than one per retry; thei
 rows are recomputed on the retry. ``riseup.run.windowing`` applies the same rule
 to the feature store.
 
+Running out of memory is neither. A ``MemoryError`` while one participant is
+processed is the computer's, not the recording's: the next participant would most
+likely meet it too. So the run ends there, with that participant's batch
+unwritten and pending as after a crash, raising :class:`ParticipantOutOfMemory`,
+which the runner says plainly (``run._entry.run_main``: exit 6). The same command
+resumes at that batch.
+
 A store that holds nobody is not finished. When every participant was refused, in
-this run and in the runs it resumes, the store is left unfinalized (exit 1) on every
-re-run: a batch written before this run counts as holding someone only when a
-member has a per-recording QC record, which is written for every participant
-whose rows reach the store, before the batch's shards.
+this run and in the runs it resumes, the store is left unfinalized (exit 1): a batch
+written before this run counts as holding someone only when a member has a
+per-participant quality record, which is written for every participant whose rows reach
+the store, before the batch's shards.
 
 The end of a run finalizes every table, then coalesces every one, so a run killed
 during the coalesce leaves every table complete and resumes by coalescing the
 rest, recomputing no batch (:func:`pending_batches`).
+
+A resume writes the batches its build started with
+--------------------------------------------------
+A batch is pending when its shards are absent, and the plan says which
+participants each batch holds. So a resume whose plan cuts the participants
+otherwise (another batch size) or names others would count a batch as written
+that holds other people, and could finish the store without a participant who
+failed. Each shard directory's index (``canonical._sync_shard_index``, written
+before its first shard) holds the plan the build started with, so a resume
+compares its plan with every index already in the store, and one that differs
+is refused before any participant is processed (:func:`plan_differences`;
+``BuildSettingsMismatch``, exit 1 from a runner). ``workers`` may differ. A
+store without a shard directory has nothing to compare.
+
+An unfinished build that holds nobody (:func:`holds_nobody`: no table file and no
+quality record, so every batch it wrote, if any, held only participants it refused) has
+nothing a new build could be mixed with. So a run over it starts a new build, with
+its own settings and its own plan, rather than resuming it: the empty batches are
+removed first, as ``overwrite`` removes them, and every batch is processed. A retry
+with other options after every participant failed, or after every participant was
+refused (``--wear-method detach`` on recordings without temperature), is neither
+refused for its settings nor for its participants. This is the batched writer's
+rule; ``canonical.start_build`` is unchanged.
 
 ``overwrite`` starts clean
 --------------------------
 A rebuild first removes every canonical table a previous run left, in both forms
 -- its shard directories and its coalesced single files, at every resolution
 (``canonical.discard_for_rebuild``, which a vendor runner calls too) -- and, with a
-sweep, the feature configuration directory, and every per-recording QC record
+sweep, the feature configuration directory, and every per-participant quality record
 under ``wearables/qc/``. Otherwise a batch that crashes this time would
 leave last time's shard in place for a later resume to count as done, a
-participant this run refuses would keep last time's QC record beside tables that no
+participant this run refuses would keep last time's quality record beside tables that no
 longer describe them, and a rebuild that crashes before marking a table would leave
 the previous build's single file reading as complete. So a rebuild killed or crashed
 while writing shards leaves a store that reads as absent or unfinished, never as the
@@ -60,7 +98,7 @@ Several cores
 (:func:`_pool_outcomes`) and changes nothing else. Only the computation moves: each
 worker runs ``process`` and ``sweep`` for one participant and hands the result back,
 and this process takes the results **in plan order**, prints them, and writes every
-QC record and shard itself, batch by batch, exactly as with one. So the files are the
+quality record and shard itself, batch by batch, exactly as with one. So the files are the
 same bytes whatever the count, and resume, refusals and crashes keep the rules above.
 ``process`` and ``sweep`` must then be picklable (a module-level function, or a
 ``functools.partial`` of one); they are sent once to each worker, not once per
@@ -76,6 +114,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import itertools
+import json
 import signal
 import sys
 import time
@@ -89,10 +128,12 @@ import pandas as pd
 from tqdm.auto import tqdm
 
 from riseup.preprocessing import build_cost, schema
-from riseup.preprocessing.build_settings import BuildSettings
+from riseup.preprocessing.build_settings import BuildSettings, BuildSettingsMismatch
 from riseup.preprocessing.io import canonical, paths, processes, qc_summary, run_marker
 from riseup.preprocessing.io import features as features_io
 from riseup.preprocessing.provenance import ParticipantRefused
+from riseup.preprocessing.sensors.accelerometer import axis_checks
+from riseup.preprocessing.tables import epochs as epoch_table
 from riseup.preprocessing.tables import participants as participants_table
 
 #: The declared shape of each table a batch may write, canonical or derived, for a
@@ -116,7 +157,8 @@ class BatchRunResult:
     n_written : int
         Participants whose rows reached the store in this run.
     refused : tuple of (participant_id, reason)
-        Declined by the adapter by design; absent from the store, not retried.
+        Declined by the adapter by design in this run; absent from the store, not retried. The build record keeps
+        those of every run of the build (``canonical.recorded_refusals``).
     failed : tuple of (participant_id, message)
         Crashed; their batches were not written and stay pending.
     n_batches, n_batches_already_done, n_batches_pending : int
@@ -130,6 +172,9 @@ class BatchRunResult:
         The feature configuration directory, when a sweep ran.
     feature_store_complete : bool or None
         Whether the feature store was marked complete; ``None`` when no sweep ran.
+    notes : tuple of str
+        What the summary says of the tables this run wrote, a sentence each and once a run
+        (:func:`not_aggregated_note`).
     """
 
     n_written: int
@@ -142,6 +187,7 @@ class BatchRunResult:
     written: tuple[tuple[str, Path], ...]
     feature_dir: Path | None
     feature_store_complete: bool | None
+    notes: tuple[str, ...] = ()
 
     @property
     def exit_code(self) -> int:
@@ -174,9 +220,8 @@ def batch_frame(frames: list[pd.DataFrame], table: str) -> pd.DataFrame:
     return pd.DataFrame(columns=columns).astype(dtypes)
 
 
-def epoch_resolutions(epoch_length_s: int, aggregate_to: int | None) -> list[int]:
-    """The epoch resolutions a run writes: the extracted one, then the aggregate if any."""
-    return [epoch_length_s] + ([aggregate_to] if aggregate_to is not None else [])
+#: The epoch resolutions a run writes: the extracted one, then the aggregate if any (``canonical.epoch_resolutions``).
+epoch_resolutions = canonical.epoch_resolutions
 
 
 def _tables(resolutions: list[int], optional_tables: tuple[str, ...] = ()):
@@ -190,39 +235,8 @@ def _tables(resolutions: list[int], optional_tables: tuple[str, ...] = ()):
 
 
 def _check_optional(optional_tables: tuple[str, ...]) -> tuple[str, ...]:
-    """Refuse a name that is not one of ``canonical.OPTIONAL_TABLES``."""
-    unknown = sorted(set(optional_tables) - set(canonical.OPTIONAL_TABLES))
-    if unknown:
-        raise ValueError(f"optional table(s) {unknown} are not among {canonical.OPTIONAL_TABLES}")
-    return tuple(t for t in canonical.OPTIONAL_TABLES if t in optional_tables)
-
-
-def store_is_complete(root: Path, epoch_length_s: int) -> bool:
-    """Whether a **finished** store already holds this resolution's epoch table.
-
-    Finished means coalesced: the single file's existence is what "this run already
-    happened" looks like. A runner checks it *before* any work, so a re-run that
-    would be refused does not first spend hours recomputing what it cannot write.
-    """
-    return canonical.canonical_path(root, "epochs", epoch_length_s=epoch_length_s).exists()
-
-
-def store_is_partial(root: Path, resolutions: list[int], optional_tables: tuple[str, ...] = ()) -> bool:
-    # ``optional_tables``: those the run writes. A runner whose pathway writes one
-    # passes it here, to pending_batches and to run_batches alike, or a store
-    # interrupted after that table's shard reads as further along than it is.
-    """Whether any shard directory is in the store, i.e. a run was interrupted.
-
-    Every table and resolution, since a run can be killed between two of them.
-    **Asked before** :func:`store_is_complete`: a run killed while coalescing has
-    both representations (its epochs coalesced, a later table still in shards),
-    and asking about shards first is what makes the re-run resume it rather than
-    refuse it.
-    """
-    return any(
-        canonical.canonical_shard_dir(root, table, epoch_length_s=length).is_dir()
-        for table, length in _tables(resolutions, _check_optional(optional_tables))
-    )
+    """Refuse a name that is not one of ``canonical.OPTIONAL_TABLES`` (``canonical.written_tables``)."""
+    return canonical.written_tables(optional_tables)[len(canonical.CANONICAL_TABLES):]
 
 
 def pending_batches(root: Path, plan: pd.DataFrame, resolutions: list[int],
@@ -271,10 +285,187 @@ def _coalesce_interrupted(root: Path, tables: list[tuple[str, int | None]]) -> b
     ) and any(canonical.canonical_shard_dir(root, table, epoch_length_s=length).is_dir() for table, length in tables)
 
 
-def _held_before(root: Path, plan: pd.DataFrame, done: set[int]) -> bool:
-    """Whether a batch written before this run holds anyone: a member with a QC record.
+#: The build setting that holds a plan's batch size, as every raw-sensor runner names it (``--batch-size``).
+BATCH_SIZE_SETTING: str = "batch_size"
 
-    A batch writes its members' QC records before its shards, and a member it
+#: How a resume's plan differs from the one its build started with (``canonical.plan_differences``).
+plan_differences = canonical.plan_differences
+
+
+def _refuse_another_plan(root: Path, plan: pd.DataFrame, tables: list[tuple[str, int | None]],
+                         settings: BuildSettings | None, subset_options: Sequence[str] = ()) -> None:
+    """Refuse a resume whose plan differs from a shard index in the store (:func:`plan_differences`).
+
+    Every table the run writes, at every resolution, whose shard directory
+    holds an index: one small file each, and no shard is opened. The way out
+    names the runner's own options that choose participants, ``subset_options``.
+    """
+    batch_size = (settings.settings if settings is not None else {}).get(BATCH_SIZE_SETTING)
+    batch_size = batch_size if isinstance(batch_size, int) and not isinstance(batch_size, bool) else None
+    for table, length in tables:
+        stored = canonical.read_shard_index(root, table, epoch_length_s=length)
+        lines = [] if stored is None else plan_differences(stored, plan, batch_size=batch_size)
+        if lines:
+            raise BuildSettingsMismatch(
+                "this dataset folder holds batches written with another batch size or other participants, and a "
+                "resume must keep the batches its build started with, or the tables could end as finished "
+                "without some participants:\n  - " + "\n  - ".join(lines)
+                + "\nResume with the --batch-size and the participants it was started with"
+                + (f" (the same {' and '.join(subset_options)})" if subset_options else "")
+                + ", or rebuild with --overwrite.")
+
+
+def _refuse_other_feature_settings(root: Path, feature_slug: str, feature_config: Mapping[str, Any],
+                                   settings: BuildSettings | None) -> None:
+    """Refuse a resume that would add windows to a feature set computed with other settings
+    (``features.resume_differences``), before a participant is processed rather than at the first batch's write.
+
+    A feature set is a folder of its own, so it can differ where the build's settings do not: ``riseup.run.windowing``
+    may have written it since. Where the build's settings differ too, ``canonical.start_build`` refuses the resume and
+    names every one of them, so this leaves it to say so.
+    """
+    record = canonical.read_build_record(root)
+    if record and not record.get("complete") and canonical.why_resume_refused(record, settings) is not None:
+        return
+    stored = features_io.read_config(root, feature_slug)
+    differences = features_io.resume_differences(stored, feature_config) if stored is not None else {}
+    if differences:
+        raise BuildSettingsMismatch(
+            features_io.other_settings_words(features_io.config_dir(root, feature_slug), differences,
+                                             names=settings.names if settings is not None else None)
+            + "\nResume with the settings it was started with, or rebuild with --overwrite, which replaces the tables "
+              "and this feature set.")
+
+
+#: Whether the store holds no participant, so that an unfinished build there is started afresh by
+#: :func:`run_batches` (``canonical.holds_nobody``).
+holds_nobody = canonical.holds_nobody
+
+
+def holds_a_build(root: Path) -> bool:
+    """Whether the dataset folder holds tables a build wrote: a build record, or an ``epochs`` table (a store built
+    before build records existed has only that).
+
+    Such a folder's reconciliation file is the count its build made, at that build's settings and with the
+    participants it refused, so a run that reads no signal (``--reconcile-only``) writes it only as the build
+    would have: what it does is :func:`reconciliation_action`'s.
+    """
+    if canonical.read_build_record(root) is not None:
+        return True
+    epochs = Path(canonical.table_dir(root, "epochs"))
+    return epochs.is_dir() and any(epochs.iterdir())
+
+
+def kept_reconciliation(root: Path, path: Path, *, setting: str = "min_session_hours") -> str:
+    """What ``--reconcile-only`` says when it leaves a build's reconciliation file as it is (:func:`holds_a_build`).
+
+    Names the build's own ``setting`` (``--min-session-hours``) from its record when it has one, since that is the
+    count the file holds, and the way to a file counted at other settings: build the tables again with them.
+    """
+    value = ((canonical.read_build_record(root) or {}).get("settings") or {}).get(setting)
+    at = "" if value is None else f", made at --{setting.replace('_', '-')} {float(value):g}"
+    return (f"  {path} was left as it is: this folder holds tables, and the file is their build's count{at}, with the "
+            "participants that build refused. A run that reads no signal cannot remake it, so the count above was "
+            "printed only. To count at other settings, build the tables again with them and --overwrite.\n"
+            "  Nothing was read or written.")
+
+
+#: What ``--reconcile-only`` does with a dataset folder's reconciliation file (:func:`reconciliation_action`).
+RECONCILE_WRITE: str = "write"
+RECONCILE_KEEP: str = "keep"
+RECONCILE_REMAKE: str = "remake"
+RECONCILE_NONE: str = "none"
+
+
+def reconciliation_action(root: Path, path: Path) -> tuple[str, dict | None]:
+    """What ``--reconcile-only`` does with the reconciliation file at ``path``, and the build record's values it is
+    made with.
+
+    A build writes the file at the end of each run that gets there: a run that is stopped or runs out of memory
+    writes none, and a run in which a participant failed writes one that a later run of the same build replaces. So:
+
+    - a folder that holds no tables (:func:`holds_a_build`): :data:`RECONCILE_WRITE`, the count as the command was
+      given it;
+    - a finished build's file, or a file beside tables no record describes: :data:`RECONCILE_KEEP`, left as it is
+      (:func:`kept_reconciliation`);
+    - an unfinished build, whatever file is there, or a finished build that left none: :data:`RECONCILE_REMAKE`,
+      made from its build record (:func:`recorded_reconciliation`, returned beside it), as the build would have made
+      it now (:func:`remade_reconciliation`);
+    - no file, and no record that says the build's settings: :data:`RECONCILE_NONE`, nothing written
+      (:func:`unremade_reconciliation`).
+
+    The caller holds the folder's run marker (``io/run_marker.hold``) while it decides and writes: an unfinished
+    build may be running.
+    """
+    if not holds_a_build(root):
+        return RECONCILE_WRITE, None
+    record = canonical.read_build_record(root)
+    recorded = recorded_reconciliation(root)
+    if recorded is None or (record.get("complete") is True and path.exists()):
+        return (RECONCILE_KEEP, None) if path.exists() else (RECONCILE_NONE, None)
+    return RECONCILE_REMAKE, recorded
+
+
+def recorded_reconciliation(root: Path) -> dict | None:
+    """What ``--reconcile-only`` takes from the build record to make the reconciliation file as the build would have.
+
+    The build's own settings: its ``min_session_hours``, its ``min_block_s`` where its command has one (``None``
+    otherwise), and the participants it refused so far (``canonical.recorded_refusals``). ``None`` where the record
+    does not say the build's ``min_session_hours`` (no record: tables built before records existed), so the file
+    cannot be made as the build would have.
+    """
+    settings = (canonical.read_build_record(root) or {}).get("settings") or {}
+    if not isinstance(settings.get("min_session_hours"), (int, float)):
+        return None
+    return {"min_session_hours": float(settings["min_session_hours"]),
+            "min_block_s": settings.get("min_block_s"),
+            canonical.PARTICIPANTS_REFUSED: canonical.recorded_refusals(root)}
+
+
+def remade_reconciliation(path: Path, recorded: dict, *, finished: bool, replaced: bool) -> str:
+    """What ``--reconcile-only`` says when it makes the file from the build record (:data:`RECONCILE_REMAKE`).
+
+    ``finished``: whether the build has finished (a finished build that left no file); ``replaced``: whether a file
+    was there before, which an earlier run of the unfinished build wrote (a run in which a participant failed), or an
+    earlier build (one an ``--overwrite`` replaced).
+    """
+    at = f"at the build's own --min-session-hours {recorded['min_session_hours']:g}"
+    if finished:
+        why = (f"this folder holds a finished build's tables and no reconciliation file, so the file was made from "
+               f"their build record, {at}, with the participants the build refused.")
+    else:
+        state = ("the file there was written by an earlier run of it or by an earlier build" if replaced
+                 else "a run that is stopped or runs out of memory writes no file")
+        why = (f"the build of this folder's tables has not finished, and {state}, so the file was "
+               f"{'made again' if replaced else 'made'} from their build record, {at}, with the participants the "
+               "build has refused so far. Running the build's command again without --overwrite finishes it and "
+               "writes the file anew.")
+    return f"  wrote {path}: {why}\n  Nothing else was written."
+
+
+def unremade_reconciliation(path: Path) -> str:
+    """What ``--reconcile-only`` says when a folder holds tables, no reconciliation file and no build record that
+    says the settings its file would be made at (:func:`recorded_reconciliation`)."""
+    return (f"  {path} was not written: this folder holds tables, and no record of the settings they were built "
+            "with, so the file cannot be made as their build would have made it. The count above was printed only. "
+            "To have the file, build the tables again with --overwrite.\n"
+            "  Nothing was read or written.")
+
+
+def build_refusals(root: Path, result: BatchRunResult) -> list[dict]:
+    """The participants the build refused in all its runs, for a runner's reconciliation file.
+
+    The build record's (``canonical.recorded_refusals``), with this run's ``result.refused`` beside them: a refusal
+    in a batch this run left unwritten reaches the record only when a resume writes the batch. Once the build has
+    finished, the record's list.
+    """
+    return canonical.merge_refusals(canonical.recorded_refusals(root), result.refused)
+
+
+def _held_before(root: Path, plan: pd.DataFrame, done: set[int]) -> bool:
+    """Whether a batch written before this run holds anyone: a member with a quality record.
+
+    A batch writes its members' quality records before its shards, and a member it
     refused gets none, so a written batch whose members have no record holds
     nobody (``batch_frame``'s empty tables).
     """
@@ -282,23 +473,34 @@ def _held_before(root: Path, plan: pd.DataFrame, done: set[int]) -> bool:
     return any(canonical.qc_path(root, str(participant)).exists() for participant in members)
 
 
-def discard_shards(root: Path, resolutions: list[int], *, feature_slug: str | None) -> None:
+#: What :func:`discard_shards` says before the counts of what it removed, under ``overwrite``.
+_OVERWRITE_REMOVED: str = "--overwrite: removed the previous build"
+
+#: What it says when a run starts a new build over an unfinished one that holds nobody (:func:`holds_nobody`).
+_NOBODY_REMOVED: str = ("Starting a new build: the unfinished build in this dataset folder holds no participant "
+                        "(each one it processed was refused or failed), so this run does not resume it, and its "
+                        "settings and participants do not bind this run. Removed what it wrote")
+
+
+def discard_shards(root: Path, resolutions: list[int], *, feature_slug: str | None,
+                   said: str = _OVERWRITE_REMOVED) -> None:
     """Remove what a previous run left, before a rebuild writes.
 
     The store's own discard (:func:`canonical.discard_for_rebuild`, which a
     vendor runner calls too): every canonical table in both forms, its shard
     directory and its coalesced single file, the optional tables' included, at
-    every resolution present, and every per-recording QC record under
+    every resolution present, and every per-participant quality record under
     ``wearables/qc/`` (the runners' reconciliation JSONs beside them are kept).
     Then, when ``feature_slug`` is given, that feature configuration directory
     -- ``None`` leaves ``features/`` alone. Says what it removed, so a rebuild
-    that then crashes has said where the previous build went.
+    that then crashes has said where the previous build went: ``said``, then
+    the counts.
     """
     removed = canonical.discard_for_rebuild(root, resolutions)
     if removed.single_files or removed.tables or removed.qc_records:
-        print(f"--overwrite: removed the previous build: {removed.single_files} table file(s), "
+        print(f"{said}: {removed.single_files} table file(s), "
               f"{removed.shard_files} shard file(s) in {removed.tables} shard folder(s), "
-              f"{removed.qc_records} QC record(s)")
+              f"{removed.qc_records} quality record(s)")
     if feature_slug is not None:
         paths.remove_tree(features_io.config_dir(root, feature_slug), None)
 
@@ -309,10 +511,10 @@ def format_provenance(provenance: dict) -> str:
     Printed rather than documented once because the time axis is the most important
     caveat on a cohort's timestamps (``reconstructed`` on the Empatica devices).
     """
-    parts = [f"time_axis={provenance['time_axis']}"]
+    parts = [f"time axis {provenance['time_axis']}"]
     resampling = provenance["resampling"]
     if resampling is None:
-        parts += ["resampling=off", f"fs={provenance['fs']}"]
+        parts += ["not resampled", f"{provenance['fs']} Hz"]
     else:
         if resampling["target_hz"] is not None:
             onto = f"a {resampling['target_hz']:g} Hz grid"
@@ -335,6 +537,61 @@ def format_provenance(provenance: dict) -> str:
         parts.append(grid)
     parts.append(f"{provenance['n_sessions_calibrated']}/{provenance['n_sessions']} calibrated")
     return ", ".join(parts)
+
+
+#: How a study leaves a recording out where the participants file says what to process.
+LEAVE_OUT_ROW: str = "leave its row out of the participants file and build again with --overwrite"
+
+
+def report_clipped_recordings(result: BatchRunResult, root: Path, *, leave_out: str = LEAVE_OUT_ROW) -> None:
+    """Name the store's recordings over the clipped limit (``axis_checks.CLIPPED_SHARE_LIMIT``).
+
+    Printed at the end of a finished build, and **nothing is removed**: leaving a
+    recording out is the study's choice. Read from the quality records, so a resumed
+    build names the recordings it wrote before it stopped. With none over, it says
+    so; with no recording in the records, it says nothing. A record that cannot be
+    read is named and left out: the build is finished, and nothing here may fail it.
+
+    Parameters
+    ----------
+    result : BatchRunResult
+        The run's; an unfinished one prints nothing.
+    root : Path
+        The dataset's root.
+    leave_out : str, optional
+        How a study leaves a recording out on this pathway, to follow "To leave one
+        out, ". Default :data:`LEAVE_OUT_ROW`.
+    """
+    if not result.complete:
+        return
+    checked, unread = [], []
+    for path in canonical.qc_records(root):
+        try:
+            record = json.loads(paths.read_text(path, None))
+            participant = str(record["participant_id"])
+            checked += [(participant, session) for session in axis_checks.clipped_sessions(record)]
+        except Exception as exc:  # noqa: BLE001 - whatever is wrong with one record, the build is finished
+            unread.append(f"{path}: {type(exc).__name__}")
+    if unread:
+        print(f"\n{len(unread)} quality record(s) could not be read for the recordings' clipped samples:")
+        print("\n".join(f"  {line}" for line in sorted(unread)))
+    if not checked:
+        return
+    over = sorted(((participant, session) for participant, session in checked if session.over),
+                  key=lambda named: (named[0], str(named[1].session_id)))
+    n_unchecked = sum(session.over is None for _, session in checked)
+    print(
+        f"\n{len(over)} of {len(checked) - n_unchecked} recording(s) checked have more than "
+        f"{axis_checks.CLIPPED_SHARE_LIMIT * 100:g} % of samples with an accelerometer axis at the end of its range, "
+        "often the sign of a faulty axis."
+    )
+    if over:
+        print(f"Nothing was removed. To leave one out, {leave_out}.")
+    for participant, session in over:
+        label = participant if session.session_id is None else f"{participant} {session.session_id}"
+        print(f"  {label}: {session.share * 100:.3g} %")
+    if n_unchecked:
+        print(f"  {n_unchecked} recording(s) could not be checked: the device's range limits are not known.")
 
 
 def report_participants_file(root: Path) -> None:
@@ -360,8 +617,26 @@ def report_participants_file(root: Path) -> None:
 
 
 #: One participant's answer, as :func:`_compute` gives it: ``("ok", subject, features or None, seconds)``,
-#: ``("refused", reason)`` or ``("failed", "Type: message")``.
+#: ``("refused", reason)``, ``("failed", "Type: message")`` or ``(OUT_OF_MEMORY, what the error said)``.
 Outcome = tuple
+
+#: The answer of a participant whose processing ran out of memory: the run ends (:class:`ParticipantOutOfMemory`).
+OUT_OF_MEMORY: str = "out_of_memory"
+
+
+class ParticipantOutOfMemory(MemoryError):
+    """The computer ran out of memory while one participant was processed: the run ends, as running out does anywhere.
+
+    Not that participant's failure: the cause is the computer's memory, which the next participant would most likely
+    meet too, and a run that carried on would leave the participant's batch pending for a reason no fix of theirs
+    removes. So the run stops at once with the batch unwritten, which a resume redoes, and, being a
+    ``MemoryError``, it reaches ``run._entry.run_main``, which says it plainly and exits ``EXIT_OUT_OF_MEMORY``.
+    """
+
+    def __init__(self, participant: str, detail: str = "") -> None:
+        said = f": {detail}" if detail else ""
+        super().__init__(f"while {participant} was processed{said}")
+        self.participant = participant
 
 #: How long the main process waits on a worker before looking up again, in seconds: short, so a stop request (a
 #: signal, or the stop file's watcher on Windows) is acted on promptly while the workers compute.
@@ -377,11 +652,15 @@ def _compute(process: Callable[[str], dict], sweep: Callable[[dict], dict] | Non
     """One participant's computation and its answer: what the loop in :func:`run_batches` acts on.
 
     The exceptions are turned into words here, so the answer crosses a process boundary whatever raised; a
-    refusal's words and a crash's are the ones :func:`run_batches` records.
+    refusal's words and a crash's are the ones :func:`run_batches` records, and running out of memory
+    (:data:`OUT_OF_MEMORY`) ends the run there, in this process or a worker's alike.
     """
     started = time.time()
     try:
-        subject = process(participant)
+        with warnings.catch_warnings():
+            # The default settings cause it, for every participant: the run says it once (not_aggregated_note).
+            warnings.simplefilter("ignore", epoch_table.NotAggregatedWarning)
+            subject = process(participant)
         lacking = [name for name in optional_tables if name not in subject]
         if lacking:
             # A crash, not a refusal: the pathway owes these tables for every participant.
@@ -389,9 +668,49 @@ def _compute(process: Callable[[str], dict], sweep: Callable[[dict], dict] | Non
         features = sweep(subject) if sweep is not None else None
     except ParticipantRefused as exc:
         return ("refused", str(exc))
+    except MemoryError as exc:
+        if isinstance(exc, processes.MemoryCeiling):  # a ceiling the run was given: this participant's crash
+            return ("failed", f"{type(exc).__name__}: {exc}")
+        return (OUT_OF_MEMORY, str(exc))
     except Exception as exc:  # noqa: BLE001 -- one bad recording must not cost the run
         return ("failed", f"{type(exc).__name__}: {exc}")
     return ("ok", subject, features, time.time() - started)
+
+
+def not_aggregated_note(columns: t.Iterable[str], epoch_length_s: int, aggregate_to: int) -> str | None:
+    """The summary's sentence on the ``columns`` (``schema.NON_AGGREGABLE_SIGNALS``) that hold values in the epochs a
+    build wrote and none in the longer epochs it averaged them to; ``None`` when there are none. **Pure.**
+
+    A build says it once: ``tables/epochs.aggregate_epochs`` warns at each call, which would be once for each
+    participant, of something the default settings cause and nobody need act on.
+    """
+    columns = sorted(columns)
+    if not columns:
+        return None
+    return (f"{' and '.join(columns)} is not carried to the {aggregate_to} s epochs, where it is empty: it measures "
+            f"the variation within each {epoch_length_s} s epoch, and an average of those is not the variation within "
+            "a longer one.")
+
+
+def recorded_rates(root: Path) -> dict[str, dict[str, list[float]]]:
+    """The sampling rates a finished raw-sensor build records, by build record key: ``sampling_rates_hz``
+    (``qc_summary.sampling_rates``) and ``device_sampling_rates_hz`` (``qc_summary.device_sampling_rates``).
+
+    Read from every quality record of the store at ``root``, those a resumed build wrote before it stopped
+    included, as ``canonical.finish_build``'s keywords: :func:`run_batches` passes them at the build's end, and a
+    raw-sensor runner closing the record of a build that wrote every table passes them too
+    (``run._entry.close_written_build``). A record that cannot be read is left out, as
+    :func:`report_clipped_recordings` leaves it, which names it: the build is finished, and nothing here may fail
+    it. Local roots only, as the raw-sensor runners are.
+    """
+    records = []
+    for path in canonical.qc_records(root):
+        try:
+            records.append(json.loads(paths.read_text(path, None)))
+        except Exception:  # noqa: BLE001, S112 - whatever is wrong with one record, the build is finished
+            continue
+    return {"sampling_rates_hz": qc_summary.sampling_rates(records),
+            "device_sampling_rates_hz": qc_summary.device_sampling_rates(records)}
 
 
 #: A worker's run: ``process``, ``sweep`` and the optional tables, installed once per worker by :func:`_install`.
@@ -426,6 +745,24 @@ class WorkerDied(MemoryError):
     A ``MemoryError``, so a runner's ``run._entry.run_main`` says it as running out of memory (one plain sentence
     and ``EXIT_OUT_OF_MEMORY``), never as a traceback.
     """
+
+
+@contextlib.contextmanager
+def _worker_died_on_broken_pool() -> Iterator[None]:
+    """Turn the pool's ``BrokenProcessPool`` into :class:`WorkerDied`, wherever the pool says it.
+
+    A worker that dies breaks the whole pool, and the pool says so at the next contact: reading the answer of a
+    participant that was computing, or handing it the next participant when the one that died was idle. Both are
+    the same event, so both end the run with the same sentence.
+    """
+    try:
+        yield
+    except concurrent.futures.process.BrokenProcessPool as exc:
+        # What to do next is the runner's out-of-memory sentence (run._entry.out_of_memory_words), which names
+        # --workers and says whether the same command resumes.
+        raise WorkerDied(
+            "a worker process ended before it finished its work, most often because the computer ran out of memory"
+        ) from exc
 
 
 def _end_pool(pool: concurrent.futures.ProcessPoolExecutor, *, finished: bool) -> None:
@@ -493,7 +830,8 @@ def _pool_outcomes(participants: Sequence[str], *, process: Callable[[str], dict
                               "start)", flush=True)
                         said_waiting = admitted
                     break
-                futures[admitted] = pool.submit(_compute_installed, order[admitted])
+                with _worker_died_on_broken_pool():
+                    futures[admitted] = pool.submit(_compute_installed, order[admitted])
                 running[admitted] = needs[admitted]
                 admitted += 1
             # Wait only on those still computing: an answer already in, held until its turn, would make the wait
@@ -505,14 +843,11 @@ def _pool_outcomes(participants: Sequence[str], *, process: Callable[[str], dict
             for index in [i for i in running if futures[i].done()]:
                 del running[index]
             while head in futures and futures[head].done():
-                try:
+                with _worker_died_on_broken_pool():
                     outcome = futures.pop(head).result()
-                except concurrent.futures.process.BrokenProcessPool as exc:
-                    raise WorkerDied(
-                        "a worker process ended without finishing its participant; most often the computer ran out "
-                        "of memory. Everything already written is kept: run again with fewer workers (--workers) "
-                        "to resume."
-                    ) from exc
+                # Leaves ``running`` where it leaves ``futures``: one that finished while the caller held an earlier
+                # answer was never seen done above, and is handed on here without passing there again.
+                running.pop(head, None)
                 head += 1
                 yield outcome
         finished = True
@@ -554,6 +889,7 @@ def run_batches(
     workers: int = 1,
     memory_bytes: Mapping[str, float] | None = None,
     memory_budget_bytes: float | None = None,
+    subset_options: Sequence[str] = (),
 ) -> BatchRunResult:
     """Process every pending batch of ``plan`` into the store at ``root``, then finish it.
 
@@ -566,7 +902,8 @@ def run_batches(
         Dataset root.
     plan : pandas.DataFrame
         ``canonical.plan_shards`` over the participants to process. One batch is one
-        shard, of the canonical tables and of the feature store alike.
+        shard, of the canonical tables and of the feature store alike. A resume
+        brings the plan the store's shard indexes hold.
     process : callable
         ``participant_id -> subject``, where ``subject`` is
         ``sensors_extraction.extract_canonical_tables``' output. May raise
@@ -597,7 +934,10 @@ def run_batches(
         refused second run can say what it is waiting for.
     build_settings : build_settings.BuildSettings, optional
         What the build is made with, recorded in the store's build record; a
-        resume made with other settings is refused (``canonical.start_build``).
+        resume made with other settings is refused (``canonical.start_build``),
+        unless the build holds nobody (:func:`holds_nobody`). Its
+        :data:`BATCH_SIZE_SETTING` is the batch size a refused resume names
+        (:func:`plan_differences`).
     optional_tables : tuple of str, optional
         The ``canonical.OPTIONAL_TABLES`` this run's pathway writes beside the
         canonical tables (``("sessions",)`` for a pathway whose sessions are
@@ -618,6 +958,9 @@ def run_batches(
     memory_budget_bytes : float, optional
         The memory those estimates must fit in; ``None`` is the memory free when the build starts
         (``io.processes.memory_free_bytes``), what the other programs leave.
+    subset_options : sequence of str, optional
+        The runner's options that choose which participants are processed (``("--participants",)``), which a refused
+        resume names in its way out (:func:`plan_differences`); empty names none.
 
     Returns
     -------
@@ -629,6 +972,17 @@ def run_batches(
         If ``sweep`` is given without ``feature_slug`` and ``feature_config``.
     io.run_marker.RunInProgress
         If another run is writing this dataset. Nothing has been touched.
+    build_settings.BuildSettingsMismatch
+        If this run resumes a build begun with other settings or software
+        (``canonical.start_build``), or whose shards were written to another
+        plan: another batch size or other participants (:func:`plan_differences`,
+        checked first, before anything is written); or, with ``sweep``, whose
+        feature set was computed with other settings
+        (``features.resume_differences``). No participant has been processed.
+        Never over a build that holds nobody (:func:`holds_nobody`), which the run starts afresh.
+    ParticipantOutOfMemory
+        If the computer ran out of memory while a participant was processed, here or in a worker process. Its
+        batch is not written; what was written before it is kept, and a resume redoes that batch.
     WorkerDied
         If a worker process ended without answering (``workers`` above 1). What was written is kept.
     """
@@ -643,15 +997,32 @@ def run_batches(
     all_batches = sorted({int(i) for i in plan["shard_idx"]})
 
     # Held from before the overwrite clean-up to the end: while a run is writing
-    # this dataset, a second one is refused (io/run_marker).
-    with run_marker.hold(root, command=command):
+    # this dataset, a second one is refused, and so is this one while a model
+    # run reads the canonical tables (io/run_marker).
+    with run_marker.hold(root, command=command, writes=run_marker.parts(tables=True)):
+        # An unfinished build that holds nobody has nothing to mix with, and
+        # starts afresh, its empty batches removed. Otherwise a resume brings
+        # the plan its shards were written to, checked first, so a refusal has
+        # touched nothing.
+        afresh = not overwrite and holds_nobody(root, resolutions)
+        if not overwrite and not afresh:
+            _refuse_another_plan(root, plan, list(_tables(resolutions, optional_tables)), build_settings,
+                                 subset_options)
+            if sweep is not None:
+                _refuse_other_feature_settings(root, feature_slug, feature_config, build_settings)
         # The build record opens before anything is deleted, and a sweep in
         # this run records which build it was computed from.
-        build_id = canonical.start_build(root, command=command, overwrite=overwrite, settings=build_settings)
+        build_id = canonical.start_build(root, command=command, overwrite=overwrite or afresh,
+                                         settings=build_settings)
+        # The build's refusals, and the participants it made without a sensor, kept across its runs: empty for a
+        # new build, and for one begun before the keys were recorded, which this run resumes.
+        canonical.record_refusals(root)
+        canonical.record_without_sensors(root)
         if feature_config is not None:
             feature_config = {**feature_config, "canonical_build_id": build_id}
-        if overwrite:
-            discard_shards(root, resolutions, feature_slug=feature_slug if sweep is not None else None)
+        if overwrite or afresh:
+            discard_shards(root, resolutions, feature_slug=feature_slug if sweep is not None else None,
+                           said=_OVERWRITE_REMOVED if overwrite else _NOBODY_REMOVED)
             pending = all_batches
         else:
             pending = sorted(pending_batches(root, plan, resolutions, optional_tables))
@@ -665,6 +1036,7 @@ def run_batches(
         refused: list[tuple[str, str]] = []
         failed: list[tuple[str, str]] = []
         crashed_batches: list[int] = []
+        not_aggregated: set[str] = set()  # columns the longer epochs leave empty though the shorter ones hold values
         n_written = 0
         # One per run: a shard index or config.json is compared once, not once per batch.
         canonical_sync: set = set()
@@ -696,11 +1068,15 @@ def run_batches(
                                           *features_io.FEATURE_TABLES)
                 }
                 summaries: list[tuple[str, dict]] = []
+                refused_here: list[tuple[str, str]] = []
                 crashed = False
 
                 for participant, outcome in zip(members, itertools.islice(outcomes, len(members)), strict=True):
+                    if outcome[0] == OUT_OF_MEMORY:
+                        # Before anything of this batch is written: it stays pending, and a resume redoes it.
+                        raise ParticipantOutOfMemory(participant, outcome[1])
                     if outcome[0] == "refused":
-                        refused.append((participant, outcome[1]))
+                        refused_here.append((participant, outcome[1]))
                         print(f"{participant}: REFUSED -- {outcome[1]}")
                         continue
                     if outcome[0] == "failed":
@@ -714,6 +1090,8 @@ def run_batches(
                         batch[name].append(subject[name])
                     if subject["epochs_aggregated"] is not None:
                         batch["epochs_aggregated"].append(subject["epochs_aggregated"])
+                        not_aggregated.update(c for c in schema.NON_AGGREGABLE_SIGNALS
+                                              if subject["epochs"][c].notna().any())
                     if features is not None:
                         batch["windowed_features"].append(features["features"])
                         batch["window_qc"].append(features["qc"])
@@ -743,12 +1121,20 @@ def run_batches(
                     for line in describe(subject, features) if describe is not None else []:
                         print(f"    {line}")
 
+                refused += refused_here
                 if crashed:
                     crashed_batches.append(shard_idx)
                     continue
 
-                # QC first, then the shards: a kill between the two resumes this batch,
-                # rather than past a batch whose QC files never landed.
+                # The refusals, the members made without a sensor and the QC first, then the shards: a kill between
+                # the two resumes this batch, rather than past a batch whose refusals or quality records never landed. Every
+                # member's entry is set anew, so one refused in a batch that never landed and built now leaves the
+                # list; the record is written only when a list changes. Who lacked a sensor is read from the quality
+                # records about to be written (qc_summary.sensors_lacking), the one rule for it.
+                canonical.record_refusals(root, refused_here, members=members)
+                canonical.record_without_sensors(
+                    root, [(participant_id, qc_summary.sensors_lacking(summary)) for participant_id, summary in summaries],
+                    members=members)
                 for participant_id, summary in summaries:
                     qc_summary.write_qc_summary(canonical.qc_path(root, participant_id), summary)
                 if sweep is not None:
@@ -796,7 +1182,7 @@ def run_batches(
         if failed:
             print(
                 f"\n{len(crashed_batches)} batch(es) held a crashed participant and were not "
-                "written. The store is left PENDING: nothing was finalized. Re-run without "
+                "written. The build is left unfinished: no table was marked complete. Run the command again without "
                 "--overwrite once the cause is fixed to retry exactly those batches. Where the fix "
                 "installs or changes a library (a missing module), the resume may be refused, since "
                 "the build records the library versions it began with: then rebuild with --overwrite.",
@@ -804,8 +1190,11 @@ def run_batches(
             )
         elif n_written == 0 and not _held_before(root, plan, set(all_batches) - set(pending)):
             print(
-                "\nNo participant produced a canonical table. The store was left UNFINALIZED "
-                "-- it carries no completion marker, so a validating read will refuse it.",
+                "\nNo participant produced a canonical table. The tables were left unfinished: "
+                "they carry no completion marker, so a validating read will refuse them."
+                + (" This dataset folder holds no participant, so the next run starts a new build with the "
+                   "options it is given: change what each participant was refused for, and run the command "
+                   "again." if holds_nobody(root, resolutions) else ""),
                 file=sys.stderr,
             )
         else:
@@ -838,13 +1227,14 @@ def run_batches(
             # not write (a rebuild with --aggregate-to off), which would read as
             # complete under this build's record.
             for table, length in canonical.discard_other_resolutions(root, resolutions):
-                print(f"  removed {table}@{length}s: a previous build's table, at a resolution this build "
+                print(f"  removed {table}@{length}s: a previous build's table, at an epoch length this build "
                       "does not write")
-            canonical.finish_build(root, build_id)
+            canonical.finish_build(root, build_id, **recorded_rates(root))
             complete = True
             if sweep is not None:
                 feature_store_complete = features_io.finalize_feature_store(root, feature_slug, plan)
 
+        note = not_aggregated_note(not_aggregated, epoch_length_s, aggregate_to) if aggregate_to is not None else None
         return BatchRunResult(
             n_written=n_written,
             refused=tuple(refused),
@@ -856,24 +1246,52 @@ def run_batches(
             written=tuple(written),
             feature_dir=features_io.config_dir(root, feature_slug) if sweep is not None else None,
             feature_store_complete=feature_store_complete,
+            notes=() if note is None else (note,),
         )
 
+def without_sensors_lines(root: Path) -> list[str]:
+    """The end-of-run report's lines on the participants the build made without a sensor; none when there are none.
+
+    Read from the build record (``canonical.recorded_without_sensors``), so a resumed build names those an earlier
+    run made: per sensor, how many lacked it in every session and how many in some, each group with its participants.
+    """
+    recorded = canonical.recorded_without_sensors(root)
+    if not recorded:
+        return []
+    people = {participant for groups in recorded.values() for ids in groups.values() for participant in ids}
+    lines = [f"\n{len(people)} participant(s) built without a sensor in some or all of their sessions, kept in the "
+             f"build record ({canonical.build_record_path(root)}): its columns are empty for those sessions, and each "
+             "participant's quality record says which sessions lacked it and why:"]
+    words = {canonical.IN_EVERY_SESSION: "in every session", canonical.IN_SOME_SESSIONS: "in some sessions"}
+    for sensor, groups in recorded.items():
+        for group in canonical.WITHOUT_SENSOR_GROUPS:
+            if groups[group]:
+                lines.append(f"  {sensor} {words[group]}: {len(groups[group])} ({', '.join(groups[group])})")
+    return lines
+
+
 def print_result(result: BatchRunResult, root: Path) -> None:
-    """The end-of-run report: the store, then who was refused, then who failed."""
+    """The end-of-run report: the tables written, with what a reader should know of them (``result.notes``), then who
+    was refused, then who was built without a sensor, then who failed."""
     if result.feature_dir is not None:
-        print(f"\nFeature store at {result.feature_dir}  (complete: {bool(result.feature_store_complete)})")
+        print(f"\nFeatures in {result.feature_dir}  (complete: {bool(result.feature_store_complete)})")
     if result.complete:
-        print(f"\nCanonical store at {root}:")
+        print(f"\nCanonical tables in {root}:")
         for name, path in sorted(result.written):
             print(f"  {name:16s} -> {path}")
-        print(f"  epoch resolutions present: {canonical.available_epoch_lengths(root)}")
+        print(f"  epoch lengths present: {canonical.available_epoch_lengths(root)}")
+        for note in result.notes:
+            print(f"  note: {note}")
     if result.refused:
         print(
             f"\n{len(result.refused)} participant(s) REFUSED by the adapter and absent from "
-            "the store -- a recorded decision, not a failure:"
+            f"the tables -- a decision, not a failure, kept in the build record ({canonical.build_record_path(root)})"
+            + (" once their batch is written" if result.failed else "") + ":"
         )
         for participant, reason in result.refused:
             print(f"  {participant}: {reason}")
+    for line in without_sensors_lines(root):
+        print(line)
     if result.failed:
         print(
             f"\n{len(result.failed)} participant(s) FAILED; their "

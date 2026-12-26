@@ -47,6 +47,7 @@ from riseup.viz.views import cohort_summary as cohort_summary_view
 from riseup.viz.views import dataset as dataset_view
 from riseup.viz.views import features as features_view
 from riseup.viz.views import model as model_view
+from riseup.viz.views import models_view
 from riseup.viz.views import preprocess as preprocess_view
 from riseup.viz.views import qc_record as qc_record_view
 from riseup.viz.views import raw as raw_view
@@ -453,6 +454,21 @@ def people_with_windows(root: str, task_json: str, _filesystem: t.Any | None = N
     return split_use_view.people_with_windows(built.units, groups=built.spec.target_kind == "classes"), None
 
 
+@st.cache_data(show_spinner="Counting the people in each fold...", max_entries=16)
+def fold_sizes(root: str, task_json: str, _filesystem: t.Any | None = None):
+    """How many people each fold of one task's split holds, of each of its groups: the task's units built as
+    :func:`people_with_windows` builds them, counted by :func:`riseup.viz.views.models_view.fold_sizes` (a column per
+    class of a task of classes that is not a clustering; one column of people otherwise); keyed by the task's spec as
+    sorted JSON. ``None`` where the task cannot be built on this root (the experiment's check then says why) or its
+    split has no folds."""
+    built, _ = _built_task(root, task_json, _filesystem)
+    if built is None:
+        return None
+    spec = built.spec
+    groups = list(spec.class_names) if spec.target_kind == "classes" and not spec.clustering else None
+    return models_view.fold_sizes(built.units, groups=groups)
+
+
 @st.cache_data(show_spinner="Counting the study's results...", max_entries=16)
 def results_count(root: str, task_json: str, _filesystem: t.Any | None = None) -> int | None:
     """How many results one task gives at its level: its units built as :func:`people_with_windows` builds them,
@@ -536,6 +552,17 @@ def unit_feature_sets(root: str, epoch_length_s: int, length: int, step_size: in
 
     return compose.feature_sets(root, epoch_length_s=epoch_length_s, length=length, step_size=step_size,
                                 max_gap_days=max_gap_days, filesystem=_filesystem)
+
+
+@st.cache_data(max_entries=_MAX_ROOTS * 4)
+def refused_unit_feature_sets(root: str, epoch_length_s: int, length: int, step_size: int, max_gap_days: int,
+                              _filesystem: t.Any | None = None) -> dict[str, str]:
+    """Cached ``riseup.experiments.compose.refused_feature_sets``: the stores whose windows are a task's units but
+    which a model refuses, each with why."""
+    from riseup.experiments import compose
+
+    return compose.refused_feature_sets(root, epoch_length_s=epoch_length_s, length=length, step_size=step_size,
+                                        max_gap_days=max_gap_days, filesystem=_filesystem)
 
 
 @st.cache_data(max_entries=_MAX_ROOTS)
@@ -649,11 +676,43 @@ def explanations(root: str, kept_id: str | None, _filesystem: t.Any | None = Non
 
 
 @st.cache_data(show_spinner="Reading the explanation...", max_entries=8)
-def explanation(root: str, run_id: str, _filesystem: t.Any | None = None):
-    """Cached ``riseup.experiments.readers.explanation``: one complete explanation, its tables gated."""
+def explanation(root: str, run_id: str, _filesystem: t.Any | None = None, written: float | None = None):
+    """Cached ``riseup.experiments.readers.explanation``: one complete explanation, its tables gated, and which rows
+    its attributions hold (the rows a figure draws are :func:`attribution_slice`'s). ``written`` is
+    ``readers.attributions_written``, a key only: the file written again (``--overwrite`` while the app is open),
+    the explanation is read again."""
     from riseup.experiments import readers
 
     return readers.explanation(root, run_id, filesystem=_filesystem)
+
+
+@st.cache_data(show_spinner="Reading what this figure draws...", max_entries=16)
+def attribution_slice(root: str, run_id: str, _filesystem: t.Any | None = None, written: float | None = None, *,
+                      columns: tuple[str, ...] | None = None, method: str | None = None, axis: str | None = None,
+                      output: str | None = None, input: str | tuple[str, ...] | None = None,
+                      participant_id: str | None = None):
+    """Cached ``models.io.runs.read_attribution_slice`` of one complete explanation, only what a figure draws: the
+    rows whose ``method``, ``axis``, ``output``, ``input`` (one of them, for a tuple) and ``participant_id`` are the
+    ones given (any, where ``None``), in the file's order, and of them only ``columns``. A figure drawn from it is the
+    figure drawn from the whole table, which it filters the same way; the whole table is never held here.
+
+    ``written`` is the ``Explanation.written`` the slice is paired with (``readers.attributions_written``), a key
+    only: a slice of the file as it was is never handed out beside an index of the file written again."""
+    from riseup.models.io import runs
+
+    return runs.read_attribution_slice(root, run_id, filesystem=_filesystem, columns=columns, method=method,
+                                       axis=axis, output=output, input=input, participant_id=participant_id)
+
+
+@st.cache_data(max_entries=8)
+def explanation_manifest(root: str, run_id: str, _filesystem: t.Any | None = None,
+                         written: float | None = None) -> dict:
+    """Cached ``models.io.runs.read_manifest`` of one explanation run (``runs/explain-<h16>/manifest.json``), empty
+    where it has none: the record whose level its intervals are read at (``experiments.results.record_level``).
+    ``written`` is :func:`explanation`'s key, so the two are read again together."""
+    from riseup.models.io import runs
+
+    return runs.read_manifest(runs.run_dir(root, run_id), filesystem=_filesystem) or {}
 
 
 @st.cache_data(max_entries=1)
@@ -861,8 +920,10 @@ def forget_root(root: str) -> None:
     analyses_for.clear()
     several_labels.clear()
     people_with_windows.clear()
+    fold_sizes.clear()
     results_count.clear()
     unit_feature_sets.clear()
+    refused_unit_feature_sets.clear()
     recorded_experiments.clear()
     experiment_record.clear()
     read_experiment.clear()
@@ -877,6 +938,8 @@ def forget_root(root: str) -> None:
     cluster_comparisons.clear()
     explanations.clear()
     explanation.clear()
+    attribution_slice.clear()
+    explanation_manifest.clear()
     foundation_weights_here.clear()
     _actigram_png.clear()
     windowing_sketch_png.clear()

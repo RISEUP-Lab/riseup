@@ -8,8 +8,8 @@ default bucket**: which bucket a study's data lives in is the study's fact,
 passed in by the caller (a cohort pathway keeps its own resource ids).
 
 Every fact here is behind a function call, and the only imports are the
-standard library's (``io/paths`` lazily, inside :func:`resolve_data_root`), so
-importing this module costs nothing and shells nothing out. The CLI is located
+standard library's (``io/paths`` lazily, inside the functions that name a
+``gs://`` root), so importing this module costs nothing and shells nothing out. The CLI is located
 by :func:`_find_system_wb`, which prefers the system install over ``PATH`` --
 running under ``uv run`` puts the virtualenv's ``bin/`` first, and anything
 named ``wb`` in there shadows the real one.
@@ -208,9 +208,11 @@ def resolve_bucket(resource_id: str, *, resources: list[dict] | None = None) -> 
     unavailable writes to a bucket nobody reads. A missing resource is a fact
     the caller must handle -- see :func:`ensure_bucket`.
     """
+    from riseup.preprocessing.io import paths
+
     for resource in resources if resources is not None else list_resources():
         if resource.get("resourceType") == GCS_BUCKET_TYPE and resource.get("id") == resource_id:
-            return f"gs://{resource['bucketName']}"
+            return f"{paths.GCS_PREFIX}{resource['bucketName']}"
     return None
 
 
@@ -283,9 +285,11 @@ def validate_root(root: str, *, resources: list[dict] | None = None) -> str:
     ... ])
     'gs://bucket/sub'
     """
+    from riseup.preprocessing.io import paths
+
     # The scheme is checked before any normalisation: rstrip("/") turns a bare
     # "gs://" into "gs:", which would then be reported as the wrong problem.
-    if not root.startswith("gs://"):
+    if not paths.is_gcs(root):
         raise ValueError(
             f"--root must be a gs:// URI; got {root!r}. The store holds "
             "individual-level rows and may only be written to the "
@@ -293,12 +297,12 @@ def validate_root(root: str, *, resources: list[dict] | None = None) -> str:
             "without error and land outside it."
         )
 
-    remainder = root[len("gs://") :].rstrip("/")
+    remainder = root[len(paths.GCS_PREFIX) :].rstrip("/")
     if not remainder or remainder.startswith("/"):
         raise ValueError(f"--root names no bucket; got {root!r}")
 
     bucket = remainder.split("/", 1)[0]
-    cleaned = f"gs://{remainder}"
+    cleaned = f"{paths.GCS_PREFIX}{remainder}"
 
     try:
         payload = resources if resources is not None else list_resources()
@@ -442,13 +446,13 @@ def resolve_data_root(data_root: str | None, *, resource_id: str | None = None):
         return paths.resolve(data_root)
     if resource_id is None:
         raise WorkbenchError(
-            "no store root was given, and there is no default one: name the "
-            "dataset root (a local path or a gs:// URI), e.g. --data-root."
+            "no dataset folder was given, and there is no default one: name it "
+            "with --data-root, as a local path or a gs:// URI."
         )
     root = resolve_bucket(resource_id)
     if root is None:
         raise WorkbenchError(
             f"resource {resource_id!r} does not resolve, so there is no default "
-            "store root here; pass --data-root."
+            "dataset folder here; pass --data-root."
         )
     return paths.resolve(root)

@@ -1,40 +1,58 @@
-"""Print a task node's leaderboards: every learner's winner across the experiments recorded on it.
+"""Print what every experiment on one question found.
 
-    python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef
-    python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef --out views/
+A question is one task asked of one split's people. Its folder under runs/,
+the task folder, gathers every experiment that asks it: give that folder's
+name to --task. Two tables are printed, read from the records under analysis/:
 
-A **task node** is a directory under the root's ``runs/``
-(``task-<labelling>-<16 hex>``): one task's data on one split's people, the
-first level of the run tree (``models.io.runs``). Every experiment that asks
-that task of that split fits its rounds below it, so the node gathers them.
-This runner prints two views of it, read from the experiment records under
-``analysis/`` and the node's directory listings:
+  the task view    each model's best score on the model-selection set across
+                   those experiments, with the setting and the experiment it
+                   came from, and how many settings the model tried in all
+  the experiments  each experiment, with the choice it made
 
-- **the task view** (``analysis.leaderboard.task_view``): one row per learner
-  (a registered model and its inputs), per protocol and target -- its best
-  selection score across the experiments, the setting and experiment it came
-  from, and how many distinct settings the learner has tried on the node in
-  total, each of which adds to the optimism of the best. Scores
-  of two protocols or two targets are never compared;
-- **the experiments** (``analysis.leaderboard.experiments_view``): each
-  experiment recorded on the node with its overall choice. A novelty
-  experiment's is one rung across detectors, while each detector is read on
-  its own choice, and is printed with that label
-  (``models.novelty.experiment.ACROSS_DETECTORS``), here and on its learner's
-  row of the task view.
-
-It displays: each experiment's own winner stays its kept model.
-
-``--out DIR`` also writes the two views as tables, ``task_view.parquet`` and
-``experiments.parquet``, creating the directory; an existing file is refused
-unless ``--overwrite``. Neither the printout nor the tables carry a disclosure
-floor: every number is exact, and whether one may leave a governed
-environment is the researcher's judgement at export.
-
-Read-only on the dataset root: it writes nothing there and holds no run
-marker. Exit codes: 0 done, 1 no such task node, 2 bad arguments or root, 3 a
-view file exists under ``--out`` (``--overwrite`` replaces it).
+A best score picked from many settings looks better than it is, which is why
+the settings are counted. Scores under two protocols, or on two targets, are
+not comparable. Nothing is written in the dataset folder; --out also saves the
+two tables in a folder of yours.
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Print a task node's leaderboards: every learner's winner across the experiments recorded on it.
+#
+#     python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef
+#     python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef --out views/
+#
+# A **task node** is a directory under the root's ``runs/``
+# (``task-<labelling>-<16 hex>``): one task's data on one split's people, the
+# first level of the run tree (``models.io.runs``). Every experiment that asks
+# that task of that split fits its rounds below it, so the node gathers them.
+# This runner prints two views of it, read from the experiment records under
+# ``analysis/`` and the node's directory listings:
+#
+# - **the task view** (``analysis.leaderboard.task_view``): one row per learner
+#   (a registered model and its inputs), per protocol and target -- its best
+#   selection score across the experiments, the setting and experiment it came
+#   from, and how many distinct settings the learner has tried on the node in
+#   total, each of which adds to the optimism of the best. Scores
+#   of two protocols or two targets are never compared;
+# - **the experiments** (``analysis.leaderboard.experiments_view``): each
+#   experiment recorded on the node with its overall choice. A novelty
+#   experiment's is one rung across detectors, while each detector is read on
+#   its own choice, and is printed with that label
+#   (``models.novelty.experiment.ACROSS_DETECTORS``), here and on its learner's
+#   row of the task view.
+#
+# It displays: each experiment's own winner stays its kept model.
+#
+# ``--out DIR`` also writes the two views as tables, ``task_view.parquet`` and
+# ``experiments.parquet``, creating the directory; an existing file is refused
+# unless ``--overwrite``. Neither the printout nor the tables carry a disclosure
+# floor: every number is exact, and whether one may leave a governed
+# environment is the researcher's judgement at export.
+#
+# Read-only on the dataset root: it writes nothing there and holds no run
+# marker. Exit codes: 0 done, 1 no such task node, 2 bad arguments or root, 3 a
+# view file exists under ``--out`` (``--overwrite`` replaces it).
 
 from __future__ import annotations
 
@@ -107,8 +125,11 @@ def run(args: argparse.Namespace) -> int:
     try:
         root, filesystem = workbench.resolve_data_root(args.data_root)
     except Exception as error:  # noqa: BLE001 -- the message is the product
-        print(f"could not resolve a store root: {error}", file=sys.stderr)
+        print(f"could not resolve the dataset folder: {error}", file=sys.stderr)
         return 2
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
     out = None
     if args.out is not None:
         if isinstance(paths.as_location(args.out), str):  # a URI, not a local path
@@ -144,24 +165,27 @@ def run(args: argparse.Namespace) -> int:
 
 #: What ``--help`` ends with: usage examples, printed line for line (``_entry.ExamplesHelpFormatter``).
 HELP_EXAMPLES: str = """examples:
-  # Print the task node's two views.
-  python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef
+  # Print the two tables.
+  python -m riseup.run.leaderboard --data-root my-study --task task-mood-0123456789abcdef
 
-  # Also write them as tables into views/.
-  python -m riseup.run.leaderboard --data-root data/my_study --task task-mood-0123456789abcdef --out views/"""
+  # Save them too, in the folder views/.
+  python -m riseup.run.leaderboard --data-root my-study --task task-mood-0123456789abcdef --out views/"""
 
 
 def build_parser() -> argparse.ArgumentParser:
     """The runner's command line, one definition."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=HELP_EXAMPLES,
+    parser = argparse.ArgumentParser(description=_entry.help_description(__doc__, "leaderboard"), epilog=HELP_EXAMPLES,
                                      formatter_class=_entry.ExamplesHelpFormatter)
-    parser.add_argument("--data-root", required=True, type=_entry.dataset_root, help="Dataset root: a local path or a gs:// URI.")
+    parser.add_argument("--data-root", required=True, type=_entry.dataset_root,
+                        help="The dataset folder: a local path or a gs:// address.")
     parser.add_argument("--task", required=True, metavar="NODE",
-                        help="The task node: its directory name under runs/ (task-<labelling>-<16 hex>).")
+                        help="The task folder's name under runs/: task-<label file>-<16 hex>; for a clustering, "
+                             "task-<label file>.clustering-<16 hex>, or task-clustering-<16 hex> if it reads no "
+                             "label file.")
     parser.add_argument("--out", default=None, metavar="DIR",
-                        help="Also write the views as tables into this local directory (created): task_view.parquet "
-                             "and experiments.parquet, every number exact.")
-    parser.add_argument("--overwrite", action="store_true", help="Replace view files already under --out.")
+                        help="Also write the two tables into this local folder, created if absent: task_view.parquet "
+                             "and experiments.parquet.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace the files already under --out.")
     return parser
 
 

@@ -20,7 +20,8 @@ sections. What it pins:
   ``tests/models/search/test_search_in_experiments.py`` and
   ``tests/models/test_keep_weights.py``);
 - ``--wandb``: taken by the runner and the library, every round that reports tracked
-  in the project given; a dry run with it fits nothing and opens no W&B run.
+  in the project given; a dry run with it fits nothing and opens no W&B run;
+- and, on the same root, a rerun of a recorded experiment prints its lines before its refusal in a pipe too.
 """
 from __future__ import annotations
 
@@ -231,3 +232,43 @@ def test_a_dry_run_with_wandb_fits_nothing_and_opens_no_wandb_run(root, tmp_path
     assert _rounds(root) == before and fake.runs == []
     plan = experiments.prepare(root, experiments.load(path), options=_options(wandb=True, wandb_project="p"))
     assert plan.spec is not None and fake.runs == []
+
+
+# --- a rerun's lines, in order ----------------------------------------------------------------------------------------
+
+
+class _Stream:
+    """One of two streams writing into one shared list: stderr at once, stdout when flushed, as a pipe buffers it."""
+
+    def __init__(self, shared: list[str], *, buffered: bool) -> None:
+        self.shared, self.buffered, self.pending = shared, buffered, []
+
+    def write(self, text: str) -> int:
+        (self.pending if self.buffered else self.shared).append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self.shared.extend(self.pending)
+        self.pending.clear()
+
+    def isatty(self) -> bool:
+        return False
+
+
+def test_a_rerun_prints_its_lines_and_its_refusal_in_order_through_a_pipe(root, tmp_path, monkeypatch):
+    """Run again on a recorded experiment (exit 3): the plan's lines and the jobs line (stdout) reach a pipe before
+    the refusal (stderr), as they do in a terminal. Nothing is scored again, so no scored-rows line is printed."""
+    import sys
+
+    path = _spec(tmp_path, rung="again")
+    assert _main(["--data-root", root, "--experiment", path]) == 0
+    shared: list[str] = []
+    out = _Stream(shared, buffered=True)
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", _Stream(shared, buffered=False))
+    assert _main(["--data-root", root, "--experiment", path]) == 3
+    out.flush()
+    text = "".join(shared)
+    assert "jobs             :" in text and "is already recorded under" in text
+    assert "scored rows      :" not in text
+    assert text.rindex("weights kept     :") < text.index("jobs             :") < text.index("is already recorded under")

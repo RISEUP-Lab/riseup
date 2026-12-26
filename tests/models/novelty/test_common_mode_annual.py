@@ -17,6 +17,8 @@ import pandas as pd
 import pytest
 
 from riseup.models.novelty import common_mode, forecasters, peers, rounds
+from riseup.models.novelty import experiment as novelty_experiment
+from riseup.preprocessing.outcomes import split_files
 from riseup.preprocessing.windowing.features import day as day_features
 from tests.models.novelty import test_common_mode as trailing_tests
 
@@ -442,6 +444,8 @@ def test_the_circular_median_takes_the_smallest_of_values_tied_in_exact_arithmet
     ({"frame_days": 1}, "at least 2"),
     ({"strata": {"column": "x"}}, "strata is null or"),
     ({"strata": {"column": "x", "groups": 1}}, "at least 2"),
+    ({"strata": {"column": "x", "groups": 3, "cuts": "peers"}}, "strata.cuts is 'split'"),
+    ({"strata": {"column": "x", "groups": 3, "edges": [1, 2]}}, "strata is null or"),
     ({"log_features": ["cadence"]}, "not features of"),
     ({"min_people": 0}, "positive whole"),
     ({"sample_shards": 3}, "null exactly when"),
@@ -498,3 +502,116 @@ def test_the_identity_hashes_the_participants_fingerprint_with_strata_and_only_t
     with pytest.raises(ValueError, match="fingerprint"):
         common_mode.identity(pooled, participants_fingerprint="sha256:1", **kw)
     assert common_mode.identity(pooled, **kw)["id"] != one["id"]
+
+
+# --- the bands a split records ---------------------------------------------------------------------------------------
+
+OWN = {"column": "lat", "groups": 3}
+SPLITS = {**OWN, "cuts": "split"}
+UNIT = {"epoch_length_s": 3600, "day_start_hour": 12, "min_worn_hours": 16}
+DAY_BLOCK = {"max_signal_value": 15000, "hourly_wear_rule": "flag_or_signal"}
+#: The peers' ``lat``, ten people at each: their own tertiles fall between them, so each is a band of its own.
+LATS = (30.0, 31.0, 32.0)
+#: The cut points the split records: everyone at 30 and 31 is below the first, and nobody above the second.
+RECORDED = [31.5, 40.0]
+
+
+def test_the_cut_points_values_enter_the_identity_with_the_key_and_a_term_without_it_keeps_its_id():
+    kw = {"split_id": "s", "canonical_build_id": "b", "unit": UNIT, "day": DAY_BLOCK, "participants_fingerprint": "f"}
+    own, splits_ = (common_mode.check_field({**ANNUAL, "strata": strata}) for strata in (OWN, SPLITS))
+    assert own["strata"] == OWN and splits_["strata"] == SPLITS
+    plain = common_mode.identity(own, **kw)
+    assert plain["id"] == "cm-05268c82587f71b3" and "split_cut_points" not in plain    # its id before the key existed
+    one = common_mode.identity(splits_, split_cut_points={"lat": [31.5, 40.0]}, **kw)
+    two = common_mode.identity(splits_, split_cut_points={"lat": [31.5, 41.0]}, **kw)
+    assert len({plain["id"], one["id"], two["id"]}) == 3
+    assert one["split_cut_points"] == {"lat": [31.5, 40.0]} and common_mode.settings_of(one) == splits_
+    with pytest.raises(ValueError, match="cut points"):
+        common_mode.identity(splits_, **kw)
+    with pytest.raises(ValueError, match="cut points"):
+        common_mode.identity(own, split_cut_points={"lat": [31.5, 40.0]}, **kw)
+
+
+@pytest.fixture()
+def recorded_root(tmp_path):
+    """Thirty peers, ten at each of :data:`LATS`, two scored people and one without a ``lat``, under a split whose
+    record holds :data:`RECORDED`; beside it a split that records none."""
+    ids = [f"p{i:02d}" for i in range(30)] + ["scored_low", "scored_mid", "scored_none"]
+    lats = [v for v in LATS for _ in range(10)] + [31.0, 39.9, np.nan]
+    pd.DataFrame({"participant_id": pd.array(ids, dtype="string"), "lat": lats}).to_parquet(
+        tmp_path / "participants.parquet", index=False)
+    frame = pd.DataFrame({"participant_id": pd.array(ids, dtype="string"),
+                          "pretrain_set": pd.array(["pretrain_fit"] * 25 + ["pretrain_select"] * 5
+                                                   + ["pretrain_held_out"] * 3, dtype="string")})
+    split_files.freeze_split(tmp_path, "recorded", frame, provenance={"lat_cut_points": RECORDED})
+    split_files.freeze_split(tmp_path, "silent", frame, provenance={})
+    return tmp_path
+
+
+def _spec(split: str, strata) -> types.SimpleNamespace:
+    """What ``common_mode_identity`` reads of an experiment."""
+    return types.SimpleNamespace(novelty={"common_mode": common_mode.check_field({**ANNUAL, "strata": strata}),
+                                          "day": DAY_BLOCK},
+                                 task=types.SimpleNamespace(split=split, unit=types.SimpleNamespace(**UNIT)))
+
+
+def _peers_days() -> pd.DataFrame:
+    """Two years of the thirty peers' sleep, those at latitude 32 forty minutes longer from the second year on."""
+    rng = np.random.default_rng(3)
+    day = np.arange(600)
+    rows = [pd.DataFrame({"participant_id": f"p{i:02d}", "day": START + day,
+                          "TST": 420.0 + rng.normal(0, 5, 600) + np.where((day >= 400) & (i >= 20), 40.0, 0.0)})
+            for i in range(30)]
+    return pd.concat(rows, ignore_index=True)
+
+
+def test_a_term_bands_its_peers_and_the_scored_people_at_the_cut_points_the_split_records(recorded_root, monkeypatch):
+    """The split's cut points, resolved by the experiment's identity, band the peers of the fit and, through its
+    record, the scored people: a peer and a scored person of one latitude share a band. Without the key the same
+    people are banded at the peers' own tertiles."""
+    monkeypatch.setattr(peers, "read", lambda *a, **k: _days(_peers_days(), ["TST"]))
+    plan = types.SimpleNamespace(people=tuple(f"p{i:02d}" for i in range(30)))
+
+    def fitted(strata):
+        identity = novelty_experiment.common_mode_identity(_spec("recorded", strata), split_id="s",
+                                                           canonical_build_id="b", root=recorded_root)
+        settings = {**common_mode.settings_of(identity), "min_people": 5, "log_features": []}
+        table, facts = common_mode.fit_annual(recorded_root, settings=settings, plan_=plan, unit=UNIT, day=DAY_BLOCK,
+                                              workers=1, progress=False,
+                                              split_cut_points=identity.get("split_cut_points"))
+        return identity, table, facts
+
+    identity, table, facts = fitted(SPLITS)
+    assert identity["split_cut_points"] == {"lat": RECORDED}
+    assert facts["cut_points"] == RECORDED and facts["cut_points_from"] == "split"
+    assert facts["n_peers_by_band"] == {"0": 20, "1": 10, "2": 0} and facts["n_peers_without_value"] == 0
+    people = ["p00", "p10", "p20", "scored_low", "scored_mid", "scored_none"]
+    strata, without = common_mode.strata_of(recorded_root, people, column="lat", cuts=facts["cut_points"])
+    assert strata == {"p00": "0", "p10": "0", "p20": "1", "scored_low": "0", "scored_mid": "1",
+                      "scored_none": common_mode.ALL} and without == 1
+    late = START + 450
+    of_band = {b: float(_series(table, "TST", b).loc[_dates([late])[0]]) for b in ("0", "1")}
+    assert abs(of_band["0"]) < 8 and of_band["1"] > 30                # the change is the upper band's alone
+    # A band no peer is in (an empty one, as tied cut points leave) holds no term of its own on any date.
+    assert _series(table, "TST", "2").isna().all()
+
+    plain, _, own = fitted(OWN)
+    assert own["cut_points"] == pytest.approx([30 + 2 / 3, 31 + 1 / 3]) and own["cut_points_from"] == "peers"
+    assert own["n_peers_by_band"] == {"0": 10, "1": 10, "2": 10} and plain["id"] != identity["id"]
+
+
+def test_an_experiment_whose_split_does_not_record_the_cut_points_is_refused_before_anything_is_fitted(recorded_root):
+    kw = {"split_id": "s", "canonical_build_id": "b", "root": recorded_root}
+    with pytest.raises(ValueError, match="'silent'.*holds no lat_cut_points"):
+        novelty_experiment.common_mode_identity(_spec("silent", SPLITS), **kw)
+    with pytest.raises(ValueError, match="not the 4 asked for"):
+        novelty_experiment.common_mode_identity(_spec("recorded", {**SPLITS, "groups": 4}), **kw)
+    assert novelty_experiment.common_mode_identity(_spec("silent", OWN), **kw)["id"].startswith("cm-")
+
+
+def test_the_records_statement_says_where_the_bands_come_from():
+    own, splits_, pooled = (common_mode.check_field({**ANNUAL, "strata": strata}) for strata in (OWN, SPLITS, None))
+    said = novelty_experiment.common_mode_statement
+    assert "(by 3 bands of the participants column 'lat', with a pooled" in said(own)
+    assert "'lat', at the cut points the split's freeze record holds, with a pooled" in said(splits_)
+    assert "freeze record" not in said(pooled)

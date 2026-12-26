@@ -21,6 +21,11 @@
   plan of the same specs, and a plan depends on the specs' content, never on where their file is. Where the saved
   file is what the page composes, a line says so, and, once this app has launched that file as it is saved
   (:func:`_launched_as_saved`), that it was launched, never that Launch is still to press.
+- **The options it plans and launches with** (``models_view.launch_flags``): where the question has a label and the
+  design holds people out, each round's trained model is kept (``--keep-scoring-models``), so the Explain tab can
+  read the model on the people each round held out, said with the plan (``models_view.KEEPS_SCORING_WORDS``), only
+  where the app shows that tab (``viz.views.model.explain_shown``); and the weights kept stay within
+  ``models_view.LAUNCH_WEIGHTS_BUDGET_GIB`` (``--weights-budget-gib``), the plan refusing above it.
 
 **On a governed (``gs://``) root the page shows the specs and the command, and plans and launches nothing**
 (``guards.is_governed_root``).
@@ -130,9 +135,13 @@ def plan_folder(root: str, task: t.Mapping[str, t.Any], experiment: t.Mapping[st
     return pathlib.Path(tempfile.gettempdir()) / f"riseup-plan-{digest}"
 
 
-def plan_argv(root: str, folder: pathlib.Path) -> list[str]:
-    """The command planning the temporary copy in ``folder`` (:func:`plan_folder`) on the dataset ``root``."""
-    return ["--data-root", root, "--experiment", str(specs.spec_path(folder, specs.EXPERIMENTS, PLAN_NAME))]
+def plan_argv(root: str, folder: pathlib.Path, task: t.Mapping[str, t.Any] | None = None,
+              experiment: t.Mapping[str, t.Any] | None = None) -> list[str]:
+    """The command planning the temporary copy in ``folder`` (:func:`plan_folder`) on the dataset ``root``, with the
+    options it will be launched with (``models_view.launch_flags``), so the plan counts and refuses what the launch
+    would keep."""
+    return ["--data-root", root, "--experiment", str(specs.spec_path(folder, specs.EXPERIMENTS, PLAN_NAME)),
+            *models_view.launch_flags(task, experiment)]
 
 
 def write_plan_copy(folder: pathlib.Path, task: t.Mapping[str, t.Any], experiment: t.Mapping[str, t.Any]) -> None:
@@ -216,7 +225,7 @@ def plan_passed(root: str, task: t.Mapping[str, t.Any], experiment: t.Mapping[st
     again (the reader asked, or a run this app started has ended since). Never ``True`` on a governed root, where
     nothing is planned.
     """
-    done = pane.checked(plan_argv(root, plan_folder(root, task, experiment)), _p("planned", root))
+    done = pane.checked(plan_argv(root, plan_folder(root, task, experiment), task, experiment), _p("planned", root))
     again = bool(st.session_state.get(_p("plan_again", root), False))
     return done is not None and done.exit_code == 0 and _plan_stands(root, done, again)
 
@@ -227,7 +236,7 @@ def _auto_plan(root: str, task: dict, experiment: dict) -> jobs.Finished | None:
     this app started has ended since, or when the reader asks after a refusal. The folder is deleted once planned.
     ``None`` where the copy could not be written (said on the page)."""
     folder = plan_folder(root, task, experiment)
-    argv = plan_argv(root, folder)
+    argv = plan_argv(root, folder, task, experiment)
     key = _p("planned", root)
     done = pane.checked(argv, key)
     again = st.session_state.pop(_p("plan_again", root), False)
@@ -336,11 +345,11 @@ def render_step(root: str, filesystem, design: study_design.Design, experiment: 
         st.code(json.dumps({**experiment, "task": specs.task_reference(name) if name else None}, indent=2),
                 language="json")
     if governed:
-        _render_governed(root, name, experiment)
+        _render_governed(root, name, task, experiment)
         return
     if same:
         st.success(models_view.saved_words(name, launched=_launched_as_saved(root, name)), icon="✅")
-        pane.command_box(model_view.command_text(RUNNER, _argv(root, name)))
+        pane.command_box(model_view.command_text(RUNNER, _argv(root, name, task, experiment)))
     elif exists:
         st.warning(models_view.replace_words(name), icon=":material/warning:")
         st.checkbox(models_view.REPLACE_LABEL, key=pane.choice(PREFIX, replace_key(root, name)))
@@ -365,7 +374,7 @@ def render_step(root: str, filesystem, design: study_design.Design, experiment: 
     if save and saving.save():
         st.rerun()
     if launch and saving.save():
-        _start(RUNNER, root, _argv(root, name))
+        _start(RUNNER, root, _argv(root, name, task, experiment))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -404,7 +413,7 @@ class _Saving:
 def _start(runner: str, root: str, argv: list[str]) -> None:
     """Launch ``runner`` detached on ``argv`` and redraw (the tab then shows it running), unless the runner's own
     parser refuses the command."""
-    problem = pane.invalid(pane.parser(runner), argv)
+    problem = pane.invalid(runner, argv)
     if problem:
         st.error(f"Not started: {problem}")
         return
@@ -433,6 +442,8 @@ def _render_plan_lines(root: str, task: dict, experiment: dict, saving: _Saving)
     _line(models_view.CHECK_PASSED, models_view.plan_counts_line(plan))
     if plan:
         _line(models_view.CHECK_PASSED, models_view.plan_trained_line(plan))
+    if models_view.keeps_scoring_models(task, experiment):
+        _line(models_view.CHECK_NOTE, models_view.KEEPS_SCORING_WORDS)
     for notice in models_view.plan_notices(done.errors, lead=_entry.WARNING_LEAD):
         _line(models_view.CHECK_NOTICE, notice)
     several = plan.get("several_states")
@@ -500,7 +511,7 @@ def _render_reading_lines(root: str, plan: dict, saving: _Saving) -> bool:
     return waiting
 
 
-def _render_governed(root: str, name: str, experiment: dict) -> None:
+def _render_governed(root: str, name: str, task: dict, experiment: dict) -> None:
     """A dataset in a bucket: nothing saved, planned or launched; the commands to run from a terminal, the reading's
     first where the experiment holds a foundation model."""
     st.info(models_view.GOVERNED_SAVE_WORDS, icon="ℹ️")
@@ -513,26 +524,30 @@ def _render_governed(root: str, name: str, experiment: dict) -> None:
                     icon=":material/terminal:")
             st.code(model_view.command_text(READER, ["--data-root", root, "--experiment", where]),
                     language="bash", wrap_lines=True)
-        st.code(model_view.command_text(RUNNER, ["--data-root", root, "--experiment", where]),
+        st.code(model_view.command_text(RUNNER, ["--data-root", root, "--experiment", where,
+                                                 *models_view.launch_flags(task, experiment)]),
                 language="bash", wrap_lines=True)
     _render_writes(root, None, None)
 
 
-def _argv(root: str, name: str) -> list[str]:
-    return ["--data-root", root, "--experiment", str(specs.spec_path(root, specs.EXPERIMENTS, name))]
+def _argv(root: str, name: str, task: t.Mapping[str, t.Any] | None = None,
+          experiment: t.Mapping[str, t.Any] | None = None) -> list[str]:
+    return ["--data-root", root, "--experiment", str(specs.spec_path(root, specs.EXPERIMENTS, name)),
+            *models_view.launch_flags(task, experiment)]
 
 
 def _launched_as_saved(root: str, name: str) -> bool:
     """Whether this app launched the experiment saved under ``name`` as that file is now: a run of the experiment's
     runner on the file (``jobs.runs_for``, any of them, not only the last) that started no earlier than the second the
     file was last written, a run's start being recorded to the second. A file saved again since, with other choices,
-    has not been launched. A local root only (the line is not drawn on a governed one)."""
-    argv = _argv(root, name)
+    has not been launched. The run's other options (``models_view.launch_flags``) are not compared: the file is what
+    was launched. A local root only (the line is not drawn on a governed one)."""
+    argv = _argv(root, name)[:4]
     try:
         written = math.floor(pathlib.Path(argv[-1]).stat().st_mtime)
     except OSError:
         return False
-    return any(r.runner == RUNNER and list(r.argv) == argv and r.started.timestamp() >= written
+    return any(r.runner == RUNNER and list(r.argv)[:4] == argv and r.started.timestamp() >= written
                for r in jobs.runs_for(root))
 
 

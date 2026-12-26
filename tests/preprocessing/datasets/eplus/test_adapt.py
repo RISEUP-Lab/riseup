@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from riseup.preprocessing import rawsignal
 from riseup.preprocessing.datasets.eplus import adapt
 from riseup.preprocessing.provenance import ParticipantRefused
 
@@ -233,7 +234,7 @@ def test_a_refused_deployment_is_dropped_with_a_warning_and_the_rest_adapt():
 
 def test_every_deployment_refused_raises():
     bad = fx.make_session_dict(block_s=2, min_block_s=1, tz_offsets_s=[7200, 3600])
-    with pytest.warns(UserWarning), pytest.raises(ParticipantRefused, match="every deployment"):
+    with pytest.warns(UserWarning), pytest.raises(ParticipantRefused, match="every session of this participant was refused"):
         adapt.adapt_subject([bad])
 
 
@@ -384,15 +385,72 @@ def test_a_stream_one_deployment_lacks_is_kept_for_the_rest():
         deployment_id="D2", start_utc="2024-01-25 09:00:00", block_s=2, min_block_s=1,
         file_kwargs=[{"empty_streams": ("eda",)}] * 2,
     )
-    with pytest.warns(UserWarning, match="carry no 'eda' samples"):
+    with pytest.warns(UserWarning, match="'D2': no skin conductance block survived.*eda_\\* columns are empty"):
         frames, metadata = adapt.adapt_subject([first, second])
     assert frames["eda"]["session_id"].unique().tolist() == ["D1"]
     assert metadata["sessions"][1]["EmptyStreams"] == ["eda"]
     assert frames["accelerometer"]["session_id"].nunique() == 2
 
 
+@pytest.mark.parametrize("missing, words", [
+    ({"file_kwargs": [{"empty_streams": ("temperature",)}] * 2}, "no temperature block survived"),
+    ({"streams": ("accelerometer", "eda", "bvp")}, "no temperature stream was read"),
+])
+def test_a_deployment_without_temperature_warns_and_leaves_the_others_their_own(missing, words):
+    first = fx.make_session_dict(deployment_id="D1", block_s=2, min_block_s=1)
+    second = fx.make_session_dict(
+        deployment_id="D2", start_utc="2024-01-25 09:00:00", block_s=2, min_block_s=1, **missing,
+    )
+    with pytest.warns(UserWarning, match=f"^{fx.DEFAULT_PARTICIPANT_ID}/D2: {words}, so the session has no "
+                                         "temperature.$") as caught:
+        frames, _ = adapt.adapt_subject([first, second])
+    # One thing said: the warning does not also describe what another wear method would do.
+    assert not any("detach" in str(w.message) for w in caught)
+    temperature = frames["accelerometer"].set_index("session_id")["temperature"]
+    assert temperature.loc["D1"].notna().all()
+    assert temperature.loc["D2"].isna().all()
+
+
+@pytest.mark.parametrize("stream, words", [("eda", "no skin conductance block survived"),
+                                           ("bvp", "no pulse wave block survived")])
+def test_a_lone_deployment_without_skin_conductance_or_pulse_is_warned_of(stream, words):
+    """Warned of even when no deployment of the participant has the signal, so a column left empty is said."""
+    lone = fx.make_session_dict(deployment_id="D1", block_s=2, min_block_s=1,
+                                file_kwargs=[{"empty_streams": (stream,)}] * 2)
+    with pytest.warns(UserWarning, match=f"'D1': {words}"):
+        frames, _ = adapt.adapt_subject([lone])
+    assert stream not in frames
+
+
+@pytest.mark.parametrize("file_kwargs, reason, why", [
+    ({"empty_streams": ("eda",)}, rawsignal.NO_SAMPLES, "no block of it held a sample at a usable rate"),
+    # Samples at a rate of 0 Hz, as the device's shutdown flush writes them: none at a usable rate.
+    ({"n_override": {"eda": 8}, "eda_hz": 0.0}, rawsignal.NO_SAMPLES, "no block of it held a sample at a usable rate"),
+    # Half a second of samples, under min_block_s=1.
+    ({"n_override": {"eda": 2}}, rawsignal.NO_LONG_BLOCK,
+     "its blocks at a usable rate were all shorter than min_block_s"),
+])
+def test_a_deployment_without_a_signal_says_why_for_its_quality_record(file_kwargs, reason, why):
+    """No block that held a sample, or blocks too short to keep: the warning and the metadata the pipeline writes
+    into the deployment's quality record tell the two apart."""
+    first = fx.make_session_dict(deployment_id="D1", block_s=2, min_block_s=1)
+    second = fx.make_session_dict(deployment_id="D2", start_utc="2024-01-25 09:00:00", block_s=2, min_block_s=1,
+                                  file_kwargs=[file_kwargs] * 2)
+    with pytest.warns(UserWarning, match=rf"'D2': no skin conductance block survived \({why}\)"):
+        _, metadata = adapt.adapt_subject([first, second])
+    assert metadata[rawsignal.NO_SAMPLE_REASONS_KEY] == {"D2": {"eda": reason}}
+
+
+def test_a_signal_the_run_did_not_ask_for_is_not_warned_of(recwarn):
+    """--sensors accelerometer reads no skin conductance or pulse wave: nothing is missing, so nothing is said."""
+    session = fx.make_session_dict(deployment_id="D1", block_s=2, min_block_s=1,
+                                   streams=("accelerometer", "temperature"))
+    adapt.adapt_subject([session])
+    assert not [w for w in recwarn if "block survived" in str(w.message)]
+
+
 def test_adapting_no_deployments_raises():
-    with pytest.raises(ValueError, match="no deployments"):
+    with pytest.raises(ValueError, match="no sessions to adapt"):
         adapt.adapt_subject([])
 
 
@@ -646,4 +704,5 @@ def test_golden_fixture_exact_output():
         "utc_offsets_s": [3600],
         "read_errors": None,
         "stream_sampling_frequency": {"accelerometer": 64.0, "eda": 4.0, "bvp": 64.0},
+        "no_sample_reasons": {},
     }

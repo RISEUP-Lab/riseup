@@ -64,7 +64,7 @@ KEPT = {"cohort": "a", "deployment_regime": "episodic", "reads_wearables": True,
     ({**KEPT}, [], []),
     ({**KEPT, "devices": ["AX6", "GT3X"]}, [domain.DEVICES_WARNING.format(new=["GT3X"], seen=["AX6"])], []),
     ({**KEPT, "devices": []}, [], []),
-    ({**KEPT, "devices": None}, [], [domain.DEVICES_NOT_COMPARED.format(roots="the target root")]),
+    ({**KEPT, "devices": None}, [], [domain.DEVICES_NOT_COMPARED.format(roots="the dataset folder it is applied to")]),
     ({**KEPT, "deployment_regime": "continuous"},
      [domain.REGIME_WARNING.format(kept="episodic", target="continuous")], []),
     ({**KEPT, "deployment_regime": None}, [], []),
@@ -82,10 +82,10 @@ def test_devices_not_compared_are_said_never_read_as_no_difference():
     """No devices for want of a daily table is a notice; a model reading no wearable input gets none."""
     unread = domain.compare_domains({**KEPT, "devices": None}, {**KEPT, "devices": ["GT3X"]})
     assert unread == {"warnings": [], "notices": [domain.DEVICES_NOT_COMPARED.format(
-        roots="the root the model was developed on")]}
+        roots="the dataset folder the model was developed on")]}
     both = domain.compare_domains({**KEPT, "devices": None}, {**KEPT, "devices": None})
     assert both["notices"] == [domain.DEVICES_NOT_COMPARED.format(
-        roots="the root the model was developed on and the target root")]
+        roots="the dataset folder the model was developed on and the dataset folder it is applied to")]
     plain = {**KEPT, "reads_wearables": False, "devices": None}
     assert domain.compare_domains(plain, plain) == {"warnings": [], "notices": []}
 
@@ -183,7 +183,7 @@ def test_an_array_kept_model_is_refused_where_the_epochs_lack_a_channel(tmp_path
         apply_mod.check_inputs(root, at_minutes, minute_task, filesystem=None)
     task = task_spec.load(kr.TASK)
     record = {"inputs": {"kind": "array", "channels": ["steps", "spo2"], "epoch_length_s": 3600}}
-    with pytest.raises(kept_mod.KeptRefused, match=r"reads channel\(s\) \['spo2'\], which the target root's epoch"):
+    with pytest.raises(kept_mod.KeptRefused, match=r"reads channel\(s\) \['spo2'\], which the dataset folder's epoch"):
         apply_mod.check_inputs(root, record, task, filesystem=None)
     fine = {"inputs": {"kind": "array", "channels": ["steps", "hr_avg"], "epoch_length_s": 3600}}
     assert apply_mod.check_inputs(root, fine, task, filesystem=None)["channels"] == ["steps", "hr_avg"]
@@ -207,7 +207,7 @@ def test_an_array_kept_model_is_refused_where_a_channel_holds_no_value_in_any_ro
     assert canonical.epoch_columns_without_values(root, 3600, ["steps", "hr_avg"]) == []
     assert canonical.epoch_columns_without_values(root, 60, ["enmo"]) == []
     record = {"inputs": {"kind": "array", "channels": ["steps", "enmo"], "epoch_length_s": 3600}}
-    with pytest.raises(kept_mod.KeptRefused, match=r"reads channel\(s\) \['enmo'\], which the target root's epoch "
+    with pytest.raises(kept_mod.KeptRefused, match=r"reads channel\(s\) \['enmo'\], which the dataset folder's epoch "
                                                     r"table at 3600 s holds no value of in any row"):
         apply_mod.check_inputs(root, record, task_spec.load(kr.TASK), filesystem=None)
 

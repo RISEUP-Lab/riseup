@@ -111,3 +111,33 @@ def test_an_array_rung_searched_under_nested_cv_hydrates_once_per_outer_round(tm
     assert _root.N_PARTS <= spies.assembled <= _root.N_PARTS + 1, spies.assembled
     trial_fits = [f for f in spies.fits if f["tune"]]
     assert len(trial_fits) == 2 * _root.N_PARTS
+
+
+@pytest.mark.parametrize("written, at_two", [({}, 0.1), ({"dropout": 0.0}, 0.0)], ids=["left-out", "written-zero"])
+def test_a_search_drawing_an_lstms_layers_gives_each_trial_its_own_dropout_default(tmp_path, monkeypatch, written,
+                                                                                    at_two):
+    """An LSTM's dropout, left out, is 0 with one layer and 0.1 above: a search drawing ``n_layers`` fits and records
+    each trial with the default of its own count, not the rung's, and a dropout the rung wrote stands at every count.
+    """
+    import json
+
+    built: list[tuple[int, float]] = []
+    real = base.SupervisedArrayModel.fit
+
+    def recording(self, *args, **kwargs):
+        built.append((int(self.n_layers), float(self.dropout)))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(base.SupervisedArrayModel, "fit", recording)
+    rung = {"model": "lstm", "params": {**_root.MLP, "hidden_dim": 8, **written}, "channels": ["steps", "hr_avg"],
+            "search": {"method": "grid", "seed": 0, "parameters": {"n_layers": {"values": [1, 2]}}}}
+    root = _root.write_root(tmp_path / "root")
+    experiments.run(root, _root.spec(tmp_path, "single_split", rungs={"network": rung}), device="cpu", progress=False)
+    expected = {1: 0.0, 2: at_two}
+    assert {layers for layers, _ in built} == {1, 2} and all(d == expected[n] for n, d in built), built
+    recorded = []
+    for path in (root / "runs").rglob("manifest.json"):
+        model = (json.loads(path.read_text(encoding="utf-8")).get("spec") or {}).get("model") or {}
+        if "n_layers" in model:
+            recorded.append((model["n_layers"], model["dropout"]))
+    assert recorded and all(d == expected[n] for n, d in recorded), recorded

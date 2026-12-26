@@ -11,6 +11,7 @@ is the acceptance's (``test_acceptance_longitudinal.py``).
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -27,12 +28,21 @@ DAY = pd.Timedelta(days=1)
 
 @pytest.fixture(scope="module")
 def small():
-    return longitudinal.build(0, n_participants=16, n_days=56, progress=False)
+    # The package's own calls name no deprecated parameter: a FutureWarning about one fails the build here.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*signal_column is deprecated", category=FutureWarning)
+        return longitudinal.build(0, n_participants=16, n_days=56, progress=False)
 
 
 @pytest.fixture(scope="module")
 def longer():
     return longitudinal.build(0, n_participants=16, n_days=112, progress=False)
+
+
+@pytest.fixture(scope="module")
+def four():
+    """The size the public pages' examples use: four people over the default record."""
+    return longitudinal.build(0, n_participants=4, progress=False)
 
 
 def _first_day(demo) -> pd.Series:
@@ -76,10 +86,31 @@ def test_sessions_are_blocks_of_28_days(small):
     day = _day_of(epochs, "timestamp", first)
     assert (epochs["session_id"] == [f"ses-{k:02d}" for k in day // longitudinal.SESSION_DAYS + 1]).all()
     nights = small.canonical["intervals"]
-    night_day = _day_of(nights, "night_date", first)
+    night_day = _day_of(nights, "night_date", first).clip(lower=0)  # a night dated the eve of day 0 is day 0's
     assert (nights["session_id"] == [f"ses-{k:02d}" for k in night_day // longitudinal.SESSION_DAYS + 1]).all()
     starts = first - pd.Timestamp(longitudinal.FIRST_START)
     assert (starts >= pd.Timedelta(0)).all() and (starts < longitudinal.START_SPREAD_DAYS * DAY).all()
+
+
+def _pairs(frame: pd.DataFrame) -> set[tuple[str, str]]:
+    return set(zip(frame["participant_id"].astype(str), frame["session_id"].astype(str)))
+
+
+@pytest.mark.parametrize("name", ["four", "longer"])
+def test_every_night_names_a_session_of_its_epochs_and_its_visits(name, request):
+    """A night's session is one its person's epochs and visits hold, a night dated the evening before the record's
+    first day included: its sleep lies in the first session's epochs, so it is the first session's. Every session a
+    table holds is closed by a visit, an early dropout's included: their record ends on their last visit's day. (A day
+    of ``daily`` with no record at all, a lost device's, names no session, and is left out here.)"""
+    demo = request.getfixturevalue(name)
+    nights = demo.canonical["intervals"]
+    before_first = nights["night_date"] < nights["participant_id"].map(_first_day(demo))
+    assert before_first.any(), "the build holds no night dated before its person's first day"
+    assert (nights.loc[before_first, "session_id"] == longitudinal.session_ids(np.array([0]))[0]).all()
+    assert _pairs(nights) <= _pairs(demo.canonical["epochs"])
+    for table in ("epochs", "intervals", "daily"):
+        frame = demo.canonical[table]
+        assert _pairs(frame[frame["session_id"].notna()]) <= _pairs(demo.participants), table
 
 
 def test_nights_follow_the_device_and_the_rules(small):
@@ -103,16 +134,28 @@ def test_daily_is_built_from_the_epochs(small):
     assert daily["is_valid_day"].mean() > 0.8
 
 
+@pytest.mark.parametrize("column", ["steps", "hr_avg", "source"])
+def test_daily_is_the_same_whichever_signal_column_is_named(small, column):
+    """The deprecated parameter changes no value: a numeric column, one of text, against the stored daily."""
+    epochs, stored = small.canonical["epochs"], small.canonical["daily"]
+    for pid in epochs["participant_id"].drop_duplicates().iloc[:2]:
+        with pytest.warns(FutureWarning, match="build_daily_table: signal_column is deprecated"):
+            given = daily_table.build_daily_table(epochs[epochs["participant_id"] == pid], signal_column=column)
+        expected = stored[stored["participant_id"] == pid].reset_index(drop=True)
+        assert len(expected) > 0
+        pd.testing.assert_frame_equal(given.astype(schema.DAILY_DTYPES), expected)
+
+
 def test_a_part_recorded_last_day_is_left_out_of_daily(small):
     """A charge in the record's last hours: the last day is part-recorded, and ``daily`` has no row for it."""
     epochs = small.canonical["epochs"]
     pid = epochs["participant_id"].iloc[0]
     mine = epochs[epochs["participant_id"] == pid]
     last_day = mine["timestamp"].max().normalize()
-    full = daily_table.build_daily_table(mine, signal_column="steps")
+    full = daily_table.build_daily_table(mine)
     assert last_day in set(full["date"])
     cut = mine[mine["timestamp"] < last_day + pd.Timedelta(hours=22)]  # absent from 22:00 on the last evening
-    assert last_day not in set(daily_table.build_daily_table(cut, signal_column="steps")["date"])
+    assert last_day not in set(daily_table.build_daily_table(cut)["date"])
     # the root's own rule, person by person: the last day is in daily exactly when its 23:00 hour was recorded
     daily = small.canonical["daily"]
     for person, rows in epochs.groupby("participant_id"):
@@ -178,8 +221,10 @@ def test_the_quality_cases_look_as_specified(longer):
         days = set(day[epochs["participant_id"] == pid])
         lost = set(range(longitudinal.LOST_DEVICE_DAYS[0], longitudinal.LOST_DEVICE_DAYS[1] + 1))
         assert not days & lost and min(lost) - 1 in days and max(lost) + 1 in days
+    visits = longer.participants.groupby("participant_id")["timestamp"].max()
     for pid in cases["early_dropout"]:
         assert day[epochs["participant_id"] == pid].max() == longitudinal.DROPOUT_DAY - 1
+        assert first[pid] + pd.Timedelta(days=longitudinal.DROPOUT_DAY - 1) == visits[pid]  # the record ends on a visit
     daily = longer.canonical["daily"]
     unworn = daily.assign(off=daily["wear_minutes"] == 0).groupby("participant_id")["off"].mean()
     low = unworn[cases["low_adherence"]]

@@ -72,11 +72,12 @@ The flat runs
 ``models/foundation`` among them) stay flat, as does ``runs/apply-<h16>/``,
 a kept model applied to a root (``models/apply.py``; its ``scored_rows.parquet``,
 :func:`write_scored_rows`, where the root holds labels), and ``runs/explain-<h16>/``,
-a kept model explained on some people (``models/explanations.py``):
-its ``importance.parquet`` and
-``attributions.parquet`` (:func:`write_importance`, :func:`write_attributions`,
+a kept model explained on some people (``models/explain/explanations.py``):
+its ``importance.parquet``, ``attributions.parquet`` and ``effects.parquet``
+(:func:`write_importance`, :func:`write_attributions`, :func:`write_effects`,
 gated by ``models.explain.tables``) and its ``metrics.json``, the model's score on
-those people (:func:`write_explain_metrics`)::
+those people, with each round's beside it when the explanation is pooled over
+rounds (:func:`write_explain_metrics`)::
 
     <root>/runs/<run_id>/
         manifest.json        what ran: the spec, the configs, split, normalisation,
@@ -197,11 +198,37 @@ SELECT_PREDICTIONS_NAME = "select_predictions.parquet"
 #: written only where the target root holds the kept task's label file.
 SCORED_ROWS_NAME = "scored_rows.parquet"
 
-#: An explanation run's tables (``models.explanations``), each with its gate in
-#: ``models.explain.tables``: how much the model relies on each input or group over everyone explained, and each
-#: unit's local attributions.
+#: An explanation run's tables (``models.explain.explanations``), each with its gate in
+#: ``models.explain.tables``: how much the model relies on each input or group over everyone explained, each
+#: unit's local attributions, and how the prediction moves with an input (feature effects).
 IMPORTANCE_NAME = "importance.parquet"
 ATTRIBUTIONS_NAME = "attributions.parquet"
+EFFECTS_NAME = "effects.parquet"
+#: The attribution columns dictionary-encoded in ``attributions.parquet`` (``models.explain.tables.ATTRIBUTION_COLUMNS``):
+#: the words, the windows and the positions, a few distinct values each repeated on many rows. The two value columns
+#: (``value``, ``input_value``) are written plain: numbers that rarely repeat, on which a dictionary costs more than
+#: it saves (as on the embeddings' columns, :func:`write_embeddings_part`). How the bytes are laid out, never what
+#: they say: a file written either way reads as the same frame.
+ATTRIBUTION_DICTIONARY_COLUMNS: tuple[str, ...] = ("method", "participant_id", "window_start", "window_end", "output",
+                                                   "input", "axis", "position", "n_observed")
+#: The columns whose every change starts a new row group in a gathered ``attributions.parquet``
+#: (:func:`write_attributions_from_pieces`): a piece's rows come method by method, axis by axis, so each row group
+#: holds one method, axis and output, and a figure's slice (:func:`read_attributions` with those filters) reads only
+#: its own row groups. Layout only: the rows, their order and their values are the table's.
+ATTRIBUTION_ROW_GROUP_COLUMNS: tuple[str, ...] = ("method", "axis", "output")
+#: What :func:`attribution_index` keeps of ``attributions.parquet``: which methods, axes, outputs, inputs and people
+#: its rows hold (``items``), and each unit's window (``units``); never a value.
+ATTRIBUTION_INDEX_COLUMNS: tuple[str, ...] = ("method", "axis", "output", "input", "participant_id")
+ATTRIBUTION_UNIT_COLUMNS: tuple[str, ...] = ("participant_id", "window_start", "window_end")
+#: How many rows of ``attributions.parquet`` :func:`attribution_index` reads at a time: it holds one batch and the
+#: distinct values found so far, never the index's columns whole, whatever the size of the file or its row groups.
+ATTRIBUTION_INDEX_BATCH_ROWS: int = 65_536
+#: An unfinished explanation's pieces (:func:`write_explain_piece`): ``pieces/<round>/``, one directory per piece
+#: explained, its record (:data:`EXPLAIN_PIECE_NAME`, written last) and its rows. Deleted once the run is complete.
+EXPLAIN_PIECES_DIRNAME = "pieces"
+EXPLAIN_PIECE_NAME = "piece.json"
+#: A piece's permutation losses: per input or group, the estimate and its draws (:func:`write_explain_piece`).
+EXPLAIN_LOSSES_NAME = "losses.parquet"
 
 #: A pre-training run's scalar record, one JSON object per line beside its
 #: ``tensorboard/`` (:data:`TENSORBOARD_DIRNAME`), written by ``train/logging/local.py``.
@@ -257,6 +284,7 @@ FIELD_LEVELS: dict[str, str] = {
     "labelling_id": "task",
     "split_id": "task",
     "canonical_build_id": "task",
+    "unfinished_build_id": "task",
     "data": "task",
     "model": "learner",
     "inputs": "learner",
@@ -301,7 +329,7 @@ KEPT_NAME = "kept.json"
 MODEL_DIRNAME = "model"
 PLOTS_DIRNAME = "plots"
 TENSORBOARD_DIRNAME = "tensorboard"
-#: The host name a round's TensorBoard event file carries (:func:`event_file_name`) and W&B records
+#: The host name a TensorBoard event file under ``runs/`` carries (:func:`event_file_name`) and W&B records
 #: (``train/logging/wandb_sink.NEUTRAL_HOST``, an alias) instead of the machine's: a constant, so no machine is named.
 NEUTRAL_HOST: str = "riseup"
 #: How many random hexadecimal characters end an event file's name (:func:`event_file_name`).
@@ -400,8 +428,15 @@ class RunSpec:
         together with the states kept, so two selections of one file are two
         ids. ``None`` for a run that reads no labels (pre-training).
     canonical_build_id : str or None
-        Which build of the canonical tables was read; ``None`` is *unknown*,
-        never *out of date*.
+        Which build of the canonical tables was read, when that build had
+        recorded itself as finished; ``None`` is *unknown*, never *out of date*.
+    unfinished_build_id : str or None
+        Which build was read when it had **not** recorded itself as finished
+        (its tables whole, its record left open: ``canonical.epochs_await_build``),
+        beside a ``None`` ``canonical_build_id``; ``None`` otherwise, so a run
+        on a finished build, or on a store with no build record, keeps its id
+        (:func:`read_build`). Hashed at the task level with the build, so the
+        same rounds read from two such builds are two rounds.
     feature_config : str or None
         The ``features/<slug>/`` read, where one was.
     source : dict
@@ -492,6 +527,7 @@ class RunSpec:
     cohort: str = "unknown"
     labelling_id: str | None = None
     canonical_build_id: str | None = None
+    unfinished_build_id: str | None = None
     feature_config: str | None = None
     source: dict = dataclasses.field(default_factory=dict)
     selection: dict | None = None
@@ -540,7 +576,7 @@ if set(FIELD_LEVELS) != set(SPEC_KEYS):  # pragma: no cover -- a field added wit
 
 
 class NoCohort(ValueError):
-    """A root that declares no ``Acronym``: a run on it would record no cohort."""
+    """A root that declares no ``Acronym``, or a blank one: a run on it would record no cohort."""
 
 
 def require_cohort(root: paths.StorePath, *, filesystem=None) -> str:
@@ -549,22 +585,86 @@ def require_cohort(root: paths.StorePath, *, filesystem=None) -> str:
     Every pre-training run, embedding run, fit run and analysis id records
     which cohort it read, so a root whose ``dataset_description.json``
     declares no ``Acronym`` is refused rather than recorded as a cohort called
-    ``"unknown"``: absence must not look like data. Reads that
-    one small file only, so it runs before any data is read.
+    ``"unknown"``: absence must not look like data. A blank one (empty, or
+    spaces) names no cohort either and is refused the same way, by the build's
+    own rule (``provenance.compose_source`` composes no source from it), as the
+    folder check does (``datasets.compliance``). Reads that one small file
+    only, so it runs before any data is read.
 
     Raises
     ------
     NoCohort
-        The root declares no ``Acronym``.
+        The root declares no ``Acronym``, or a blank one.
     """
+    from riseup.preprocessing import provenance
     from riseup.preprocessing.io import canonical
 
     cohort = canonical.dataset_acronym(root, filesystem=filesystem)
-    if cohort is None:
+    if cohort is None or provenance.compose_source(cohort, None) is None:
+        blank = "" if cohort is None else " (the one there is empty)"
         raise NoCohort(
-            f"the root declares no Acronym in {canonical.DESCRIPTION_NAME}: every run and analysis records "
-            "which cohort it is, so declare one (a short lower-case token, e.g. \"mystudy\")")
+            f"the dataset folder declares no Acronym in {canonical.DESCRIPTION_NAME}{blank}: every run and analysis "
+            "records which cohort it is, so declare one (a short lower-case token, e.g. \"mystudy\")")
     return cohort
+
+
+class BuildRead(t.NamedTuple):
+    """The build of the canonical tables something made from them records, as :func:`read_build` reads it.
+
+    Attributes
+    ----------
+    canonical_build_id : str or None
+        The build's id when it recorded itself as finished (``canonical.complete_build_id``).
+    unfinished_build_id : str or None
+        The build's id when it did not: its tables may be whole and read (``canonical.epochs_await_build``), its
+        record left open. Recorded under a key of its own (``io.features.UNFINISHED_BUILD_KEY``, the name
+        :class:`RunSpec`'s field carries too), so nothing made on a finished build moves.
+    """
+
+    canonical_build_id: str | None
+    unfinished_build_id: str | None
+
+    @property
+    def current(self) -> str | None:
+        """The last recorded build, finished or not; ``None`` without a record (unknown, never out of date).
+
+        What a reader compares a recorded build with (``canonical.is_other_build``), as the sweep does before it
+        resumes a feature set: compared with the finished build alone, every earlier build would read as the same
+        one while a build is unfinished.
+        """
+        return self.canonical_build_id or self.unfinished_build_id
+
+    def since(self) -> str:
+        """How a refusal names this build as the one made since what it refuses was read: rebuilt where it finished,
+        started (the sweep's words) where it has not."""
+        if self.canonical_build_id:
+            return f"the tables have since been rebuilt (build {self.canonical_build_id})"
+        return f"another build of the tables has been started since (build {self.unfinished_build_id})"
+
+    def unfinished(self) -> dict[str, str]:
+        """``{UNFINISHED_BUILD_KEY: id}`` for an unfinished build, else empty: what a record adds beside its
+        ``canonical_build_id``, so a record made on a finished build holds what it held before the key existed."""
+        from riseup.preprocessing.io import features
+
+        return {} if self.unfinished_build_id is None else {features.UNFINISHED_BUILD_KEY: self.unfinished_build_id}
+
+
+def read_build(root: paths.StorePath, *, filesystem=None) -> BuildRead:
+    """The build of *root*'s canonical tables that a run, an experiment or normalisation statistics record. The one
+    reading.
+
+    A finished build is recorded as ``canonical_build_id``; a build that never recorded itself as finished as
+    ``unfinished_build_id`` beside a ``None`` ``canonical_build_id``; a store with no build record as neither, its
+    build unknown. One reading of the build record (``canonical.last_build``), so the two ids cannot come from two
+    states of it. An open record naming no id (an empty one) is unknown too, never an id to hash; a finished one is
+    read as ``canonical.complete_build_id`` reads it.
+    """
+    from riseup.preprocessing.io import canonical
+
+    last = canonical.last_build(root, filesystem=filesystem)
+    if last.state == canonical.BUILD_FINISHED:
+        return BuildRead(last.build_id, None)
+    return BuildRead(None, last.build_id if last.unfinished and last.build_id else None)
 
 
 def _canonical_json(value: t.Any) -> str:
@@ -796,7 +896,8 @@ def plot_path(round_dir: paths.StorePath, epoch: int, figure: str) -> paths.Stor
 
 
 def event_file_name(*, seconds: int | None = None, pid: int | None = None, token: str | None = None) -> str:
-    """The name of a round's TensorBoard event file, in its ``tensorboard/`` (``train/logging/recording.py``).
+    """The name of a TensorBoard event file under ``runs/``: a round's, or a pre-training run's, in its ``tensorboard/``
+    (``train/logging/recording.EventFile``, which ``train/logging/local.py`` writes through too).
 
     TensorBoard's pattern, ``events.out.tfevents.<seconds>.<host>.<process id>.<token>``, with
     :data:`NEUTRAL_HOST` for the host and :data:`EVENT_TOKEN_CHARS` random hexadecimal characters: TensorBoard
@@ -972,23 +1073,23 @@ RECORDED_PACKAGES: tuple[str, ...] = ("riseup", "numpy", "pandas", "scikit-learn
 
 
 @functools.cache
-def _installed_versions() -> tuple[tuple[str, str], ...]:
-    out = []
-    for name in RECORDED_PACKAGES:
-        try:
-            out.append((name, importlib.metadata.version(name)))
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return tuple(out)
+def _installed_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
-def package_versions() -> dict[str, str]:
-    """The installed versions of :data:`RECORDED_PACKAGES`, those present, read once per process.
+def package_versions(extra: t.Iterable[str] = ()) -> dict[str, str]:
+    """The installed versions of :data:`RECORDED_PACKAGES`, and of ``extra``, those present, each read once per process.
 
-    Recorded, never hashed. Once per process, as :func:`code_version`: a
-    package upgraded while a process runs is not the one it imported.
+    ``extra`` is a run's own libraries by distribution name (an embedding
+    run's embedder's, ``foundation.catalogue.LIBRARIES``). Recorded, never
+    hashed. Once per process, as :func:`code_version`: a package upgraded
+    while a process runs is not the one it imported.
     """
-    return dict(_installed_versions())
+    names = dict.fromkeys([*RECORDED_PACKAGES, *extra])
+    return {name: version for name in names if (version := _installed_version(name)) is not None}
 
 
 class VersionDrift(UserWarning):
@@ -999,11 +1100,12 @@ def version_drift(manifest: t.Mapping[str, t.Any]) -> list[str]:
     """What differs between the versions a run's manifest recorded and those of this process, one line each.
 
     The code version (``code_version``: the git commit) when both are known,
-    and each recorded package (``packages``) whose installed version now
-    differs or which is no longer installed. Empty when nothing differs or
+    and each recorded package (``packages``: :data:`RECORDED_PACKAGES` and a
+    run's own libraries) whose installed version now differs or which is no
+    longer installed. Empty when nothing differs or
     nothing was recorded (a manifest from before ``packages`` was recorded
     compares its code version only). The versions are in no identity
-    (``docs/models/developer-guide/identity.md``): a difference is reported
+    (``docs/developer/models/developer-guide/identity.md``): a difference is reported
     (:func:`warn_version_drift`), never refused, since any commit would
     otherwise re-identify every result.
     """
@@ -1011,8 +1113,9 @@ def version_drift(manifest: t.Mapping[str, t.Any]) -> list[str]:
     recorded, current = manifest.get("code_version"), code_version()
     if recorded and current and recorded != current:
         drift.append(f"code {recorded} -> {current}")
-    installed = package_versions()
-    for name, version in sorted((manifest.get("packages") or {}).items()):
+    packages = manifest.get("packages") or {}
+    installed = package_versions(packages)  # a run's own libraries too, wherever it recorded them
+    for name, version in sorted(packages.items()):
         now = installed.get(name)
         if version is not None and now != version:
             drift.append(f"{name} {version} -> {now or 'not installed'}")
@@ -1023,8 +1126,16 @@ def warn_version_drift(manifest: t.Mapping[str, t.Any], *, reused: str) -> list[
     """Warn (:class:`VersionDrift`) when a complete result is reused under other versions (:func:`version_drift`).
 
     ``reused`` says what kind of result, never which one ("a complete fit
-    round"), so the same difference across many rounds prints one line under
-    Python's default warning filter. Returns the differences.
+    round"), so the same difference reads the same for every result. The
+    warning is raised at the caller's line (``stacklevel=2``: in
+    ``fit.fit_round``, for a reused round). Python's default filter shows a
+    warning once per text and line only until the warning filters next
+    change: a ``warnings.catch_warnings``, ``filterwarnings`` or
+    ``simplefilter`` call anywhere in the process clears that memory (each
+    module's ``__warningregistry__``). pandas makes such calls on ordinary
+    reads (``read_parquet``, dtype checks), so the experiment runner, which
+    reads between one reused round and the next, prints the line once per
+    reused round. Returns the differences.
     """
     drift = version_drift(manifest)
     if drift:
@@ -1125,12 +1236,54 @@ def run_state(directory: paths.StorePath, *, filesystem=None) -> str:
     marker = run_marker.read_marker(directory, filesystem)
     if marker is not None and run_marker.marker_state(marker) != run_marker.STALE:
         return "running"
+    return recorded_state(directory, filesystem=filesystem)
+
+
+def recorded_state(directory: paths.StorePath, *, filesystem=None) -> str:
+    """What ``directory``'s manifest says, whoever holds its marker: ``"absent"``, ``"complete"`` or ``"resumable"``.
+
+    :func:`run_state`'s answer once its marker is set aside: what a process holding the marker reads to re-check
+    the directory before it discards or continues anything (``pretrain.pretrain``), since :func:`run_state` reads
+    its own marker as ``"running"``.
+    """
+    paths.location(directory, filesystem)
     manifest = read_manifest(directory, filesystem=filesystem)
     if manifest is None:
         return "absent"
     if manifest.get("status") == "complete":
         return "complete"
     return "resumable"
+
+
+def clear_run_dir(directory: paths.StorePath, *, filesystem=None) -> None:
+    """Delete everything in a run directory but its marker (``run_marker.MARKER``): an overwrite's clean slate.
+
+    Called by the process holding the marker, so the run is discarded only once nothing else can be writing it, and
+    the marker stays to the end of the run that replaces it. A missing directory is not an error.
+
+    The records that vouch for the rest go first, in :data:`_VOUCHING_RECORDS`' order: the manifest, which makes the
+    run read ``complete`` (:func:`recorded_state`), then ``kept.json``, which says the round keeps a model. A clear
+    killed midway then leaves a run that reads ``absent``, never a ``complete`` manifest over half its files.
+    """
+    paths.location(directory, filesystem)
+    if not paths.exists(directory, filesystem):
+        return
+    for name in _VOUCHING_RECORDS:
+        paths.remove_file(paths.join(directory, name), filesystem)
+    for name, is_file in paths.list_dir(directory, filesystem):
+        if name == run_marker.MARKER or name in _VOUCHING_RECORDS:
+            continue
+        target = paths.join(directory, name)
+        if is_file:
+            paths.remove_file(target, filesystem)
+        else:
+            paths.remove_tree(target, filesystem)
+
+
+#: The files of a run directory whose presence vouches for the rest, in the order :func:`clear_run_dir` removes them
+#: before anything else: the manifest (``status`` ``complete`` is what :func:`run_state` and :func:`recorded_state`
+#: read as a finished run), then ``kept.json`` (what ``models.kept`` reads as a kept model beside its ``model/``).
+_VOUCHING_RECORDS: tuple[str, ...] = (MANIFEST_NAME, KEPT_NAME)
 
 
 def failed_trial(directory: paths.StorePath, *, filesystem=None) -> str | None:
@@ -1427,10 +1580,18 @@ METRICS_STATUSES: tuple[str, ...] = ("ok", "failed")
 #: value (``train_prevalence``) or none per trial (``tuned``) is ``None`` there.
 _DECLARED_THRESHOLD = "fixed"
 
+#: The unit aggregations that decide at the threshold: ``riseup.analysis.aggregate``'s aggregators whose
+#: ``needs_threshold`` is true (``tests/analysis/test_aggregate.py`` holds the two equal; ``models`` imports nothing
+#: from ``analysis``). Under one, every selection score reads the aggregation and its cut-off, so the aggregation
+#: enters the scoring configuration (:func:`metrics_scoring`) and an array rung's select round
+#: (``models.experiment._round_selection``); under every other aggregation neither holds it, so no key moves.
+VOTE_AGGREGATIONS: tuple[str, ...] = ("majority_vote",)
+
 
 def metrics_scoring(*, target: str, level: str, tracked: t.Iterable[str],
                     threshold: t.Mapping[str, t.Any] | None,
-                    downstream: t.Mapping[str, t.Any] | None = None) -> dict[str, t.Any]:
+                    downstream: t.Mapping[str, t.Any] | None = None,
+                    aggregation: str | None = None) -> dict[str, t.Any]:
     """A **scoring configuration**: what a round's selection data are scored with. The one definition.
 
     ``{"target", "level", "tracked", "threshold"}``: the experiment's
@@ -1444,9 +1605,14 @@ def metrics_scoring(*, target: str, level: str, tracked: t.Iterable[str],
 
     A stream round's also holds ``downstream``, the 16-hex hash of what
     its selection score is read through: the downstream grid (budget, *M*, the alarm policies), the
-    false-alarm population, the quiet period (refractory), the threshold rule and the selection subsets.
+    false-alarm population, the quiet period, the threshold rule and the selection subsets.
     Only then, so every other round's entry keeps its key; two experiments with other downstream settings
     never share an entry or a search record.
+
+    ``aggregation`` is the experiment's unit aggregation (``level_aggregation.units``). It is held, as
+    ``aggregation``, only when it decides at the threshold (:data:`VOTE_AGGREGATIONS`): a vote's selection scores
+    are read on each key's share of units at the cut-off, so a vote and a mean under one policy never share an
+    entry or a search record, and every other experiment's entry keeps its key.
     """
     policy = None
     if threshold:
@@ -1457,6 +1623,8 @@ def metrics_scoring(*, target: str, level: str, tracked: t.Iterable[str],
            "threshold": policy}
     if downstream is not None:
         out["downstream"] = h16(dict(downstream))
+    if aggregation in VOTE_AGGREGATIONS:
+        out["aggregation"] = str(aggregation)
     return out
 
 
@@ -1482,9 +1650,13 @@ def _check_threshold(value: t.Any, where: str) -> None:
 def _check_scoring(scoring: t.Any) -> None:
     if not isinstance(scoring, t.Mapping) or not (
             {"target", "level", "tracked", "threshold"} <= set(scoring)
-            <= {"target", "level", "tracked", "threshold", "downstream"}):
+            <= {"target", "level", "tracked", "threshold", "downstream", "aggregation"}):
         raise ValueError("a scoring configuration is {'target', 'level', 'tracked', 'threshold'} and, for a stream "
-                         f"round, 'downstream' (runs.metrics_scoring), got {scoring!r}")
+                         "round, 'downstream', under a vote, 'aggregation' (runs.metrics_scoring), "
+                         f"got {scoring!r}")
+    if "aggregation" in scoring and scoring["aggregation"] not in VOTE_AGGREGATIONS:
+        raise ValueError(f"a scoring configuration holds an aggregation only for a vote ({list(VOTE_AGGREGATIONS)}), "
+                         f"got {scoring['aggregation']!r}")
     if "downstream" in scoring and not (isinstance(scoring["downstream"], str)
                                         and re.fullmatch(r"[0-9a-f]{16}", scoring["downstream"])):
         raise ValueError(f"a scoring configuration's downstream is a 16-hex hash, got {scoring['downstream']!r}")
@@ -1788,35 +1960,407 @@ def write_attributions(base: paths.StorePath, run_id: str, df: pd.DataFrame, *, 
     return _write_table(run_dir(base, run_id), ATTRIBUTIONS_NAME, df, tables.assert_attributions, filesystem)
 
 
-def read_attributions(base: paths.StorePath, run_id: str, *, filesystem=None) -> pd.DataFrame:
-    """Read an explanation run's ``attributions.parquet`` back, gated."""
+def read_attributions(base: paths.StorePath, run_id: str, *, filesystem=None, columns: t.Sequence[str] | None = None,
+                      filters: t.Sequence[tuple[str, str, t.Any]] | None = None) -> pd.DataFrame:
+    """Read an explanation run's ``attributions.parquet`` back, gated: whole, or only the slice asked for.
+
+    ``filters`` (``pyarrow``'s, ANDed: ``[("method", "==", "shap"), ("axis", "in", ["hour", "day"])]``) and
+    ``columns`` are applied as the file is read: it is opened in place through ``filesystem`` (local or a bucket),
+    never fetched whole, so only the columns asked for are read, of the row groups whose statistics a filter cannot
+    rule out, and only the slice is held as a frame: the rows kept in the file's order, each column as the whole
+    read holds it. A file written whole (one ``to_parquet``) and one written piece by piece
+    (:func:`write_attributions_from_pieces`) read alike; the second's row groups each hold one method, axis and
+    output, so a filter on those reads only its own. The slice is gated as the whole table is, which a slice of a
+    gated table passes; with ``columns``, each column is held to its dtype only.
+    """
     from riseup.models.explain import tables
 
-    return _read_table(run_dir(base, run_id), ATTRIBUTIONS_NAME, tables.assert_attributions, filesystem)
+    directory = run_dir(base, run_id)
+    if columns is None and filters is None:
+        return _read_table(directory, ATTRIBUTIONS_NAME, tables.assert_attributions, filesystem)
+    paths.location(directory, filesystem)
+    path = paths.join(directory, ATTRIBUTIONS_NAME)
+    if not paths.exists(path, filesystem):
+        raise FileNotFoundError(f"no {ATTRIBUTIONS_NAME} at {path}")
+    unknown = sorted({*(columns or ()), *(f[0] for f in filters or ())} - set(tables.ATTRIBUTION_COLUMNS))
+    if unknown:
+        raise ValueError(f"{ATTRIBUTIONS_NAME} holds {tables.ATTRIBUTION_COLUMNS}, not {unknown}")
+    df = pd.read_parquet(str(paths.fs_path(path, filesystem)), filesystem=filesystem,
+                         columns=None if columns is None else list(columns),
+                         filters=None if not filters else [tuple(f) for f in filters])
+    if columns is None:
+        tables.assert_attributions(df)
+    else:
+        schema._assert_frame(df, list(columns), {c: tables.ATTRIBUTION_DTYPES[c] for c in columns},
+                             f"{ATTRIBUTIONS_NAME} (columns {list(columns)})")
+    return df
 
 
-#: An explanation run's ``metrics.json`` (:data:`METRICS_NAME`), exactly: the metric, its value on the people
+def read_attribution_slice(base: paths.StorePath, run_id: str, *, filesystem=None,
+                           columns: t.Sequence[str] | None = None,
+                           **equal: str | t.Sequence[str] | None) -> pd.DataFrame:
+    """The rows of an explanation run's ``attributions.parquet`` whose columns hold the values given, and of them only
+    ``columns`` (every column where ``None``): :func:`read_attributions` with ``filters``, gated, in the file's order.
+
+    Each keyword names a column of ``models.explain.tables.ATTRIBUTION_COLUMNS``: a string keeps the rows holding
+    it, a list, tuple or set the rows holding any of its values, and ``None`` leaves the column free
+    (``method="shap", axis="input", input=["steps", "sleep"]``). This is the one place a value asked of the table
+    becomes a filter, so a figure's slice is read alike by ``riseup.experiments.readers.Explanation`` and the
+    dashboard's cache. Nothing asked reads the whole table.
+    """
+    filters = []
+    for column, value in equal.items():
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple, set, frozenset)):
+            filters.append((column, "in", sorted(value)))
+        else:
+            filters.append((column, "==", value))
+    return read_attributions(base, run_id, filesystem=filesystem, columns=columns, filters=filters or None)
+
+
+class AttributionIndex(t.NamedTuple):
+    """Which rows an explanation's ``attributions.parquet`` holds, without the rows (:func:`attribution_index`).
+
+    Attributes
+    ----------
+    items : pandas.DataFrame
+        Each distinct :data:`ATTRIBUTION_INDEX_COLUMNS` of its rows, sorted: which methods, axes, outputs, inputs
+        and people it holds.
+    units : pandas.DataFrame
+        Each distinct unit (:data:`ATTRIBUTION_UNIT_COLUMNS`) of its rows that carry a window, sorted. A person's
+        day-by-hour map (axis ``person_day_hour``) carries none and is no unit.
+    """
+
+    items: pd.DataFrame
+    units: pd.DataFrame
+
+
+def attribution_index(base: paths.StorePath, run_id: str, *, filesystem=None) -> AttributionIndex:
+    """Which rows an explanation run's ``attributions.parquet`` holds (:class:`AttributionIndex`), read without
+    holding them.
+
+    Only the columns the index names are read, the words as dictionaries, and only each distinct combination is
+    kept: a few thousand rows where the table holds millions. A page needs no more before it draws (which views
+    apply, the outputs, the people), and ``riseup.experiments.readers`` checks each person's round against it; the
+    rows a figure draws are read as a slice (:func:`read_attribution_slice`). The file is opened in place through
+    ``filesystem``, as :func:`read_attributions` opens it, and read :data:`ATTRIBUTION_INDEX_BATCH_ROWS` rows at a
+    time, each batch's distinct values folded into those found before: what is held is one batch and the index,
+    never the index's columns whole, whatever the file's size or its row groups'.
+
+    Raises
+    ------
+    FileNotFoundError
+        The run holds no ``attributions.parquet``.
+    models.schema.SchemaError
+        A column of the index off its dtype.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from riseup.models.explain import tables
+
+    directory = run_dir(base, run_id)
+    paths.location(directory, filesystem)
+    path = paths.join(directory, ATTRIBUTIONS_NAME)
+    if not paths.exists(path, filesystem):
+        raise FileNotFoundError(f"no {ATTRIBUTIONS_NAME} at {path}")
+    words, unit = list(ATTRIBUTION_INDEX_COLUMNS), list(ATTRIBUTION_UNIT_COLUMNS)
+
+    def distinct(table, columns: list[str]):
+        # Each distinct row of ``columns``, the words plain strings again, so batches whose dictionaries differ
+        # concatenate and group as one.
+        found = table.select(columns).group_by(columns, use_threads=False).aggregate([]).select(columns)
+        return found.cast(pa.schema([pa.field(f.name, f.type.value_type if pa.types.is_dictionary(f.type) else f.type)
+                                     for f in found.schema]))
+
+    held: dict[str, t.Any] = {"items": None, "units": None}
+    with pq.ParquetFile(str(paths.fs_path(path, filesystem)), filesystem=filesystem, read_dictionary=words) as file:
+        for batch in file.iter_batches(batch_size=ATTRIBUTION_INDEX_BATCH_ROWS,
+                                       columns=list(dict.fromkeys([*words, *unit])), use_threads=False):
+            read = pa.Table.from_batches([batch])
+            for name, table, columns in (("items", read, words),
+                                         ("units", read.filter(pc.is_valid(read.column("window_start"))), unit)):
+                new = distinct(table, columns)
+                held[name] = new if held[name] is None else distinct(pa.concat_tables([held[name], new]), columns)
+            del read
+    frames = {}
+    for name, columns in (("items", words), ("units", unit)):
+        dtypes = {c: tables.ATTRIBUTION_DTYPES[c] for c in columns}
+        table = held[name]
+        frame = (pd.DataFrame({c: pd.Series(dtype=dtypes[c]) for c in columns}) if table is None
+                 else table.to_pandas())
+        frame = (frame.astype(dtypes)
+                 .sort_values(columns, na_position="last", kind="stable").reset_index(drop=True))
+        schema._assert_frame(frame, columns, dtypes, f"{ATTRIBUTIONS_NAME} ({name}: {columns})")
+        frames[name] = frame
+    return AttributionIndex(**frames)
+
+
+def write_attributions_from_pieces(base: paths.StorePath, run_id: str, labels: t.Sequence[str], *,
+                                   filesystem=None) -> int:
+    """Write an explanation run's ``attributions.parquet`` from its pieces' rows (:func:`write_explain_piece`), one
+    piece at a time, never holding the whole table as a frame; return its rows.
+
+    Each piece's rows passed the table's gate when the piece was written; what no piece can check alone is checked
+    here before anything is written: no row key twice across pieces (``tables.ATTRIBUTION_KEY``, whose window
+    columns a duplicate must share). The file is the one :func:`write_attributions` writes (its columns, dtypes
+    and pandas metadata; the pieces' rows in ``labels``' order), :data:`ATTRIBUTION_DICTIONARY_COLUMNS`
+    dictionary-encoded and each piece in row groups of its own, a new one wherever
+    :data:`ATTRIBUTION_ROW_GROUP_COLUMNS` change, so a slice of one method, axis or output reads only its own row
+    groups (:func:`read_attributions`). The compressed bytes are gathered in memory and written whole, as every
+    table here.
+
+    Raises
+    ------
+    models.schema.SchemaError
+        A row key held by two pieces.
+    FileNotFoundError
+        A piece without its rows.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from riseup.models.explain import tables
+
+    paths.location(base, filesystem)
+    sources = [paths.join(explain_piece_dir(base, run_id, label), ATTRIBUTIONS_NAME) for label in labels]
+    for source in sources:
+        if not paths.exists(source, filesystem):
+            raise FileNotFoundError(f"no {ATTRIBUTIONS_NAME} at {source}")
+    unit = list(ATTRIBUTION_UNIT_COLUMNS)
+    seen = []
+    for i, source in enumerate(sources):
+        held = pq.read_table(io.BytesIO(paths.read_bytes(source, filesystem)), columns=unit)
+        distinct = held.group_by(unit, use_threads=False).aggregate([])
+        seen.append(distinct.append_column("piece", pa.array(np.full(distinct.num_rows, i, dtype="int64"))))
+    if len(seen) > 1:
+        counted = pa.concat_tables(seen).group_by(unit, use_threads=False).aggregate([("piece", "count")])
+        shared = counted.filter(pc.greater(counted["piece_count"], 1))
+        if shared.num_rows:
+            people = shared.column("participant_id").to_pylist()
+            rows = pd.concat([read for source in sources
+                              for read in [pd.read_parquet(io.BytesIO(paths.read_bytes(source, filesystem)),
+                                                           filters=[("participant_id", "in", people)])]],
+                             ignore_index=True)
+            schema._assert_unique(rows, tables.ATTRIBUTION_KEY, "attributions")
+    target = pa.Schema.from_pandas(tables.empty_attributions(), preserve_index=False)
+    buffer = io.BytesIO()
+    n_rows = 0
+    with pq.ParquetWriter(buffer, target, use_dictionary=list(ATTRIBUTION_DICTIONARY_COLUMNS)) as writer:
+        for source in sources:
+            piece = pq.read_table(io.BytesIO(paths.read_bytes(source, filesystem))).select(target.names).cast(target)
+            for start, stop in _runs_of(piece, ATTRIBUTION_ROW_GROUP_COLUMNS):
+                writer.write_table(piece.slice(start, stop - start))
+            n_rows += piece.num_rows
+            del piece
+    paths.write_bytes(paths.join(run_dir(base, run_id), ATTRIBUTIONS_NAME), buffer.getvalue(), filesystem)
+    return n_rows
+
+
+def _runs_of(table, columns: t.Sequence[str]) -> list[tuple[int, int]]:
+    """The ``[start, stop)`` row spans of ``table`` over which ``columns`` hold one value each, in order: each a row
+    group of its own, so the row group's statistics name that value and a reader filtering on it skips the others
+    unread (``pyarrow``'s row-group pruning). The rows and their order are untouched."""
+    n = table.num_rows
+    if n == 0:
+        return []
+    change = np.zeros(n - 1, dtype=bool)
+    for column in columns:
+        codes = table.column(column).combine_chunks().dictionary_encode().indices.to_numpy(zero_copy_only=False)
+        change |= codes[1:] != codes[:-1]
+    edges = [0, *(np.flatnonzero(change) + 1).tolist(), n]
+    return list(zip(edges[:-1], edges[1:]))
+
+
+def explain_piece_dir(base: paths.StorePath, run_id: str, label: str) -> paths.StorePath:
+    """Where one piece of an unfinished explanation keeps what it gave: ``runs/explain-<h16>/pieces/<label>/``,
+    ``label`` the piece's round (``models.explain.tables.round_label``)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(label)):
+        raise ValueError(f"a piece is named by its round ('all', '0', '1', ...), got {label!r}")
+    return paths.join(run_dir(base, run_id), EXPLAIN_PIECES_DIRNAME, str(label))
+
+
+def write_explain_piece(base: paths.StorePath, run_id: str, label: str, *, record: t.Mapping[str, t.Any],
+                        importance: pd.DataFrame, attributions: pd.DataFrame, losses: t.Any,
+                        filesystem=None) -> paths.StorePath:
+    """Keep one explained piece in an unfinished explanation (``models.explain.explanations.run``), so a run stopped
+    later resumes at the next piece.
+
+    The rows go first, each gated: its importance rows (``tables.assert_piece_importance``), its attributions
+    (``tables.assert_attributions``, :data:`ATTRIBUTION_DICTIONARY_COLUMNS` dictionary-encoded) and its permutation
+    losses (``losses``, a ``pyarrow.Table`` of ``kind``, ``name``, ``estimate`` and ``draws``). Its record
+    (:data:`EXPLAIN_PIECE_NAME`: what pooling reads of the piece) is written last: a piece without it was not
+    finished, and is explained again (:func:`explain_pieces_done`). Every number round-trips exactly (parquet's
+    doubles; JSON's shortest repr).
+    """
+    import pyarrow.parquet as pq
+
+    from riseup.models.explain import tables
+
+    paths.location(base, filesystem)
+    directory = explain_piece_dir(base, run_id, label)
+    paths.mkdir(directory, filesystem)
+    _write_table(directory, IMPORTANCE_NAME, importance, tables.assert_piece_importance, filesystem)
+    _write_table(directory, ATTRIBUTIONS_NAME, attributions, tables.assert_attributions, filesystem,
+                 parquet_options={"use_dictionary": list(ATTRIBUTION_DICTIONARY_COLUMNS)})
+    if set(losses.column_names) != {"kind", "name", "estimate", "draws"}:
+        raise ValueError(f"a piece's losses hold kind, name, estimate and draws, got {losses.column_names}")
+    buffer = io.BytesIO()
+    pq.write_table(losses, buffer)
+    paths.write_bytes(paths.join(directory, EXPLAIN_LOSSES_NAME), buffer.getvalue(), filesystem)
+    body = json.dumps(dict(record), indent=2, sort_keys=True, allow_nan=True)
+    paths.write_bytes(paths.join(directory, EXPLAIN_PIECE_NAME), body.encode("utf-8"), filesystem)
+    return directory
+
+
+def explain_pieces_done(base: paths.StorePath, run_id: str, *, filesystem=None) -> list[str]:
+    """The pieces an unfinished explanation finished (:func:`write_explain_piece`: those holding their record),
+    sorted; empty where it kept none."""
+    paths.location(base, filesystem)
+    directory = paths.join(run_dir(base, run_id), EXPLAIN_PIECES_DIRNAME)
+    if not paths.exists(directory, filesystem):
+        return []
+    return sorted(name for name, is_file in paths.list_dir(directory, filesystem)
+                  if not is_file and paths.exists(paths.join(directory, name, EXPLAIN_PIECE_NAME), filesystem))
+
+
+def read_explain_piece(base: paths.StorePath, run_id: str, label: str, *,
+                       filesystem=None) -> tuple[dict, pd.DataFrame, t.Any]:
+    """One finished piece's record, importance rows (gated) and losses (a ``pyarrow.Table``), as
+    :func:`write_explain_piece` wrote them; its attributions stay on disk for
+    :func:`write_attributions_from_pieces`.
+
+    Raises
+    ------
+    FileNotFoundError
+        The piece holds no record: it was not finished.
+    """
+    import pyarrow.parquet as pq
+
+    from riseup.models.explain import tables
+
+    paths.location(base, filesystem)
+    record = read_explain_piece_record(base, run_id, label, filesystem=filesystem)
+    directory = explain_piece_dir(base, run_id, label)
+    importance = _read_table(directory, IMPORTANCE_NAME, tables.assert_piece_importance, filesystem)
+    losses = pq.read_table(io.BytesIO(paths.read_bytes(paths.join(directory, EXPLAIN_LOSSES_NAME), filesystem)))
+    return record, importance, losses
+
+
+def read_explain_piece_record(base: paths.StorePath, run_id: str, label: str, *, filesystem=None) -> dict:
+    """One finished piece's record alone (:data:`EXPLAIN_PIECE_NAME`): what pooling reads of it, and the code and
+    package versions and the device it was made under.
+
+    Raises
+    ------
+    FileNotFoundError
+        The piece holds no record: it was not finished.
+    """
+    paths.location(base, filesystem)
+    record_path = paths.join(explain_piece_dir(base, run_id, label), EXPLAIN_PIECE_NAME)
+    if not paths.exists(record_path, filesystem):
+        raise FileNotFoundError(f"no {EXPLAIN_PIECE_NAME} at {record_path}: the piece was not finished")
+    return json.loads(paths.read_text(record_path, filesystem))
+
+
+def explain_pieces_left(base: paths.StorePath, run_id: str, *, filesystem=None) -> bool:
+    """Whether an explanation holds any pieces (:data:`EXPLAIN_PIECES_DIRNAME`), finished or not: a complete one
+    holds none once its pieces are removed."""
+    paths.location(base, filesystem)
+    return paths.exists(paths.join(run_dir(base, run_id), EXPLAIN_PIECES_DIRNAME), filesystem)
+
+
+def explain_piece_attributions(base: paths.StorePath, run_id: str, *,
+                               filesystem=None) -> dict[str, paths.StorePath]:
+    """The ``attributions.parquet`` each piece of an explanation holds (:func:`write_explain_piece`), finished or
+    not, by its round's label, sorted: rows about individual people kept in an unfinished run, or in a complete
+    one whose pieces could not be removed, which the list of an experiment's per-person files names
+    (``riseup.experiments.places``). Empty where it holds no pieces."""
+    paths.location(base, filesystem)
+    directory = paths.join(run_dir(base, run_id), EXPLAIN_PIECES_DIRNAME)
+    if not paths.exists(directory, filesystem):
+        return {}
+    found = {name: paths.join(directory, name, ATTRIBUTIONS_NAME)
+             for name, is_file in sorted(paths.list_dir(directory, filesystem)) if not is_file}
+    return {label: path for label, path in found.items() if paths.exists(path, filesystem)}
+
+
+def remove_explain_pieces(base: paths.StorePath, run_id: str, *, filesystem=None) -> None:
+    """Delete an explanation's pieces (:data:`EXPLAIN_PIECES_DIRNAME`), once its tables and its complete manifest
+    are written. Missing pieces are not an error."""
+    paths.location(base, filesystem)
+    directory = paths.join(run_dir(base, run_id), EXPLAIN_PIECES_DIRNAME)
+    if paths.exists(directory, filesystem):
+        paths.remove_tree(directory, filesystem)
+
+
+def write_effects(base: paths.StorePath, run_id: str, df: pd.DataFrame, *, filesystem=None) -> paths.StorePath:
+    """Write an explanation run's ``effects.parquet``, gated first (``explain.tables.assert_effects``); a run
+    without effects writes the empty table (``explain.tables.empty_effects``)."""
+    from riseup.models.explain import tables
+
+    return _write_table(run_dir(base, run_id), EFFECTS_NAME, df, tables.assert_effects, filesystem)
+
+
+def read_effects(base: paths.StorePath, run_id: str, *, filesystem=None) -> pd.DataFrame:
+    """Read an explanation run's ``effects.parquet`` back, gated."""
+    from riseup.models.explain import tables
+
+    return _read_table(run_dir(base, run_id), EFFECTS_NAME, tables.assert_effects, filesystem)
+
+
+#: An explanation run's ``metrics.json`` (:data:`METRICS_NAME`): the metric, its value on the people
 #: explained and its people-resampling interval, the people and units it is over; or ``null`` when the run scored
 #: nothing (no labels, or no permutation importance asked for).
 EXPLAIN_METRICS_FIELDS: tuple[str, ...] = ("metric", "level", "value", "ci_low", "ci_high", "n_people", "n_units")
+#: The field a pooled explanation adds: ``rounds``, each outer part's own score, keyed by ``str(int(part))``
+#: (:data:`EXPLAIN_ROUND_FIELDS` each). The top-level ``value`` is then the mean over rounds, and its interval the
+#: interval of the per-draw means over rounds (``analysis.bootstrap.mean_of_rounds``).
+EXPLAIN_METRICS_OPTIONAL_FIELDS: tuple[str, ...] = ("rounds",)
+#: One round's score in ``metrics.json``'s ``rounds``; an interval bound is ``null`` where it is undefined.
+EXPLAIN_ROUND_FIELDS: tuple[str, ...] = ("value", "ci_low", "ci_high", "n_people", "n_units")
+
+
+def _check_explain_rounds(rounds: t.Any) -> None:
+    """``metrics.json``'s ``rounds``: outer parts as ``str(int(part))``, each holding exactly its fields."""
+    if not isinstance(rounds, t.Mapping) or not rounds:
+        raise ValueError("an explanation's metrics.json 'rounds' maps each outer part to its score, and holds one "
+                         "at least")
+    for part, body in rounds.items():
+        if not isinstance(part, str) or not part.isdigit() or part != str(int(part)):
+            raise ValueError(f"metrics.json 'rounds' is keyed by the outer part as str(int(part)), got {part!r}")
+        if not isinstance(body, t.Mapping) or set(body) != set(EXPLAIN_ROUND_FIELDS):
+            raise ValueError(f"metrics.json 'rounds'[{part!r}] holds exactly {list(EXPLAIN_ROUND_FIELDS)}, got "
+                             f"{sorted(body) if isinstance(body, t.Mapping) else type(body).__name__}")
 
 
 def write_explain_metrics(base: paths.StorePath, run_id: str, payload: t.Mapping[str, t.Any] | None, *,
                           filesystem=None) -> paths.StorePath:
     """Write an explanation run's ``metrics.json``: the model's score on the people explained, for context.
 
+    ``payload`` holds exactly :data:`EXPLAIN_METRICS_FIELDS`, and optionally
+    :data:`EXPLAIN_METRICS_OPTIONAL_FIELDS` (``rounds``, a pooled explanation's per-round scores).
+
     Raises
     ------
     ValueError
-        A payload whose fields are not :data:`EXPLAIN_METRICS_FIELDS`.
+        A payload whose fields are not :data:`EXPLAIN_METRICS_FIELDS` (and optionally ``rounds``), or a
+        ``rounds`` off its shape.
     """
-    if payload is not None and set(payload) != set(EXPLAIN_METRICS_FIELDS):
-        raise ValueError(f"an explanation's metrics.json holds exactly {list(EXPLAIN_METRICS_FIELDS)}, got "
-                         f"{sorted(payload)}")
+    if payload is not None:
+        optional = set(payload) & set(EXPLAIN_METRICS_OPTIONAL_FIELDS)
+        if set(payload) - optional != set(EXPLAIN_METRICS_FIELDS):
+            raise ValueError(f"an explanation's metrics.json holds exactly {list(EXPLAIN_METRICS_FIELDS)}, and "
+                             f"optionally {list(EXPLAIN_METRICS_OPTIONAL_FIELDS)}; got {sorted(payload)}")
+        if "rounds" in optional:
+            _check_explain_rounds(payload["rounds"])
     paths.location(base, filesystem)
     path = paths.join(run_dir(base, run_id), METRICS_NAME)
-    body = json.dumps(None if payload is None else {k: payload[k] for k in EXPLAIN_METRICS_FIELDS}, indent=2,
-                      sort_keys=True)
+    fields = [k for k in (*EXPLAIN_METRICS_FIELDS, *EXPLAIN_METRICS_OPTIONAL_FIELDS) if payload and k in payload]
+    body = json.dumps(None if payload is None else {k: payload[k] for k in fields}, indent=2, sort_keys=True)
     paths.write_bytes(path, body.encode("utf-8"), filesystem)
     return path
 
@@ -2234,11 +2778,24 @@ __all__ = [
     "AMEND_WAIT_S",
     "AMEND_WAIT_S_REMOTE",
     "ATTRIBUTIONS_NAME",
+    "ATTRIBUTION_DICTIONARY_COLUMNS",
+    "ATTRIBUTION_ROW_GROUP_COLUMNS",
+    "ATTRIBUTION_INDEX_BATCH_ROWS",
+    "ATTRIBUTION_INDEX_COLUMNS",
+    "ATTRIBUTION_UNIT_COLUMNS",
+    "AttributionIndex",
+    "BuildRead",
+    "EXPLAIN_LOSSES_NAME",
+    "EXPLAIN_PIECES_DIRNAME",
+    "EXPLAIN_PIECE_NAME",
     "CHECKPOINTS_DIRNAME",
     "EMBEDDINGS_DIRNAME",
     "STANDARDISATION_FILENAME",
     "EMBEDDING_PART_PATTERN",
+    "EFFECTS_NAME",
     "EXPLAIN_METRICS_FIELDS",
+    "EXPLAIN_METRICS_OPTIONAL_FIELDS",
+    "EXPLAIN_ROUND_FIELDS",
     "FIELD_LEVELS",
     "IMPORTANCE_NAME",
     "FINAL",
@@ -2277,6 +2834,7 @@ __all__ = [
     "VISIT_FIELDS",
     "VISIT_OPTIONAL_FIELDS",
     "VISIT_STATUSES",
+    "VOTE_AGGREGATIONS",
     "VersionDrift",
     "WANDB_DIRNAME",
     "NoCohort",
@@ -2285,6 +2843,17 @@ __all__ = [
     "amend_budget",
     "amend_round",
     "assert_trials",
+    "attribution_index",
+    "clear_run_dir",
+    "explain_piece_dir",
+    "explain_pieces_done",
+    "read_explain_piece",
+    "read_explain_piece_record",
+    "explain_pieces_left",
+    "explain_piece_attributions",
+    "remove_explain_pieces",
+    "write_attributions_from_pieces",
+    "write_explain_piece",
     "code_version",
     "compute_run_id",
     "failed_trial",
@@ -2306,12 +2875,15 @@ __all__ = [
     "peak_device_bytes",
     "peak_rss_bytes",
     "people_fingerprint",
+    "read_attribution_slice",
     "read_attributions",
+    "read_effects",
     "read_embeddings",
     "read_explain_metrics",
     "read_importance",
     "read_level_file",
     "read_manifest",
+    "recorded_state",
     "read_metrics",
     "read_predictions",
     "iter_round_scores",
@@ -2321,6 +2893,7 @@ __all__ = [
     "read_search",
     "read_select_predictions",
     "remove_score_parts",
+    "read_build",
     "require_cohort",
     "round_id",
     "run_dir",
@@ -2336,6 +2909,7 @@ __all__ = [
     "warn_version_drift",
     "write_attributions",
     "write_embeddings_part",
+    "write_effects",
     "write_explain_metrics",
     "write_importance",
     "write_level_files",

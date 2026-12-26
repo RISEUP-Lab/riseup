@@ -1,102 +1,146 @@
-"""Sweep a canonical store into the derived windowed-feature tables.
+"""Compute features from a dataset folder's epochs, in windows of whole days.
 
-The cross-cohort runner for the classical path: canonical ``epochs`` in,
-``features/<config>/`` out. It is the counterpart of ``riseup.run.axivity`` and
-``riseup.run.e4``, which *produce* a store and can sweep it as an afterthought
-(``--with-features``); this one starts from a store that already exists and so
-runs against any of them -- one a pathway built, tables a user brought, or a
-store in a bucket -- without knowing anything about the device that made it.
+Slides a window along each participant's recorded days and summarises one
+signal in each window: its average level, its daily rhythm, and quality checks
+that say whether the window holds enough data. The results are a feature set,
+a folder under features/ named for the epoch length, the window and the
+signal, such as E3600_L7_S1_steps.
 
-Examples
---------
-::
+Six settings have no default, because each changes what the features mean and
+the right value depends on the study: --signal-column, --max-gap-days,
+--descriptive-gate, --hourly-wear-rule, --max-signal-value and
+--cosinor-transform. A stopped run resumes when the same command is run again,
+without --overwrite.
 
-    # hourly step counts, and minute-level movement (ENMO):
-    python -m riseup.run.windowing --data-root <root> \
-        --epoch-length-s 3600 --signal-column steps --cosinor-transform log1p
-    python -m riseup.run.windowing --data-root <root> \
-        --epoch-length-s 60 --signal-column enmo --cosinor-transform log_mg_plus_1
-    python -m riseup.run.windowing --data-root <root> --window-length 1 \
-        --signal-column steps --cosinor-transform log1p
-    python -m riseup.run.windowing --data-root <root> --dry-run   # plan only
+examples:
+  # The plan for hourly steps, in windows of 7 days; computes nothing.
+  python -m riseup.run.windowing --data-root my-study --signal-column steps --max-gap-days 1 --descriptive-gate observed --hourly-wear-rule flag_or_signal --max-signal-value none --cosinor-transform log1p --dry-run
 
-    # Two stores, only the people held out from pre-training, one read of each shard:
-    python -m riseup.run.windowing --data-root <root> --split my_split \
-        --split-set pretrain_held_out --signal-column steps,hr_avg \
-        --window-length 7 --window-step-size 7 \
-        --cosinor-transform steps=log1p,hr_avg=raw \
-        --hourly-wear-rule steps=flag_or_signal,hr_avg=flag \
-        --max-signal-value steps=none,hr_avg=none \
-        --max-gap-days 1 --descriptive-gate observed
-
-(each also needs the four undefaulted value flags -- --max-gap-days,
---descriptive-gate, --hourly-wear-rule, --max-signal-value)
-
-Why it is batched
------------------
-Holding a whole cohort in memory is impossible at a large cohort's scale, so
-this works the way the raw-sensor runners do (``io/batch_run.py``):
-participants are processed ``--batch-size`` at a time, each batch is read,
-swept, written as a shard and **dropped** before the next begins, and a killed
-run resumes at the batch it died on rather than restarting. At cohort scale that
-distinction is the difference between losing minutes and losing a day.
-
-Only the shards holding a batch's participants are opened
-(``read_canonical_tables(participant_ids=...)``), so **aligning
-``--batch-size`` with the store's own ``persons_per_shard`` makes each batch
-one shard read**. A mismatched batch size still works; it just reads some
-shards more than once.
-
-The cohort is enumerated from the store's **shard index** -- one small file,
-no epoch row read. Reading ``daily`` for the same list would cost hundreds of
-MiB on a large cohort to answer a question the index answers in kilobytes.
-
-What it does not do
--------------------
-It does not build a canonical store, and it does not decide what a window
-means. It computes features over a window; it does not take window
-boundaries from a label file.
-
-Several configurations, one read
---------------------------------
-``signal_column``, ``length`` and ``step_size`` are part of a store's identity
-(``features/E3600_L7_S1_steps`` beside ``features/E3600_L7_S1_hr_avg``), so each
-configuration is its own directory, with its own ``config.json``, shard index,
-resumption and ``_COMPLETE`` marker. A run may still write several: the
-signal and window flags take comma lists, every signal is swept at every
-window (``steps,hr_avg`` at ``1,7`` is four stores), and the three settings
-that depend on the signal (``--cosinor-transform``, ``--hourly-wear-rule``,
-``--max-signal-value``) take one value for all or one per signal
-(``steps=log1p,hr_avg=raw``). Each shard is read **once**, for the columns
-every configuration still due on it needs, and swept under each in turn, so
-four stores cost about one read rather than four. ``epoch_length_s`` is part
-of the identity too: sweeping the same root at 60 s and at 3600 s gives
-``features/E60_...`` beside ``features/E3600_...`` -- but that is two runs,
-because it chooses which table is read.
-
-One set of a frozen split
--------------------------
-``--split my_split --split-set pretrain_held_out`` sweeps only that set's participants
-(``riseup.preprocessing.outcomes.split_files.read_frozen_split``, which checks
-the file against its freeze record; the runner reads the split, and the
-windowing modules are handed its participants, never the split). The population is in each store's path,
-``features/E3600_L7_S7_steps__my_split-pretrain_held_out/``, so a later whole-cohort store sits
-beside it, and its identity (the split's ``assignment_hash``) in
-``config.json``, checked on a resume. Such a run plans **one batch per shard of
-the canonical store** that holds a member, numbered as that shard: a shard is
-read whole (for the needed columns) and filtered after, and ``pretrain_held_out`` is spread
-over many shards, so the read is priced by the shards it touches --
-exactly, from the parquet footers (``canonical.column_bytes``) -- never by the
-set's share of the cohort.
-
-The OVERWRITE guard
--------------------
-A **complete** feature store for the same configuration is refused unless
-``--overwrite`` is passed, checked before anything is read. A *partial* one is
-resumed, which is the point of the shards. Two runs that differ only in a QC
-threshold share a configuration slug and are refused by the store itself --
-``io/features.py`` compares ``config.json`` on every write.
+  # Steps and pulse rate, each into its own feature set.
+  python -m riseup.run.windowing --data-root my-study --signal-column steps,hr_avg --max-gap-days 1 --descriptive-gate observed --hourly-wear-rule steps=flag_or_signal,hr_avg=flag --max-signal-value none --cosinor-transform steps=log1p,hr_avg=raw
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Sweep a dataset folder's canonical tables into the derived windowed-feature tables.
+#
+# The cross-cohort runner for the classical path: canonical ``epochs`` in,
+# ``features/<config>/`` out. It is the counterpart of ``riseup.run.axivity`` and
+# ``riseup.run.e4``, which *produce* the tables and can sweep them as an afterthought
+# (``--with-features``); this one starts from tables that already exist and so
+# runs against any of them -- tables an adapter built, tables a user brought, or a
+# dataset folder in a bucket -- without knowing anything about the device that made them.
+#
+# Why it is batched
+# -----------------
+# Holding a whole cohort in memory is impossible at a large cohort's scale, so
+# this works the way the raw-sensor runners do (``io/batch_run.py``):
+# participants are processed ``--batch-size`` at a time, each batch is read,
+# swept, written as a shard and **dropped** before the next begins, and a killed
+# run resumes at the batch it died on rather than restarting. At cohort scale that
+# distinction is the difference between losing minutes and losing a day.
+#
+# Only the shards holding a batch's participants are opened
+# (``read_canonical_tables(participant_ids=...)``), so **aligning
+# ``--batch-size`` with the tables' own ``persons_per_shard`` makes each batch
+# one shard read**. A mismatched batch size still works; it just reads some
+# shards more than once.
+#
+# A resumed run keeps the batches its feature set was started with. A batch
+# already written is recognised by its number, so a run whose plan puts other
+# people in a batch (another ``--batch-size``, other participants) is refused,
+# with what differs, before anything is read
+# (``io/features.pending_feature_shards``).
+#
+# The cohort is enumerated from the tables' **shard index** -- one small file,
+# no epoch row read -- or, for tables saved as one file, from that file's
+# ``participant_id`` column alone. Reading ``daily`` for the same list would cost
+# hundreds of MiB on a large cohort to answer a question the index answers in
+# kilobytes.
+#
+# What it does not do
+# -------------------
+# It does not build the canonical tables, and it does not decide what a window
+# means. It computes features over a window; it does not take window
+# boundaries from a label file.
+#
+# Several configurations, one read
+# --------------------------------
+# ``signal_column``, ``length`` and ``step_size`` are part of a feature set's identity
+# (``features/E3600_L7_S1_steps`` beside ``features/E3600_L7_S1_hr_avg``), so each
+# configuration is its own directory, with its own ``config.json``, shard index,
+# resumption and ``_COMPLETE`` marker. A run may still write several: the
+# signal and window flags take comma lists, every signal is swept at every
+# window (``steps,hr_avg`` at ``1,7`` is four feature sets), and the three settings
+# that depend on the signal (``--cosinor-transform``, ``--hourly-wear-rule``,
+# ``--max-signal-value``) take one value for all or one per signal
+# (``steps=log1p,hr_avg=raw``). Each shard is read **once**, for the columns
+# every configuration still due on it needs, and swept under each in turn, so
+# four feature sets cost about one read rather than four. ``epoch_length_s`` is part
+# of the identity too: sweeping the same dataset folder at 60 s and at 3600 s gives
+# ``features/E60_...`` beside ``features/E3600_...`` -- but that is two runs,
+# because it chooses which table is read.
+#
+# One set of a frozen split
+# -------------------------
+# ``--split my_split --split-set pretrain_held_out`` sweeps only that set's participants
+# (``riseup.preprocessing.outcomes.split_files.read_frozen_split``, which checks
+# the file against its freeze record; the runner reads the split, and the
+# windowing modules are handed its participants, never the split). The population is in each feature set's path,
+# ``features/E3600_L7_S7_steps__my_split-pretrain_held_out/``, so a later whole-cohort feature set sits
+# beside it, and its identity (the split's ``assignment_hash``) in
+# ``config.json``, checked on a resume. Such a run plans **one batch per shard of
+# the canonical tables** that holds a member, numbered as that shard: a shard is
+# read whole (for the needed columns) and filtered after, and ``pretrain_held_out`` is spread
+# over many shards, so the read is priced by the shards it touches --
+# exactly, from the parquet footers (``canonical.column_bytes``) -- never by the
+# set's share of the cohort.
+#
+# An unfinished build
+# -------------------
+# A sweep reads the epochs table as the last build left it, so a build that
+# stopped with that table **half-rebuilt** (``canonical.epochs_await_build``) is
+# refused before any row is read, the dry run included: exit 1, saying to finish
+# the build first. One still **running** exits 4, as a run in progress. A whole
+# table is swept although its build never recorded itself as finished (a build
+# may leave its record open after writing every table), that build recorded as
+# unfinished (``features.UNFINISHED_BUILD_KEY``), and so are tables with no build
+# record, their build unknown. The build is read again once the sweep holds the
+# dataset's run marker, and that reading is the one recorded.
+#
+# Resuming a part-written feature set that recorded **another** build is
+# refused, finished or not: recompute it with ``--overwrite``. One whose build is
+# unknown is resumed, since it cannot be told apart from the current one.
+#
+# An ``--epoch-length-s`` the folder holds no epochs table at
+# (``canonical.available_epoch_lengths``) is a bad option: exit 2, in one line
+# naming the lengths it does hold, before the settings are printed. Where the
+# last build is unfinished that build may still write the length, so the
+# unfinished build's refusal above answers it instead. A ``--signal-column``
+# that is not a column of the epochs table is refused alike (the command reads
+# the canonical tables alone), and so is one that holds no numbers (``source``,
+# ``timestamp``, ``wear_flag``), by the sweep's own settings check
+# (``classical.check_sweep_settings``).
+#
+# Other settings than the feature set's
+# -------------------------------------
+# Two runs that differ only in a setting the name does not hold (the gap, the
+# gate, a quality threshold, the time zone, ...) name the same feature set. One
+# set never holds windows computed under two settings, so a run whose settings
+# differ from those an existing set records in ``config.json``, complete or not, is refused
+# with a line for each that differs (exit 1), before anything is priced or read,
+# the dry run included (``io/features.resume_differences``). ``--overwrite``
+# computes the set again.
+#
+# The OVERWRITE guard
+# -------------------
+# A **complete** feature set with the same settings is refused unless
+# ``--overwrite`` is passed, checked before anything is read. When every feature set the
+# command names is complete there is nothing to do, and the run exits 3
+# (``_entry.EXIT_ALREADY_COMPLETE``, as every runner); when only some are, it is
+# refused (exit 1), since one command writes every feature set it names or none: drop
+# the complete ones from it. A *partial* one is
+# resumed, which is the point of the shards.
 
 from __future__ import annotations
 
@@ -106,6 +150,7 @@ import math
 import pathlib
 import sys
 import warnings
+from zoneinfo import ZoneInfoNotFoundError
 
 import pandas as pd
 from tqdm.auto import tqdm
@@ -114,10 +159,8 @@ from riseup.preprocessing.io import run_marker
 from riseup.run import _entry
 from riseup.preprocessing import extract_classical_features, schema  # noqa: E402
 from riseup.preprocessing.io import budget, canonical, features, paths, workbench  # noqa: E402
-from riseup.preprocessing.windowing.features.circadian.cosinor import (  # noqa: E402
-    TRANSFORMS,
-    check_transform_applies,
-)
+from riseup.preprocessing.tables import epochs as epoch_table  # noqa: E402
+from riseup.preprocessing.windowing.features.circadian.cosinor import TRANSFORMS  # noqa: E402
 from riseup.preprocessing.windowing.classical import (  # noqa: E402
     COUNT_LIKE_SIGNALS,
     DEFAULT_MIN_POPULATED_PROFILE_BINS,
@@ -126,6 +169,7 @@ from riseup.preprocessing.windowing.classical import (  # noqa: E402
     DEFAULT_MIN_WEAR_FRACTION_PER_HOUR,
     DESCRIPTIVE_GATES,
     HOURLY_WEAR_RULES,
+    check_sweep_settings,
 )
 
 # The root resolver and the cohort listing both live in the package:
@@ -155,6 +199,20 @@ SIGNAL_VALUE_SEPARATOR: str = "="
 
 #: ``--batch-size`` when the run sweeps the whole store and none is given.
 DEFAULT_BATCH_SIZE: int = 25
+
+
+#: The recorded settings no option of this command sets: a feature set that differs in one can only be computed again.
+NO_OPTION_SETS: frozenset[str] = frozenset({"circadian_definitions", "deployment_regime"})
+
+
+def setting_names() -> dict[str, str]:
+    """The option that sets each key of a feature set's ``config.json``, as a refusal names it to whoever typed the
+    command (``features.other_settings_words``). A key no option sets is absent, and that function words it."""
+    options = _entry.option_names(build_parser())
+    names = {key: options[key] for key in (*features.CONFIG_KEYS, *features.RESUME_KEYS) if key in options}
+    names |= {"length": options["window_length"], "step_size": options["window_step_size"]}
+    names["respect_sessions"] = f"windows kept inside sessions ({options['no_respect_sessions']} turns it off)"
+    return names
 
 
 @dataclasses.dataclass(frozen=True)
@@ -269,10 +327,13 @@ def _choice(allowed, flag: str):
 def configurations(args: argparse.Namespace, *, population: str | None = None) -> list[Configuration]:
     """The feature stores ``args`` asks for: every signal at every window, each with its own settings.
 
-    Each is refused here, before anything is read, on the same grounds
-    ``sweep_windows`` would refuse it for every participant: a non-aggregable
-    signal, ``flag_or_signal`` on a continuous one, a cosinor transform the
-    column's unit does not admit.
+    Each is refused here, before anything is read, by the same function
+    ``sweep_windows`` would refuse it with for every participant
+    (``classical.check_sweep_settings``: a window length or step out of range, a
+    negative gap budget, QC thresholds out of range, an unknown timezone, a
+    non-aggregable signal, ``flag_or_signal`` on a continuous one, a cosinor
+    transform the column's unit does not admit), so a dry run never says "would
+    write" for a store whose every participant would fail.
 
     Raises
     ------
@@ -282,6 +343,12 @@ def configurations(args: argparse.Namespace, *, population: str | None = None) -
     signals = _split_list(args.signal_column, "--signal-column")
     if len(set(signals)) != len(signals):
         raise ValueError(f"--signal-column {args.signal_column!r} names a signal twice")
+    # The command reads the canonical tables alone, and every epochs table holds every canonical column, so a name
+    # outside them (a misspelling) is no column of the folder's: refused before anything is read or printed.
+    for signal in signals:
+        if signal not in schema.EPOCH_COLUMNS:
+            raise ValueError(f"--signal-column {signal}: not a column of the epochs table, whose columns are "
+                             f"{', '.join(schema.EPOCH_COLUMNS)}")
     lengths = _as_list(args.window_length)
     steps = _as_list(args.window_step_size)
     if len(steps) == 1:
@@ -306,25 +373,21 @@ def configurations(args: argparse.Namespace, *, population: str | None = None) -
     )
 
     for signal in signals:
-        if signal in schema.NON_AGGREGABLE_SIGNALS:
-            raise ValueError(
-                f"--signal-column {signal!r} is refused: a window's mean, sd\n"
-                "       and cv would aggregate it, and it is a deviation about each epoch's own\n"
-                "       mean, so the result is a different, smaller quantity under the same name\n"
-                "       (schema.NON_AGGREGABLE_SIGNALS). Sweep 'enmo' instead."
-            )
-        if rules[signal] == "flag_or_signal" and signal not in COUNT_LIKE_SIGNALS:
-            raise ValueError(
-                f"--hourly-wear-rule flag_or_signal is refused on --signal-column {signal!r}.\n"
-                "       The rule reads `signal > 0` as 'the wrist moved', which holds for a\n"
-                "       count and not for a continuous channel, so here it would flip every\n"
-                f"       measured non-wear hour to worn. Permitted: {list(COUNT_LIKE_SIGNALS)}\n"
-                "       (windowing/classical.COUNT_LIKE_SIGNALS). Use --hourly-wear-rule flag."
-            )
-        # The transform/column refusal `sweep_windows` makes: at the argument,
-        # before a dry run can say "would write" for a pair every participant
-        # would refuse.
-        check_transform_applies(transforms[signal], signal)
+        for length, step in windows:
+            try:
+                check_sweep_settings(
+                    length=int(length), step_size=int(step), signal_column=signal,
+                    max_gap_days=args.max_gap_days, descriptive_gate=args.descriptive_gate,
+                    hourly_wear_rule=rules[signal], max_signal_value=ceilings[signal],
+                    min_valid_days_per_window=args.min_valid_days_per_window,
+                    min_populated_profile_bins=args.min_populated_profile_bins,
+                    timezone=args.timezone, cosinor_transform=transforms[signal],
+                )
+            except (ValueError, ZoneInfoNotFoundError) as error:
+                # An unknown --timezone is a KeyError, whose str() would quote its message.
+                what = error.args[0] if isinstance(error, ZoneInfoNotFoundError) and error.args else str(error)
+                raise ValueError(f"--signal-column {signal} at --window-length {length} --window-step-size "
+                                 f"{step}: {what}") from error
 
     return [
         Configuration(
@@ -484,6 +547,43 @@ def population_plan(index: pd.DataFrame, members: list[str]) -> pd.DataFrame:
         "participant_id").reset_index(drop=True)
 
 
+def _unfinished_build_refusal(
+    last: canonical.LastBuild, root: paths.StorePath, epoch_length_s: int, filesystem=None,
+) -> tuple[int, str]:
+    """The exit code and words refusing a sweep that has to wait for the tables' last build
+    (``canonical.epochs_await_build``): 1 for one that stopped, with the step that finishes it; a run in progress
+    (``_entry.EXIT_RUN_IN_PROGRESS``) for one still running, as the run marker would refuse the sweep anyway.
+    """
+    record = last.record or {}
+    started = (f"started {last.started_utc or 'at an unrecorded time'}: "
+               f"`{record.get('command') or '?'}`")
+    if last.state == canonical.BUILD_RUNNING:
+        running = run_marker.RunInProgress(last.marker or {}, last.marker_state, run_marker.marker_path(root))
+        return _entry.EXIT_RUN_IN_PROGRESS, (
+            f"the last build of the canonical tables ({started}) has not finished, and a run is writing this "
+            f"dataset now: sweep once it ends.\n       {running}")
+    finish = "finish the build first, by running it again without --overwrite: it continues where it stopped."
+    state = canonical.canonical_table_state(root, "epochs", epoch_length_s=epoch_length_s, filesystem=filesystem)
+    if state != canonical.STATE_ABSENT:
+        left = (f"and left the {epoch_length_s} s epochs table unfinished: a sweep would read part of the cohort, or "
+                "an earlier build's tables.")
+    else:
+        others = canonical.available_epoch_lengths(root, filesystem=filesystem)
+        left = f"and no {epoch_length_s} s epochs table is there to sweep"
+        if others:
+            left += f" (only an unfinished one at {', '.join(f'{e} s' for e in others)})"
+            finish += (f" If that build writes no {epoch_length_s} s epochs, sweep at a resolution it does write.")
+        left += "."
+    return 1, f"the last build of the canonical tables ({started}) did not finish, {left}\n       {finish}"
+
+
+def _rebuilt_while_planning(planned: canonical.LastBuild, now: canonical.LastBuild) -> str:
+    """The words refusing a sweep whose tables another run rebuilt between its planning and its run marker."""
+    return (f"the canonical tables were rebuilt while this sweep was being planned (build "
+            f"{planned.build_id or 'unknown'}, now {now.build_id or 'unknown'}), so it was planned for tables that are "
+            "no longer there. Nothing was written: run the same command again.")
+
+
 def _error(message: str, code: int = 2) -> int:
     print(f"error: {message}", file=sys.stderr)
     return code
@@ -494,23 +594,19 @@ def run(args: argparse.Namespace) -> int:
     if args.batch_size is not None and args.batch_size < 1:
         print(f"--batch-size must be >= 1, got {args.batch_size}", file=sys.stderr)
         return 2
-    refused = _entry.retired_flag_refusal(args)
-    if refused is not None:
-        print(refused, file=sys.stderr)
-        return 2
     if (args.split is None) != (args.split_set is None):
         return _error("--split and --split-set go together: a population is one set of one split")
     by_population = args.split is not None
     if by_population and args.batch_size is not None:
         return _error(
             "--batch-size is refused with --split: a population run plans one batch per shard of\n"
-            "       the store, so that each shard is read once however its members are spread."
+            "       the canonical tables, so that each shard is read once however its members are spread."
         )
     if args.shards is not None and args.overwrite:
         return _error(
-            "--overwrite is refused with --shards: a rebuild deletes the whole store first, so it\n"
+            "--overwrite is refused with --shards: a rebuild deletes the whole feature set first, so it\n"
             "       would delete the shards the other chunks wrote. Rebuild with one --overwrite\n"
-            "       run, or delete the store and sweep it again in chunks."
+            "       run, or delete the feature set and sweep it again in chunks."
         )
     population = None
     if by_population:
@@ -526,13 +622,37 @@ def run(args: argparse.Namespace) -> int:
         return _error(str(error))
 
     root, filesystem = resolve(args.data_root)
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
+    # A folder with no dataset_description.json, or one declaring no format the tables can be read in, is refused
+    # before the settings are printed, in the words and with the exit code riseup.run.split gives it.
+    try:
+        canonical.dataset_tabular_format(root, filesystem=filesystem)
+    except ValueError as error:
+        print(f"REFUSED: {error}", file=sys.stderr)
+        return 2
+    # The tables' last build, before any read: over a half-rebuilt epochs table a sweep would read only the
+    # participants rebuilt so far, or an earlier build's (refused below, after the settings, in its own words).
+    last = canonical.last_build(root, filesystem=filesystem)
+    awaits_build = canonical.epochs_await_build(root, last, epoch_length_s=args.epoch_length_s, filesystem=filesystem)
+    # An epoch length the folder holds no epochs table for is a bad option, refused in one line before the settings
+    # are printed; where a build is unfinished, that build may still write it, and its refusal below says so.
+    if not awaits_build:
+        held = canonical.available_epoch_lengths(root, filesystem=filesystem)
+        if args.epoch_length_s not in held:
+            return _error(_entry.option_refusal(
+                "--epoch-length-s", f"the dataset folder {root} holds no epochs table at {args.epoch_length_s} s; "
+                + (f"its epochs tables are at {', '.join(f'{n} s' for n in held)}" if held
+                   else "it holds no epochs table"),
+                name="epoch_length_s", value=args.epoch_length_s), _entry.EXIT_BAD_OPTIONS)
     respect_sessions = not args.no_respect_sessions
     regime = canonical.dataset_deployment_regime(root, filesystem=filesystem)
 
     def counted(n: int) -> str:
         return f"{n:,}"
 
-    print(f"store root       : {root}")
+    print(f"dataset folder   : {root}")
     for i, config in enumerate(configs):
         print(f"{'configuration' if i == 0 else '':<17}: {config.slug}")
     print(f"max_gap_days     : {args.max_gap_days}"
@@ -557,12 +677,68 @@ def run(args: argparse.Namespace) -> int:
         )
         return 2
 
+    # Refused here, the tables' last build read above: a dry run is refused alike, since what it
+    # would price is not what the finished build will hold.
+    if awaits_build:
+        code, message = _unfinished_build_refusal(last, root, args.epoch_length_s, filesystem)
+        print(f"\nerror: {message}", file=sys.stderr)
+        return code
+
+    thresholds = {
+        "max_gap_days": args.max_gap_days,
+        "respect_sessions": respect_sessions,
+        # Rides in `thresholds` because it is spread into BOTH
+        # `extract_classical_features` (where it guards the segmentation) and
+        # `store_config` (where it is provenance). It is deliberately NOT in
+        # `features.CONFIG_KEYS`, which an application's id hashes; a resume
+        # compares it all the same (`features.RESUME_KEYS`).
+        "deployment_regime": regime,
+        "descriptive_gate": args.descriptive_gate,
+        "min_wear_fraction_per_hour": args.min_wear_fraction_per_hour,
+        "min_valid_hours_per_day": args.min_valid_hours_per_day,
+        "min_valid_days_per_window": args.min_valid_days_per_window,
+        "min_populated_profile_bins": args.min_populated_profile_bins,
+    }
+
+    def wanted_config(config: Configuration, **extra) -> dict:
+        """One feature set's ``config.json`` as this run would write it; ``extra`` is its provenance."""
+        return features.store_config(
+            epoch_length_s=args.epoch_length_s,
+            length=config.length,
+            step_size=config.step_size,
+            signal_column=config.signal_column,
+            timezone=args.timezone,
+            **extra,
+            **thresholds,
+            **config.own_settings(),
+        )
+
+    # Settings other than a stored feature set's, before the guard below and before anything is priced or read, a dry
+    # run included: a complete set is then never called complete to someone who asked for another, and an unfinished
+    # one is refused here rather than at the first batch's write (features._sync_config, which compares again).
+    if not args.overwrite:
+        refusals, resettable = [], True
+        for config in configs:
+            stored = features.read_config(root, config.slug, filesystem=filesystem)
+            differences = {} if stored is None else features.resume_differences(stored, wanted_config(config))
+            if differences:
+                refusals.append(features.other_settings_words(
+                    features.config_dir(root, config.slug), differences, names=setting_names()))
+                resettable &= not set(differences) & NO_OPTION_SETS
+        if refusals:
+            return _error("\n".join(refusals) + "\nNothing was computed. "
+                          + ("Give the command the settings the feature set was started with, or pass --overwrite "
+                             "to compute it again with these." if resettable else
+                             "No option sets every one of these: pass --overwrite to compute it again."), 1)
+
     # The OVERWRITE guard, before any read: a run that would be refused must
     # not first spend an hour computing what it cannot write. A dry run is
     # exempt -- it writes nothing, so there is nothing to refuse: it prices the
     # run, and its report says whether each store is complete. Any complete
     # store among several refuses the run: one command either writes every
-    # store it names or none of them.
+    # store it names or none of them. Every named store complete is nothing to
+    # do (exit 3, as every runner); only some complete is a refusal (1), since
+    # the command still names stores to write.
     complete = {c.slug: features.is_feature_store_complete(root, c.slug, filesystem=filesystem)
                 for c in configs}
     done = [slug for slug, is_done in complete.items() if is_done]
@@ -573,7 +749,7 @@ def run(args: argparse.Namespace) -> int:
             + "\n       Pass --overwrite to rebuild, or drop the configuration from the command.",
             file=sys.stderr,
         )
-        return 1
+        return _entry.EXIT_ALREADY_COMPLETE if len(done) == len(configs) else 1
 
     index = canonical.cohort_participants(
         root, "epochs", epoch_length_s=args.epoch_length_s, filesystem=filesystem
@@ -586,7 +762,9 @@ def run(args: argparse.Namespace) -> int:
         from riseup.preprocessing.outcomes import split_files
 
         try:
-            frozen = split_files.read_frozen_split(root, args.split, filesystem=filesystem)
+            frozen = split_files.read_frozen_split(root, args.split, filesystem=filesystem,
+                                                   byte_budget=budget.budget_from_args(args),
+                                                   force_full_read=args.force_full_read)
             parts = split_files.parts_for_store(frozen, everyone)
         except (FileNotFoundError, ValueError) as error:
             return _error(str(error))
@@ -612,16 +790,62 @@ def run(args: argparse.Namespace) -> int:
     if not people:
         print("no participants to sweep", file=sys.stderr)
         return 1
+    # Which build of the canonical tables this sweep reads. Recorded on the
+    # feature store (never compared as a threshold: CONFIG_KEYS is about the
+    # analysis), and checked on a resume: shards computed from two different
+    # builds of the tables must not be blended into one store. A store or a
+    # record from before build records existed is "unknown", never a mismatch.
+    # The id itself is filled in under the run marker, from the reading made there.
+    # The population is the same kind of fact and is checked the same way: a
+    # split re-frozen under the same name may hold other people.
+    store_configs: dict[str, dict] = {}
+    for config in configs:
+        extra = {} if split_record is None else {"population": split_record}
+        store_configs[config.slug] = wanted_config(config, canonical_build_id=None, **extra)
+        stored = None if args.overwrite else features.read_config(root, config.slug, filesystem=filesystem)
+        stored_build = features.build_read(stored or {})
+        # Against the last build's own id, finished or not: a build that never recorded itself
+        # as finished has no complete id, which would let any earlier build's set resume.
+        if canonical.is_other_build(stored_build, last.build_id):
+            print(
+                f"\nerror: {features.config_dir(root, config.slug)} was computed from an earlier build of "
+                f"the canonical tables ({stored_build}), and another build has been started since "
+                f"({last.build_id}). Resuming would mix windows from both builds.\n"
+                "Pass --overwrite to this command to recompute this feature set from the current tables: it "
+                "replaces the features only.",
+                file=sys.stderr,
+            )
+            return 1
+        stored_population = (stored or {}).get("population")
+        if stored_population and split_record and (
+            stored_population.get("assignment_hash") != split_record["assignment_hash"]
+        ):
+            print(
+                f"\nerror: {features.config_dir(root, config.slug)} was swept over split "
+                f"{args.split!r} as it was frozen then (assignment "
+                f"{stored_population.get('assignment_hash')}), and the split now holds assignment "
+                f"{split_record['assignment_hash']}. Resuming would mix two populations.\n"
+                "Pass --overwrite to recompute this feature set over the current split.",
+                file=sys.stderr,
+            )
+            return 1
+
     n_batches = int(plan["shard_idx"].nunique())
     planned = set(int(i) for i in plan["shard_idx"].unique())
-    pending = {
-        c.slug: (
-            set(planned)
-            if args.overwrite
-            else features.pending_feature_shards(root, c.slug, plan, filesystem=filesystem)
-        )
-        for c in configs
-    }
+    # What each feature set still needs. One started with other batches (another
+    # batch size, other participants) is refused here, before anything is priced
+    # or read. A complete one gets this far only on a dry run, and needs nothing.
+    pending: dict[str, set[int]] = {}
+    for config in configs:
+        if args.overwrite:
+            pending[config.slug] = set(planned)
+        elif complete[config.slug]:
+            pending[config.slug] = set()
+        else:
+            try:
+                pending[config.slug] = features.pending_feature_shards(root, config.slug, plan, filesystem=filesystem)
+            except ValueError as error:
+                return _error(str(error), 1)
     to_sweep = set().union(*pending.values())
     # `--shards` restricts what THIS run sweeps, never what the store is: the plan
     # stays whole, so `finalize_feature_store` blesses a store only once every
@@ -637,7 +861,7 @@ def run(args: argparse.Namespace) -> int:
                           + f"; it holds {min(planned)}-{max(planned)}")
         to_sweep &= set(chunk)
         print(f"shards           : {len(to_sweep):,} pending of the {len(chunk):,} named by "
-              f"--shards {args.shards}; the store is complete once every planned shard is written")
+              f"--shards {args.shards}; the feature set is complete once every planned shard is written")
 
     # State the byte volume before moving any of it. One read
     # of each shard serves every configuration, so the volume is the union of
@@ -662,9 +886,9 @@ def run(args: argparse.Namespace) -> int:
             to_read = None
         n_shards_total = int(index["shard_idx"].nunique())
         print(f"participants     : {counted(len(people))} of "
-              f"{counted(len(everyone))} in the store")
+              f"{counted(len(everyone))} in the tables")
         print(f"batches          : {n_batches:,}, one per shard holding the population "
-              f"({len(to_sweep):,} to sweep, of {n_shards_total:,} shards in the store)")
+              f"({len(to_sweep):,} to sweep, of {n_shards_total:,} shards in the tables)")
         print(
             "epochs to read   : "
             + ("could not be priced (no readable footers)" if to_read is None
@@ -684,7 +908,7 @@ def run(args: argparse.Namespace) -> int:
         pending_people = int(plan["shard_idx"].isin(to_sweep).sum())
         share = pending_people / max(len(everyone), 1)
         to_read = None if epochs_bytes is None else int(epochs_bytes * share)
-        print(f"participants     : {counted(len(people))} of {counted(len(everyone))} in the store")
+        print(f"participants     : {counted(len(people))} of {counted(len(everyone))} in the tables")
         print(f"batches          : {n_batches:,} of {args.batch_size or DEFAULT_BATCH_SIZE} "
               f"({len(to_sweep):,} pending)")
         print(
@@ -700,75 +924,12 @@ def run(args: argparse.Namespace) -> int:
         to_read,
         force=args.force_full_read,
         budget=budget.budget_from_args(args),
-        hint=_chunk_hint(to_sweep, to_read, budget.budget_from_args(args)),
+        hint=_chunk_hint(to_sweep, planned, to_read, budget.budget_from_args(args), overwrite=args.overwrite),
         root=root,
     )
     if refused:
         print(f"\n{refused}", file=sys.stderr)
         return 2
-
-    thresholds = {
-        "max_gap_days": args.max_gap_days,
-        "respect_sessions": respect_sessions,
-        # Rides in `thresholds` because it is spread into BOTH
-        # `extract_classical_features` (where it guards the segmentation) and
-        # `store_config` (where it is provenance). It is deliberately NOT in
-        # `features.CONFIG_KEYS`, so it is recorded on the store and never
-        # compared: it describes the dataset, not the analysis, and must not
-        # partition the store the way `max_gap_days` does.
-        "deployment_regime": regime,
-        "descriptive_gate": args.descriptive_gate,
-        "min_wear_fraction_per_hour": args.min_wear_fraction_per_hour,
-        "min_valid_hours_per_day": args.min_valid_hours_per_day,
-        "min_valid_days_per_window": args.min_valid_days_per_window,
-        "min_populated_profile_bins": args.min_populated_profile_bins,
-    }
-    # Which build of the canonical tables this sweep reads. Recorded on the
-    # feature store (never compared as a threshold: CONFIG_KEYS is about the
-    # analysis), and checked on a resume: shards computed from two different
-    # builds of the tables must not be blended into one store. A store or a
-    # record from before build records existed is "unknown", never a mismatch.
-    # The population is the same kind of fact and is checked the same way: a
-    # split re-frozen under the same name may hold other people.
-    build_id = canonical.complete_build_id(root, filesystem=filesystem)
-    store_configs: dict[str, dict] = {}
-    for config in configs:
-        extra = {} if split_record is None else {"population": split_record}
-        store_configs[config.slug] = features.store_config(
-            epoch_length_s=args.epoch_length_s,
-            length=config.length,
-            step_size=config.step_size,
-            signal_column=config.signal_column,
-            timezone=args.timezone,
-            canonical_build_id=build_id,
-            **thresholds,
-            **config.own_settings(),
-            **extra,
-        )
-        stored = None if args.overwrite else features.read_config(root, config.slug, filesystem=filesystem)
-        stored_build = (stored or {}).get("canonical_build_id")
-        if canonical.is_other_build(stored_build, build_id):
-            print(
-                f"\nerror: {features.config_dir(root, config.slug)} was computed from an earlier build of "
-                f"the canonical tables ({stored_build}), and the tables have since been rebuilt "
-                f"({build_id}). Resuming would mix windows from both builds.\n"
-                "Pass --overwrite to recompute this feature store from the current tables.",
-                file=sys.stderr,
-            )
-            return 1
-        stored_population = (stored or {}).get("population")
-        if stored_population and split_record and (
-            stored_population.get("assignment_hash") != split_record["assignment_hash"]
-        ):
-            print(
-                f"\nerror: {features.config_dir(root, config.slug)} was swept over split "
-                f"{args.split!r} as it was frozen then (assignment "
-                f"{stored_population.get('assignment_hash')}), and the split now holds assignment "
-                f"{split_record['assignment_hash']}. Resuming would mix two populations.\n"
-                "Pass --overwrite to recompute this feature store over the current split.",
-                file=sys.stderr,
-            )
-            return 1
 
     if args.dry_run:
         print("\n--dry-run: nothing read, nothing written.")
@@ -779,9 +940,25 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     # From here the run changes the store, so it holds the dataset's run marker:
-    # a second run on this dataset is refused until this one ends
-    # (io/run_marker; exit code 4).
-    with run_marker.hold(root, command=_entry.command_line('windowing'), filesystem=filesystem):
+    # a second run on this dataset is refused until this one ends, and so is
+    # this one while a model run reads a feature set it writes (io/run_marker;
+    # exit code 4).
+    with run_marker.hold(root, command=_entry.command_line('windowing'), filesystem=filesystem,
+                         writes=run_marker.parts(features=[config.slug for config in configs])):
+        # The tables' build again, now that no other run can be writing them: one may
+        # have run since the first reading, and what is recorded is what is read here.
+        now = canonical.last_build(root, marker_held=True, filesystem=filesystem)
+        if canonical.epochs_await_build(root, now, epoch_length_s=args.epoch_length_s, filesystem=filesystem):
+            code, message = _unfinished_build_refusal(now, root, args.epoch_length_s, filesystem)
+            print(f"\nerror: {message}", file=sys.stderr)
+            return code
+        if now.build_id != last.build_id:
+            return _error(_rebuilt_while_planning(last, now), 1)
+        for store_config in store_configs.values():
+            store_config["canonical_build_id"] = now.build_id if now.state == canonical.BUILD_FINISHED else None
+            if now.unfinished and now.build_id:
+                store_config[features.UNFINISHED_BUILD_KEY] = now.build_id
+
         if args.overwrite:
             # A rebuild is a run under new rules, so nothing written under the old
             # ones may survive it -- in particular a shard from a batch that FAILS
@@ -875,10 +1052,10 @@ def run(args: argparse.Namespace) -> int:
             print(f"\nwrote            : {features.config_dir(root, slug)}")
             print(f"windows          : {n_windows[slug]:,} ({n_pass[slug]:,} passing QC)")
             print(
-                f"store complete   : {blessed[slug]}"
+                f"complete         : {blessed[slug]}"
                 + (
                     f"  ({len(failures[slug])} participant(s) failed; their batches were not "
-                    "written and the store is left pending)"
+                    "written and the feature set is left pending)"
                     if failures[slug]
                     else ""
                 )
@@ -901,22 +1078,45 @@ def run(args: argparse.Namespace) -> int:
         return 1 if n_failed else 0
 
 
-def _chunk_hint(to_sweep: set[int], to_read: int | None, byte_budget: int | None) -> str:
-    """The smaller read to suggest when a run is over budget: the same sweep in chunks.
+def _shards_text(shards: list[int], planned: set[int]) -> str:
+    """``shards``, in order, as ``--shards`` takes them: ``0-3``, or ``0-1,4``.
 
-    A chunk is a contiguous run of the pending shards sized so its share of the
-    priced read fits the budget (shards are near-equal in size). Only a smoke
-    run (``--limit``) is suggested when nothing better can be said.
+    A range runs on over a batch that is already written, which the command leaves out, and never over a number the
+    plan does not hold, which it refuses.
     """
-    smoke = "uv run python -m riseup.run.windowing ... --limit 300"
-    if not to_sweep or not to_read or not byte_budget:
-        return smoke
+    spans = [[shards[0], shards[0]]]
+    for shard in shards[1:]:
+        if all(between in planned for between in range(spans[-1][1] + 1, shard)):
+            spans[-1][1] = shard
+        else:
+            spans.append([shard, shard])
+    return LIST_SEPARATOR.join(str(first) if first == last else f"{first}-{last}" for first, last in spans)
+
+
+def _chunk_hint(
+    to_sweep: set[int], planned: set[int], to_read: int | None, byte_budget: int | None, *, overwrite: bool
+) -> str:
+    """The smaller read to suggest when a run is over budget: the same work in parts, as commands this one accepts.
+
+    A part is a run of the pending shards sized so its share of the priced read
+    fits the budget (shards are near-equal in size). Empty, for no suggestion,
+    where there is no such command: the read could not be priced, one shard
+    alone is over the budget, or the run has ``--overwrite``, which is refused
+    with ``--shards``. ``--limit`` is not suggested in its place: it answers
+    another question, and leaves a feature set of those participants alone.
+    """
+    if overwrite or not to_sweep or not to_read or not byte_budget:
+        return ""
     shards = sorted(to_sweep)
-    per_chunk = max(1, int(len(shards) * byte_budget * 0.9 // to_read))
-    chunks = [shards[i:i + per_chunk] for i in range(0, len(shards), per_chunk)]
-    spans = ", ".join(f"{c[0]}-{c[-1]}" for c in chunks[:4]) + (", ..." if len(chunks) > 4 else "")
-    return (f"uv run python -m riseup.run.windowing ... --shards {chunks[0][0]}-{chunks[0][-1]}"
-            f"   (the same sweep in {len(chunks)} chunks: {spans})")
+    per_part = int(len(shards) * byte_budget * 0.9 // to_read)
+    if per_part < 1:
+        return ""
+    parts = [_shards_text(shards[i:i + per_part], planned) for i in range(0, len(shards), per_part)]
+    if len(parts) < 2:
+        return ""
+    listed = ", then ".join(parts[:4]) + (", ..." if len(parts) > 4 else "")
+    return (f"python -m riseup.run.windowing ... --shards {parts[0]}\n"
+            f"           (the same command in {len(parts)} parts, --shards {listed})")
 
 
 def _ceilings(text: str) -> float | None | str:
@@ -966,163 +1166,163 @@ def build_parser() -> argparse.ArgumentParser:
     # there would invite one that cannot change a value. This script runs on any
     # store, so it can assume none of that and must ask.
     #
-    # The store is safe either way: `io/features.py` compares CONFIG_KEYS on
-    # every write and refuses a run that disagrees, so the two routes cannot
-    # blend into one directory.
+    # The store is safe either way: `io/features.py` compares the settings of
+    # every run that adds to a feature set (`resume_differences`) and refuses one
+    # that disagrees, so the two routes cannot blend into one directory.
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=_entry.help_description(__doc__, "windowing"), formatter_class=_entry.CommandHelpFormatter
     )
     parser.add_argument(
         "--data-root", required=True, type=_entry.dataset_root,
-        help="Local dataset root or gs:// URI.",
+        help="The dataset folder: a local path or a gs:// address.",
+    )
+    # The epoch length, the window's length and its step have defaults, unlike the required flags below, because each
+    # NAMES ITS OWN FEATURE SET: it is in the path (E3600_L7_S1_steps), so a defaulted one writes a correctly labelled
+    # directory, while a defaulted descriptive_gate would change values inside a row that looks the same.
+    # --signal-column is in the path too but stays required, because guessing which column to sweep can pick a
+    # different modality, not merely a different window: it would put one cohort's features in another's directory.
+    # The epoch length's default is a consumer device's hourly export.
+    parser.add_argument(
+        "--epoch-length-s", type=int, default=3600, metavar="S",
+        help="Which epochs table to read, by its epoch length in seconds. It is part of the feature set's name.",
     )
     parser.add_argument(
-        "--epoch-length-s", type=int, default=3600,
-        help="Epoch resolution to sweep. Default 3600 (an hourly vendor export's resolution). "
-             "Defaulted for the same reason as --window-length: it is in the path "
-             "slug (E3600_L7_S1_steps), so a defaulted resolution writes a "
-             "correctly labelled directory rather than a mislabelled one.",
-    )
-    parser.add_argument(
-        "--signal-column", required=True,
-        help="Epoch column to sweep, e.g. 'steps', 'hr_avg', 'enmo', or a comma list "
-             "('steps,hr_avg'): every signal is swept at every window, each into its own "
-             "store, from one read of each shard. Required and "
-             "undefaulted: it is part of the store's identity, and guessing it would "
-             "put one cohort's features in another's directory.",
+        "--signal-column", required=True, metavar="COLUMN",
+        help="The epochs column to summarise, such as steps, hr_avg or enmo, or a comma list of several "
+             "(steps,hr_avg), each written to its own feature set.",
     )
     parser.add_argument("--window-length", type=_day_list, default=7, metavar="DAYS",
-                        help="Window length in whole days. Default 7. 1 is legal. "
-                             "Defaulted, unlike the four required flags below, because "
-                             "it NAMES ITS OWN STORE: it is in the path slug "
-                             "(E3600_L7_S1_steps), so a defaulted length writes a "
-                             "correctly labelled directory, while a defaulted "
-                             "descriptive_gate would change values inside a row that "
-                             "looks the same. --signal-column is in the slug too but "
-                             "stays required, because guessing which column to sweep "
-                             "can pick a different modality, not merely a different "
-                             "window. A comma list ('1,7,14') writes one store per "
-                             "length.")
+                        help="The window's length in whole days, from 1 to 28, or a comma list (7,28), one feature "
+                             "set for each.")
     parser.add_argument("--window-step-size", type=_day_list, default=1, metavar="DAYS",
-                        help="Window stride in whole days. Default 1. Defaulted for "
-                             "the same reason as --window-length: it is in the slug. "
-                             "One step for every length, or a comma list paired with "
-                             "--window-length in order ('1,7,14' with '1,7,14').")
+                        help="How many days apart windows start, from 1 to the window's length: one step for every "
+                             "length, or a comma list paired with --window-length in order.")
+    # Required, no default: which gap a window may bridge is a scientific choice of the cohort's. A Fitbit user who
+    # skips a charging day wants 1; an episodic study's months-long holes between deployments want 0.
     parser.add_argument(
-        "--max-gap-days", type=int, required=True,
-        help="REQUIRED, no default. The longest run of missing days a window may "
-             "bridge; a window that would span a wider hole is not emitted at all. "
-             "Cohort-specific and scientific -- a Fitbit user who skips a charging "
-             "day wants 1, an episodic study's months-long holes between deployments "
-             "want 0 -- so it is required. Choose it "
-             "from the gaps between the cohort's recorded days.",
+        "--max-gap-days", type=int, required=True, metavar="DAYS",
+        help="The longest run of missing days a window may bridge: a window that would span a wider gap is not "
+             "made. Choose it from the gaps between your participants' recorded days: 1 lets a skipped charging "
+             "day pass, and 0 suits separate sessions months apart.",
     )
+    # 'worn' is wear_flag.fillna(False), under which a participant whose tracker has no heart-rate sensor contributes
+    # rows of NaN; 'observed' is value presence AND not positively non-worn, so that they contribute an honest 24-hour
+    # mean while a measured non-wear epoch is still excluded.
     parser.add_argument(
         "--descriptive-gate", required=True, choices=list(DESCRIPTIVE_GATES),
-        help="REQUIRED, no default. Which epochs enter mean/sd/cv. 'worn' uses "
-             "wear_flag.fillna(False), under which "
-             "participants whose tracker has no HR sensor "
-             "contribute rows of NaN. 'observed' uses value presence AND "
-             "not-positively-non-worn, so they contribute an honest 24-hour mean "
-             "while a measured non-wear epoch is still excluded. Circadian features "
-             "are unaffected either way.",
+        help="Which epochs enter the mean, the standard deviation and the coefficient of variation. worn: only "
+             "epochs known to be worn. observed: every epoch holding a value that is not known to be non-wear, "
+             "so a participant whose device never says when it is worn still gets values. The circadian features "
+             "do not change.",
     )
+    # 'flag_or_signal' counts more determined hours from a step-counting tracker, EXCEPT for a participant with no
+    # determined wear_flag at all, where it would reconstruct the waking day and discard the night. It is ONLY
+    # MEANINGFUL FOR A COUNT-LIKE SIGNAL: '>0' reads as 'the wrist moved', which is true of steps and false of enmo
+    # (non-zero on a desk), so on a raw-accelerometer channel it would flip measured non-wear to worn. It does not
+    # touch the canonical daily table, which is pinned to 'flag'.
     parser.add_argument(
         "--hourly-wear-rule", required=True,
         metavar="{" + ",".join(HOURLY_WEAR_RULES) + "}",
-        help="REQUIRED, no default. One rule for every signal, or one per signal "
-             "('steps=flag_or_signal,hr_avg=flag'). How an hour's wear is derived on the circadian "
-             "route. 'flag' uses wear_flag as given. 'flag_or_signal' also counts an "
-             "hour with a positive signal reading (more determined hours from a "
-             "step-counting tracker), EXCEPT for a participant with no determined "
-             "wear_flag at all, where it would reconstruct the waking day and "
-             "discard the night. ONLY MEANINGFUL FOR A COUNT-LIKE SIGNAL: '>0' reads "
-             "as 'the wrist moved', which is true of steps and false of enmo (non-zero "
-             "on a desk), so on a raw-accelerometer channel it would flip measured "
-             f"non-wear to worn -- REFUSED unless --signal-column is one of "
-             f"{list(COUNT_LIKE_SIGNALS)}. Does not touch the canonical daily "
-             "table, which is pinned to 'flag'.",
+        help="How an hour's wear is judged for the circadian features. flag: the wear flag as given. "
+             "flag_or_signal: an epoch with a positive reading counts as worn too, except for a participant whose "
+             f"wear is never known; allowed only on {', '.join(COUNT_LIKE_SIGNALS)}. One rule for every signal, or "
+             "one for each (steps=flag_or_signal,hr_avg=flag).",
     )
+    # One hour with an impossible count moves a 168-hour mean many-fold across 7 windows, and qc_pass cannot flag it,
+    # because qc_pass measures coverage and never values.
     parser.add_argument(
         "--max-signal-value", required=True, metavar="VALUE", type=_ceilings,
-        help="REQUIRED, no default. One for every signal, or one per signal "
-             "('steps=20000,hr_avg=none'). Ceiling above which a --signal-column value is "
-             "nulled as a FAILED measurement, or the literal 'none' for no bound. "
-             "For hourly steps choose a ceiling above what anyone can walk in an "
-             "hour; for an accelerometer's enmo use none. One such hour "
-             "moves a 168-hour mean many-fold across 7 windows and qc_pass cannot "
-             "flag it, because qc_pass measures coverage and never values.",
+        help="A ceiling above which a value is set to missing as a failed measurement, or none for no ceiling. For "
+             "hourly steps, a number above what anyone can walk in an hour: one such hour can multiply a week's "
+             "mean, and the quality checks look at coverage, not at values. For enmo, none. One for every signal, "
+             "or one for each (steps=20000,hr_avg=none).",
     )
     parser.add_argument(
         "--no-respect-sessions", action="store_true",
-        help="Let a coverage block span a session boundary. Off by default: two "
-             "abutting deployments are still two deployments.",
+        help="Let a window run from one session into the next. Off by default: two sessions back to back are "
+             "still two sessions.",
     )
     parser.add_argument(
-        "--timezone", default=None,
-        help="IANA zone of the recordings, e.g. 'Europe/London'. Enables the DST "
-             "criterion. Default None means the check is NOT RUN, which is not the "
-             "same as a window known clean.",
+        "--timezone", default=None, metavar="ZONE",
+        help="The recordings' time zone, such as Europe/London. With it, a window holding a change of the clocks to "
+             "or from daylight saving time fails the quality checks and keeps its values. Without it the check is "
+             "not run, which does not mean that no window holds one.",
     )
     parser.add_argument(
-        "--batch-size", type=int, default=None,
-        help="Participants per batch, and per shard. Align with the store's own "
-             f"persons_per_shard to make each batch one shard read. Default {DEFAULT_BATCH_SIZE}. "
-             "Refused with --split, which plans one batch per shard of the store.",
+        "--batch-size", type=int, default=None, metavar="N",
+        help="How many participants each batch holds, and so each part of the feature set "
+             f"(default: {DEFAULT_BATCH_SIZE}). Fastest when it equals the number of participants in each file of "
+             "the epochs table. A run that continues a feature set must keep the value it was started with. "
+             "Refused with --split, which makes one batch for each file of the epochs table.",
     )
     parser.add_argument(
         "--split", default=None, metavar="NAME",
-        help="Sweep one set of the frozen split splits/NAME.parquet (e.g. my_split), with "
-             "--split-set. The population is in each store's path "
-             "(features/E3600_L7_S7_steps__my_split-pretrain_held_out/), so a whole-cohort store sits "
-             "beside it. The read is priced by the shards the set touches.",
+        help="With --split-set, compute only one set of the frozen split splits/NAME.parquet. The split and the "
+             "set are in the feature set's name, so it sits beside one of the whole dataset.",
     )
     parser.add_argument(
         "--split-set", default=None, metavar="SET",
-        help="Which pre-training set of --split to sweep: pretrain_fit, pretrain_select or pretrain_held_out "
-             "(the people held out from pre-training, whom the analyses use).",
+        help="Which set of --split to compute: pretrain_fit, pretrain_select or pretrain_held_out (the people held "
+             "out from pre-training, whom the analyses use).",
     )
-    parser.add_argument("--limit", type=int, default=None,
-                        help="Sweep only the first N participants (a smoke run).")
-    parser.add_argument("--shards", default=None, type=budget.shards_argument,
-                        help="Sweep only these shards of the plan, e.g. '0-79' or '0-9,20': a "
-                             "cohort-scale sweep in chunks, each under the byte budget. The store "
-                             "is complete once every planned shard is written, by whichever run. "
-                             "Refused with --overwrite, which would delete the other chunks.")
+    parser.add_argument("--limit", type=int, default=None, metavar="N",
+                        help="Compute only the first N participants, to try the command out. The feature set is "
+                             "then complete with those participants alone: try it on a copy of the folder.")
+    parser.add_argument("--shards", default=None, type=budget.shards_argument, metavar="RANGE",
+                        help="Compute only these batches, by number: 0-79, or 0-9,20. A large dataset can so be "
+                             "computed in parts, each within the read limit; the feature set is complete once every "
+                             "batch is written, by whichever run. Refused with --overwrite, which would delete the "
+                             "other parts.")
     parser.add_argument("--overwrite", action="store_true",
-                        help="Rebuild a complete store. Without it, a complete store is "
-                             "refused and a partial one is resumed.")
+                        help="Delete the feature sets the command names and compute them again. Without it, an "
+                             "unfinished set is resumed and a complete one is refused (exit 3 when every set named "
+                             "is complete, 1 when only some are).")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Plan and price the run; read and write nothing.")
+                        help="Print the plan and how much it would read, and stop.")
     budget.add_budget_arguments(parser)
-    _entry.add_retired_flags(parser, "--allow-small-cohort")
 
-    qc = parser.add_argument_group("QC thresholds (see windowing/classical.py)")
-    qc.add_argument("--min-wear-fraction-per-hour", type=float,
-                    default=DEFAULT_MIN_WEAR_FRACTION_PER_HOUR)
-    qc.add_argument("--min-valid-hours-per-day", type=int,
-                    default=DEFAULT_MIN_VALID_HOURS_PER_DAY)
-    qc.add_argument("--min-valid-days-per-window", type=int,
+    qc = parser.add_argument_group("the circadian features and their quality checks")
+    qc.add_argument("--min-wear-fraction-per-hour", type=float, metavar="F",
+                    default=DEFAULT_MIN_WEAR_FRACTION_PER_HOUR,
+                    help="The share of an hour's epochs whose wear is known that must be worn for the hour to "
+                         "count towards the circadian features. From 0 to 1.")
+    qc.add_argument("--min-valid-hours-per-day", type=_entry.min_valid_hours_per_day, metavar="H",
+                    default=DEFAULT_MIN_VALID_HOURS_PER_DAY,
+                    help="Hours of wear time a day needs to count towards a window's valid days. A "
+                         "whole number from 1 to 24: at 0 a day with no wear would count as valid.")
+    qc.add_argument("--min-valid-days-per-window", type=int, metavar="D",
                     default=DEFAULT_MIN_VALID_DAYS_PER_WINDOW,
-                    help="Values below 5 are rejected by sweep_windows.")
-    qc.add_argument("--min-populated-profile-bins", type=int,
-                    default=DEFAULT_MIN_POPULATED_PROFILE_BINS)
+                    help="The valid days a window needs for its circadian features: 5 or more.")
+    qc.add_argument("--min-populated-profile-bins", type=int, metavar="N",
+                    default=DEFAULT_MIN_POPULATED_PROFILE_BINS,
+                    help="How many of the 24 hours of the window's average day must hold a value: from 1 to 24.")
+    # The transform is a unit assumption and this command reads any device's tables: 'log_mg_plus_1' is GGIR's rule
+    # for enmo in g. On synthetic hourly step counts the ENMO rule moved the acrophase by over an hour in a fifth of
+    # windows against raw, so the choice is not cosmetic.
     qc.add_argument(
         "--cosinor-transform", required=True, metavar="{" + ",".join(TRANSFORMS) + "}",
-        help="REQUIRED, no default. One transform for "
-             "every signal, or one per signal ('steps=log1p,hr_avg=raw'). The cosinor input "
-             "transform is a unit assumption and this runner is cross-cohort: "
-             "'log_mg_plus_1' is GGIR's rule for enmo in g and is refused on any other "
-             "column; a count such as steps takes 'log1p' (log(x+1), no unit conversion) "
-             "or 'raw'. On synthetic hourly step counts the ENMO rule moved the acrophase by over "
-             "an hour in a fifth of windows against raw, so the choice is not cosmetic.",
+        help="The transform applied to the signal before the cosinor fit, and only there. log_mg_plus_1: the "
+             "logarithm of enmo in milligravities plus 1, as GGIR does; allowed only on enmo. log1p: the logarithm "
+             "of the value plus 1; allowed only on steps. raw: none, on any column. One for every signal, or one "
+             "for each (steps=log1p,hr_avg=raw).",
     )
     return parser
 
 
 def get_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse ``argv`` into the runner's arguments."""
-    return build_parser().parse_args(argv)
+    """Parse ``argv`` into the runner's arguments.
+
+    A ``--min-wear-fraction-per-hour`` outside 0 to 1 is refused here, as bad arguments (exit 2), by the sweep's own
+    rule (``tables.epochs.check_min_valid_fraction``) and as the raw-sensor builds refuse theirs.
+    """
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        epoch_table.check_min_valid_fraction(args.min_wear_fraction_per_hour, name="min_wear_fraction_per_hour")
+    except ValueError as error:
+        parser.error(_entry.option_refusal("--min-wear-fraction-per-hour", error, name="min_wear_fraction_per_hour",
+                                           value=args.min_wear_fraction_per_hour))
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

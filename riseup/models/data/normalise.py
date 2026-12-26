@@ -27,7 +27,11 @@ stored file is **refused**, never silently served statistics fitted for
 something else -- the same rule as ``io/features``' ``config.json``. So is a
 file fitted on another build of the canonical tables, when both builds are known
 (:func:`fitted_on_another_build`), as ``riseup.run.windowing`` refuses to
-resume a feature store over a rebuilt one. The
+resume a feature store over a rebuilt one. A build that never recorded itself as
+finished counts as a build: statistics fitted on one record its id under a key of
+their own (``io.features.UNFINISHED_BUILD_KEY``, beside a ``null``
+``canonical_build_id``), and every record is compared with the root's last
+recorded build, finished or not. The
 fitted :class:`ChannelTransform` also travels inside every checkpoint, because
 weights without their input transform cannot be run on another cohort.
 
@@ -57,7 +61,8 @@ import typing as t
 import numpy as np
 from tqdm.auto import tqdm
 
-from riseup.preprocessing.io import budget, canonical, paths
+from riseup.models.io import runs
+from riseup.preprocessing.io import budget, canonical, features, paths
 from riseup.preprocessing.windowing.features.circadian import cosinor
 
 if t.TYPE_CHECKING:  # torch stays out of the import graph of the fitting pass
@@ -72,7 +77,9 @@ NORMALISATION_DIRNAME: str = paths.NORMALISATION_DIRNAME
 #: them and not compared. ``canonical_build_id`` is recorded beside them too and
 #: compared apart (:func:`fitted_on_another_build`), because an unknown build is
 #: not a different build: equality alone would refuse a record from before build
-#: records existed.
+#: records existed. So is ``unfinished_build_id`` (``io.features.UNFINISHED_BUILD_KEY``),
+#: written only for statistics fitted on a build that never recorded itself as
+#: finished, so a record fitted on a finished build holds what it held before.
 NORM_KEYS: tuple[str, ...] = ("epoch_length_s", "channels", "transforms", "split", "shards")
 
 #: Channel -> transform applied before the z-score, for channels the caller
@@ -347,16 +354,20 @@ def read_record(root: paths.StorePath, slug: str, *, filesystem=None) -> dict | 
 
 
 def fitted_on_another_build(record: t.Mapping[str, t.Any] | None, build_id: str | None) -> bool:
-    """Whether ``record``'s statistics were fitted on another build of the canonical tables.
+    """Whether ``record``'s statistics were fitted on another build of the canonical tables than ``build_id``.
 
-    True only when both builds are known and differ. ``None`` on either side is
-    *unknown*, never *out of date* (``io/canonical.is_other_build``): a
-    record fitted before build records existed, or a store without one, is
-    reused. A known mismatch is refused because a rebuild can change the values
-    the statistics describe (a wear rule, an adapter fix), and the run that
-    reused them would record the new build beside the old build's statistics.
+    ``build_id`` is the root's last recorded build, finished or not
+    (``runs.BuildRead.current``); the record's build is read the same way
+    (``io.features.build_read``: its ``canonical_build_id``, or the id of the
+    unfinished build it was fitted on). True only when both builds are known and
+    differ. ``None`` on either side is *unknown*, never *out of date*
+    (``io/canonical.is_other_build``): a record fitted before build records
+    existed, or a store without one, is reused. A known mismatch is refused
+    because a rebuild can change the values the statistics describe (a wear
+    rule, an adapter fix), and the run that reused them would record the new
+    build beside the old build's statistics.
     """
-    return canonical.is_other_build((record or {}).get("canonical_build_id"), build_id)
+    return canonical.is_other_build(features.build_read(record or {}), build_id)
 
 
 def load_or_fit(
@@ -410,9 +421,9 @@ def load_or_fit(
         "shards": [int(s) for s in shards],
     }
 
-    # None is "unknown", never "out of date" (io/canonical.complete_build_id).
-    build_id = canonical.complete_build_id(root, filesystem=filesystem)
-    stored = _stored_record(root, slug, requested, keys=NORM_KEYS, build_id=build_id,
+    # None is "unknown", never "out of date" (runs.read_build).
+    build = runs.read_build(root, filesystem=filesystem)
+    stored = _stored_record(root, slug, requested, keys=NORM_KEYS, build=build,
                             filesystem=filesystem, overwrite=overwrite)
     if stored is not None:
         return ChannelTransform.from_state_dict(stored["statistics"]), stored, False
@@ -429,7 +440,7 @@ def load_or_fit(
         require_complete=require_complete,
         progress=progress,
     )
-    record = _write_record(root, slug, requested, transform, counts, build_id=build_id, filesystem=filesystem)
+    record = _write_record(root, slug, requested, transform, counts, build=build, filesystem=filesystem)
     return transform, record, True
 
 
@@ -439,14 +450,15 @@ def _stored_record(
     requested: t.Mapping[str, t.Any],
     *,
     keys: t.Sequence[str],
-    build_id: str | None,
+    build: runs.BuildRead,
     filesystem,
     overwrite: bool,
 ) -> dict | None:
     """The stored record when it may be served for ``requested``; ``None`` when there is none (or ``overwrite``).
 
     The one refusal both fits share: a record disagreeing on any of ``keys``, or
-    fitted on another build of the canonical tables, is refused rather than served.
+    fitted on another build of the canonical tables than ``build``'s current one
+    (finished or not), is refused rather than served.
     """
     stored = None if overwrite else read_record(root, slug, filesystem=filesystem)
     if stored is None:
@@ -463,12 +475,11 @@ def _stored_record(
             "transform or shard sample must not be served under another. Re-run with "
             "overwrite to refit."
         )
-    if fitted_on_another_build(stored, build_id):
+    if fitted_on_another_build(stored, build.current):
         raise ValueError(
             f"the normalisation at {normalisation_path(root, slug)} was fitted on build "
-            f"{stored['canonical_build_id']} of the canonical tables, and the tables have "
-            f"since been rebuilt ({build_id}). Statistics of one build must not standardise "
-            "another. Re-run with overwrite to refit."
+            f"{features.build_read(stored)} of the canonical tables, and {build.since()}. "
+            "Statistics of one build must not standardise another. Re-run with overwrite to refit."
         )
     return stored
 
@@ -480,14 +491,16 @@ def _write_record(
     transform: "ChannelTransform | RobustTransform",
     counts: t.Mapping[str, t.Any],
     *,
-    build_id: str | None,
+    build: runs.BuildRead,
     filesystem,
 ) -> dict:
     record = {
         **requested,
         "statistics": transform.state_dict(),
         **counts,
-        "canonical_build_id": build_id,
+        "canonical_build_id": build.canonical_build_id,
+        # Only for a build that never recorded itself as finished: a record on any other holds what it held before.
+        **build.unfinished(),
         "fitted_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     }
     path = normalisation_path(root, slug)
@@ -818,8 +831,8 @@ def load_or_fit_robust(
         "split": dict(split),
         "shards": [int(s) for s in shards],
     }
-    build_id = canonical.complete_build_id(root, filesystem=filesystem)
-    stored = _stored_record(root, slug, requested, keys=ROBUST_NORM_KEYS, build_id=build_id,
+    build = runs.read_build(root, filesystem=filesystem)
+    stored = _stored_record(root, slug, requested, keys=ROBUST_NORM_KEYS, build=build,
                             filesystem=filesystem, overwrite=overwrite)
     if stored is not None:
         return RobustTransform.from_state_dict(stored["statistics"]), stored, False
@@ -828,7 +841,7 @@ def load_or_fit_robust(
         train_ids=train_ids, shard_index=shard_index, shards=shards, filesystem=filesystem,
         require_complete=require_complete, progress=progress,
     )
-    record = _write_record(root, slug, requested, transform, counts, build_id=build_id, filesystem=filesystem)
+    record = _write_record(root, slug, requested, transform, counts, build=build, filesystem=filesystem)
     return transform, record, True
 
 

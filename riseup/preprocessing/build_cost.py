@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from riseup.preprocessing.build_settings import recorded_setting
 from riseup.preprocessing.io import paths
 
 #: The components a build's cost is split into.
@@ -56,8 +57,9 @@ UNITS: dict[str, dict[str, str]] = {
 def recording_sizes(root: paths.StorePath, pathway: str) -> pd.DataFrame:
     """Every recording the pathway would build from, with each component's size in its unit.
 
-    One row per recording: ``participant_id`` (``None`` where the layout does
-    not say), ``recording``, ``duration_h`` where the listing knows it
+    One row per recording: ``participant_id`` (``None`` where the root does
+    not say: an E4 vendor export's recording no participants row names),
+    ``recording``, ``duration_h`` where the listing knows it
     (EmbracePlus's index; ``NaN`` elsewhere), then one column per component of
     :data:`UNITS` [pathway]. Reads listings, file sizes and, for EmbracePlus,
     the segment index; never a signal.
@@ -87,16 +89,34 @@ def _e4_sizes(root: Path) -> pd.DataFrame:
     from riseup.preprocessing.datasets.e4 import fetch
 
     generic = fetch.detect_layout(root) == fetch.LAYOUT_GENERIC
+    owners = {} if generic else _e4_vendor_owners(root)
     stream_of = {COMPONENT_MOVEMENT: "ACC", COMPONENT_EDA: "EDA", COMPONENT_PULSE: "BVP",
                  COMPONENT_PULSE_QUALITY: "BVP"}
     rows = []
     for label, folder in sorted(fetch.list_recordings(root).items()):
         files = fetch.stream_files(folder)
-        row = {"participant_id": label.split("/")[0] if generic else None, "recording": label}
+        row = {"participant_id": label.split("/")[0] if generic else owners.get(label), "recording": label}
         for component, stream in stream_of.items():
             row[component] = _mb(sum((folder / name).stat().st_size for name in files.get(stream, ())))
         rows.append(row)
     return pd.DataFrame(rows, columns=["participant_id", "recording", "duration_h", *COMPONENTS])
+
+
+def _e4_vendor_owners(root: Path) -> dict[str, str]:
+    """Each recording's participant on an E4 vendor export, whose folders are export codes carrying no identity.
+
+    The runner's own map (``fetch.read_session_index``: the participants file's row naming the recording's
+    ``session_id``), so a participant is sized over the recordings the build reads for it. A recording no row names
+    is absent here: the runner does not process it. A participants file that cannot be read gives an empty map, and
+    each recording is then sized on its own; the runner's input gate refuses such a root before any build.
+    """
+    from riseup.preprocessing.datasets.e4 import fetch
+
+    try:
+        index = fetch.read_session_index(root, layout_name=fetch.LAYOUT_VENDOR)
+    except (OSError, ValueError, KeyError):  # KeyError: zoneinfo's, for a zone the system does not know
+        return {}
+    return {str(label): str(participant) for label, participant in index["participant_id"].dropna().items()}
 
 
 def _axivity_sizes(root: Path) -> pd.DataFrame:
@@ -150,9 +170,9 @@ def within_gate(sizes: pd.DataFrame, min_session_hours: float | None) -> pd.Data
 
 def chosen_sizes(sizes: pd.DataFrame, values: t.Mapping[str, t.Any]) -> pd.DataFrame:
     """The recordings a build with ``values`` reads: those within ``--min-session-hours`` (:func:`within_gate`), of
-    the ``participants`` or ``subjects`` named, where recordings can be told apart by person."""
+    the ``participants`` named, where recordings can be told apart by person."""
     sizes = within_gate(sizes, values.get("min_session_hours"))
-    chosen = values.get("participants") or values.get("subjects")
+    chosen = recorded_setting(values, "participants")
     if chosen and sizes["participant_id"].notna().all():
         sizes = sizes[sizes["participant_id"].isin(set(chosen))]
     return sizes
@@ -196,6 +216,26 @@ _E4_MEMORY_MEASURED: str = (
     "largest over several visits, the largest single visit, the smallest), each built alone; every participant "
     "measured is at or below the fit")
 
+#: How the Axivity and EmbracePlus rates were measured: on a Mac, with the allocator returning the memory it frees, as
+#: the dashboard's runs and a build's worker processes are given it (``io.processes.return_freed_memory``). A build's
+#: peak is the higher of its peak resident memory (``io.processes.peak_rss_bytes``) and macOS's peak memory footprint,
+#: which also counts what macOS has compressed. The E4 rates are a Windows laptop's peak working set, the same kind of
+#: figure as the resident peak.
+_MAC_MEMORY_MEASURED: str = (
+    "2026-12-02, an Apple M4 Pro Mac, the higher of peak resident memory and peak memory footprint, with "
+    "MallocLargeCache=0: measured on real {format} recordings, on {whom}, each built alone, {kept}; every build "
+    "measured is at or below the fit")
+
+_AXIVITY_MEMORY_MEASURED: str = _MAC_MEMORY_MEASURED.format(
+    format="Axivity",
+    whom="every participant, and single visits and pairs of visits built as participants of their own",
+    kept="the highest of several repeats kept")
+
+_EPLUS_MEMORY_MEASURED: str = _MAC_MEMORY_MEASURED.format(
+    format="EmbracePlus", whom="participants chosen to err high (the largest over several visits, the largest single "
+    "visit, the smallest)", kept="with movement alone and with every signal, the higher kept for both, since both "
+    "decode the whole file")
+
 #: The memory of a build's coordinating process, which starts the workers and writes every file: measured as a runner
 #: that processes nobody (the interpreter and the libraries it loads), 0.24 GB on the computer the E4 rates were
 #: measured on. It is not running yet when the free memory is read, so it is added to what the workers need.
@@ -203,11 +243,21 @@ COORDINATOR_BYTES: int = 250_000_000
 
 #: The measured memory, per pathway and configuration. A pathway with no entry is judged by its cores alone.
 MEMORY_RATES: dict[str, dict[str, MemoryRates]] = {
+    "axivity": {
+        MEMORY_MOVEMENT: MemoryRates(base_bytes=773_400_496, per_unit_all=6_105_085.0,
+                                     per_unit_largest_visit=12_425_639.0, measured=_AXIVITY_MEMORY_MEASURED),
+    },
     "e4": {
         MEMORY_MOVEMENT: MemoryRates(base_bytes=404_446_812, per_unit_all=24_277_983.0, per_unit_largest_visit=0.0,
                                      measured=_E4_MEMORY_MEASURED),
         MEMORY_EVERY: MemoryRates(base_bytes=1_408_819_693, per_unit_all=4_895_562.0,
                                   per_unit_largest_visit=22_774_110.0, measured=_E4_MEMORY_MEASURED),
+    },
+    "eplus": {
+        MEMORY_MOVEMENT: MemoryRates(base_bytes=2_516_733_245, per_unit_all=18_973_138.0,
+                                     per_unit_largest_visit=11_604_741.0, measured=_EPLUS_MEMORY_MEASURED),
+        MEMORY_EVERY: MemoryRates(base_bytes=2_516_733_245, per_unit_all=18_973_138.0,
+                                  per_unit_largest_visit=11_604_741.0, measured=_EPLUS_MEMORY_MEASURED),
     },
 }
 
@@ -230,8 +280,8 @@ def memory_configuration(values: t.Mapping[str, t.Any]) -> str:
 
 def memory_by_participant(sizes: pd.DataFrame, pathway: str, values: t.Mapping[str, t.Any]) -> pd.Series | None:
     """Each participant's estimated peak memory in bytes for a build with ``values``, largest first; ``None`` where
-    the pathway's memory is not measured. Where recordings cannot be told apart by person (an E4 vendor export,
-    keyed by export code), each recording counts as one.
+    the pathway's memory is not measured. A recording whose participant :func:`recording_sizes` does not know (on an
+    E4 vendor export, one no participants row names) counts as a participant of its own, keyed by the recording.
 
     Parameters
     ----------

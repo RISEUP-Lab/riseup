@@ -299,7 +299,7 @@ def remove_file(path: StorePath, filesystem: "pyarrow.fs.FileSystem | None") -> 
 
     The single-file sibling of :func:`remove_tree`, with the same idempotent
     contract. It exists for ``canonical.discard_qc_summaries``, which removes
-    the previous build's per-recording QC records before an ``overwrite``
+    the previous build's per-participant quality records before an ``overwrite``
     rebuild writes its own, and is deliberately not recursive: a caller that
     hands it a directory gets the backend's own error rather than a silent
     recursive delete.
@@ -466,6 +466,14 @@ def size(path: StorePath, filesystem: "pyarrow.fs.FileSystem | None") -> int:
     return int(filesystem.get_file_info(str(fs_path(path, filesystem))).size)
 
 
+def modified(path: StorePath, filesystem: "pyarrow.fs.FileSystem | None") -> float | None:
+    """When one file was last written, in seconds since 1970 (UTC), from its directory entry; ``None`` if unknown."""
+    if filesystem is None:
+        return Path(path).stat().st_mtime
+    written = filesystem.get_file_info(str(fs_path(path, filesystem))).mtime_ns
+    return None if written is None else written / 1e9
+
+
 def read_text(path: StorePath, filesystem: "pyarrow.fs.FileSystem | None") -> str:
     """Read a small text file (``dataset_description.json``, a shard marker)."""
     if filesystem is None:
@@ -547,6 +555,27 @@ def temporary_name(name: str) -> str:
     return _temporary_name(name, str(os.getpid()), secrets.token_hex(TEMPORARY_TOKEN_CHARS // 2))
 
 
+#: :func:`_temporary_name`'s form, read back (:func:`parse_temporary_name`).
+_TEMPORARY_NAME = re.compile(
+    rf"\.(?P<name>.+)\.(?P<pid>[0-9]{{1,{PID_DIGITS_MAX}}})\.(?P<token>[0-9a-f]{{{TEMPORARY_TOKEN_CHARS}}})\.tmp")
+
+
+def parse_temporary_name(name: str) -> tuple[str, int] | None:
+    """The file a temporary file called ``name`` was written for, and the process that wrote it; ``None`` where
+    ``name`` is not a temporary name (:func:`temporary_name`).
+
+    What a clean-up reads to tell a temporary file a killed process left behind (its process gone) from one a live
+    writer may still rename or link into place.
+
+    Examples
+    --------
+    ``parse_temporary_name(".select_predictions.parquet.23804.9f2c41ab.tmp")`` ->
+    ``("select_predictions.parquet", 23804)``
+    """
+    found = _TEMPORARY_NAME.fullmatch(name)
+    return None if found is None else (found["name"], int(found["pid"]))
+
+
 def write_bytes(
     path: StorePath, data: bytes, filesystem: "pyarrow.fs.FileSystem | None"
 ) -> None:
@@ -577,10 +606,10 @@ def write_bytes(
 def write_text(
     path: StorePath, text: str, filesystem: "pyarrow.fs.FileSystem | None"
 ) -> None:
-    """Write a small text file (a shard-completion marker)."""
-    mkdir(parent(path), filesystem)
-    if filesystem is None:
-        Path(path).write_text(text, encoding="utf-8", newline="\n")
-        return
-    with filesystem.open_output_stream(str(fs_path(path, filesystem))) as handle:
-        handle.write(text.encode())
+    """Write a small text file whole (a shard folder's completion marker, a quality summary, a feature set's settings).
+
+    The text encoded as UTF-8, its newlines as given, through :func:`write_bytes`:
+    on a local disk renamed into place, so a run killed while writing it, or a
+    disk filling up, leaves the file as it was before, never empty or torn.
+    """
+    write_bytes(path, text.encode("utf-8"), filesystem)

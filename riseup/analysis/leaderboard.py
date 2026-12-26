@@ -50,6 +50,7 @@ import typing as t
 import numpy as np
 import pandas as pd
 
+from riseup.analysis import aggregate, selection
 from riseup.analysis.io import results as results_store
 from riseup.models import schema
 from riseup.models.io import runs
@@ -431,10 +432,10 @@ def overall_choice(
     if protocol == "nested_cv" and chosen is not None:
         # What each part was to the rounds that did not evaluate it, under each inner scheme.
         how = (INNER_CV_PARTS if inner == "cv" else INNER_HOLDOUT_PARTS)
-        says.append(f"the overall choice's expected performance is the procedure's: (b)'s row {OVERALL_RUNG} scores "
-                    f"each outer round's evaluate part with the rung chosen in that round; {chosen}'s own pooled "
-                    f"row was chosen on parts that are also its evaluation parts ({how}), so it is no estimate of "
-                    "what the choice delivers (optimistic in expectation)")
+        says.append(f"the overall choice's performance is estimated by the procedure's row: (b)'s row {OVERALL_RUNG} "
+                    f"scores each outer round's evaluate part with the rung chosen in that round; {chosen}'s own "
+                    f"pooled row was chosen on parts that are also its evaluation parts ({how}), so it is no estimate "
+                    "of what the choice delivers (optimistic in expectation)")
     return {"among": among, "chosen": chosen, "score": score, "tied": tied, "per_round": per_round,
             "target": {"name": str(target["name"]), "level": str(target["level"]), "greater_is_better": greater},
             "selection_data": selection_data, "rungs": detail, "says": says}
@@ -577,9 +578,32 @@ def threshold_policy_of(record: t.Mapping[str, t.Any], target: str) -> str | Non
     measured two things under one name. A target reading the scores alone (an
     AUROC, a Brier score), or one the registry does not hold for the record's
     task kind (``units.task_kind``), reads no policy.
+
+    Under a unit aggregation that decides at the cut-off (``majority_vote``,
+    the spec's ``level_aggregation.units``), each person's score is the share
+    of their windows at or above it, so a target read per person (a selection
+    level other than ``unit``) reads the policy whatever it is, an AUROC
+    too. Its policy then names the aggregation (``"units": "majority_vote"``
+    beside the policy's own fields), so a vote's scores are never ranked with
+    a mean's, under the same policy or none.
+
+    A novelty experiment's target is always read at a threshold: the one its
+    calibration sets at the spec's false-alarm ``budget``. Its policy is that
+    budget (``{"budget": <the spec's>}``), so two experiments of one task node
+    under two budgets are never ranked together. The budget's ``secondary``
+    entry is left out (``analysis.novelty.calibrate.SECONDARY``): a secondary
+    budget is read at the configuration already chosen and moves no target, so
+    two experiments that differ only in it are ranked together.
     """
     from riseup.analysis.metrics import registry as metric_registry
 
+    budget = (record.get("spec") or {}).get("budget")
+    if budget is not None:
+        from riseup.analysis.novelty.calibrate import SECONDARY
+
+        if isinstance(budget, t.Mapping):
+            budget = {k: v for k, v in budget.items() if k != SECONDARY}
+        return json.dumps({"budget": budget}, sort_keys=True)
     task_kind = (record.get("units") or {}).get("task_kind")
     if task_kind is None:
         return None
@@ -587,74 +611,250 @@ def threshold_policy_of(record: t.Mapping[str, t.Any], target: str) -> str | Non
         metric = metric_registry.get_metric(str(target), str(task_kind))
     except metric_registry.MetricError:
         return None
-    if not metric.needs_threshold:
+    spec = record.get("spec") or {}
+    units = (spec.get("level_aggregation") or {}).get("units")
+    level = (spec.get("selection") or {}).get("level")
+    voting = (units in aggregate.AGGREGATORS and aggregate.AGGREGATORS[units].needs_threshold
+              and (level is None or selection.canonical_level(str(level)) != "unit"))
+    if not metric.needs_threshold and not voting:
         return None
-    policy = ((record.get("spec") or {}).get("metrics") or {}).get("threshold_policy")
-    return None if policy is None else json.dumps(policy, sort_keys=True)
+    policy = (spec.get("metrics") or {}).get("threshold_policy")
+    if policy is None:
+        return None
+    return json.dumps({**policy, "units": units} if voting else policy, sort_keys=True)
 
 
 def task_view(root: paths.StorePath, task_node: str, *, filesystem=None) -> pd.DataFrame:
-    """The task node's view: every learner's winner across the experiments recorded on one task node.
+    """Gather every model tried on one question, each at its best across the experiments that tried it.
+
+    Several experiments may ask the same question, each comparing models of
+    its own, and the same model may be tried in more than one of them, under
+    another name or with other settings. A *task folder*,
+    ``runs/task-<label>-<16 hex>/`` in the dataset folder, gathers every
+    experiment that asked one question
+    (``riseup.experiments.recorded_task_nodes`` lists them). This function
+    gives one row per model tried in a task folder, for each *protocol* (a
+    single split or nested cross-validation) and target: the experiment in
+    which the model scored best on its *selection data*, the people its
+    experiment chose on and never the evaluation set (the model-selection
+    set under a single split, each round's own under nested
+    cross-validation, or, for a model that fits nothing across people, the
+    training and model-selection sets together), the setting it keeps
+    there, whether that experiment chose it, and how many settings of it
+    have been tried in the folder in total. A model that scored the same in
+    two experiments takes its row from the experiment whose id comes first;
+    two scores count as the same to within 10⁻¹² (or within 10⁻¹² of their
+    size for a score above one), since one score can be stored as two numbers
+    a rounding error apart. It is the table of every model
+    tried on the question in the dashboard's Results tab, and the task view
+    ``python -m riseup.run.leaderboard`` prints.
+
+    It chooses nothing: each experiment's own choice stands, and its kept
+    models are unchanged. Its scores are on the selection data, where the
+    choices were made, so a row's best is optimistic, and each setting tried
+    adds to that: ``n_settings`` counts them. A model's scores on the
+    evaluation set are in its experiment's results
+    (``riseup.experiments.read_experiment``; ``riseup.experiments.headline``
+    picks the rows reported first).
+
+    Scores are ranked only within one protocol, inner scheme (how each round
+    of nested cross-validation chose), target, level and cut-off policy:
+    scores under two protocols, two targets or two cut-off policies measure
+    different things, and are never ranked together. Within each, the models are ranked best first, in the target's
+    direction, with any model given no score after them; a permutation
+    control (a model trained again with the labels shuffled among the
+    people) is listed after them all and never ranked among them, since it
+    models nothing. A descriptive experiment, which fits every model on
+    everyone and chooses nothing, has each of its models listed at its
+    setting, under protocol ``descriptive``, with no target and no score. An
+    experiment that applies kept models (protocol ``apply``) fits nothing in
+    a task folder and is never listed.
+
+    It reads each *experiment record*, ``analysis/ex-<16 hex>/record.json``
+    in the dataset folder, and the names of the folders under the task
+    folder, never a results table.
 
     Parameters
     ----------
-    root : Path or str
-        The dataset root.
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``analysis/`` and ``runs/``. A
+        cloud location such as ``"gs://bucket/study"`` is read when
+        ``filesystem`` is given.
     task_node : str
-        A task node's directory name below ``runs/``
-        (``task-<labelling>-<h16>``): one task's data, on one split's people.
+        The task folder's name, ``task-<label>-<16 hex>``, as
+        ``riseup.experiments.recorded_task_nodes`` gives it in its
+        ``task_node`` column: the name alone, not its path.
     filesystem : pyarrow.fs.FileSystem, optional
-        For a bucket root.
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
 
     Returns
     -------
     pandas.DataFrame
-        :data:`TASK_VIEW_COLUMNS`, one row per (``protocol``, ``inner``,
-        ``target``, ``level``, ``threshold_policy``, ``learner``; the policy
-        only for a target computed at a threshold, :func:`threshold_policy_of`,
-        null otherwise): among the experiments recorded on
-        the node whose rounds are its own, the one where the learner scored best
-        on the selection data by that target in its direction (``score``,
-        what the overall choice compared: ``task_select``'s under
-        ``single_split``; under ``nested_cv`` the mean over the outer rounds of
-        each round's own chosen setting), the setting it keeps
-        (``setting``: under ``nested_cv`` the final round's, null until one is
-        recorded) and that setting's own selection score (``setting_score``:
-        equal to ``score`` under ``single_split``; under ``nested_cv`` the
-        final round's, :func:`_final_setting`, which differs from ``score``
-        when the rounds chose other settings), the experiment
-        (``analysis_id``) and the rung's name there,
-        whether that rung was its experiment's overall choice
-        (``chosen_overall``), how many experiments ran the learner under the
-        same protocol, target and policy (``n_experiments``), and **how many distinct
-        settings the learner has tried on the node in total**
-        (``n_settings``, :func:`settings_tried`), every one of which adds to
-        the optimism of the best. Within a (protocol, inner, target, level)
-        the learners are ranked best first; a permutation control's learner
-        (``role`` ``control``) is listed after them and never ranked among
-        them, since it models nothing. Scores of two protocols, two
-        targets or two threshold policies are never compared. The view displays: each experiment's own
-        winner is still its kept model.
+        One row per model for each protocol, inner scheme, target, level and
+        cut-off policy it was tried under, with these columns, each empty
+        where it does not apply:
+
+        - ``protocol`` (str): ``single_split``, ``nested_cv`` or
+          ``descriptive``.
+        - ``inner`` (str): under nested cross-validation, how each round
+          chose: ``holdout``, on one fold set aside for it, or ``cv``, by a
+          cross-validation over the remaining folds.
+        - ``target`` (str): the metric the experiments chose on, the spec's
+          ``selection.metric``, such as ``auroc``.
+        - ``level`` (str): what the target scored, the spec's
+          ``selection.level``: ``unit``, each window's score as it is, or
+          ``person``, one score per person (per session, for a task at
+          session level). A spec's ``participant``, a synonym of
+          ``person``, is shown as ``person``.
+        - ``threshold_policy`` (str): the policy that set the cut-off, as
+          JSON text, where one applies. For a target computed at a cut-off,
+          such as ``recall`` (the sensitivity), it is the spec's
+          ``metrics.threshold_policy``, such as
+          ``'{"policy": "fixed", "value": 0.3}'``; an experiment whose spec
+          sets its cut-offs another way holds that setting here, whatever the
+          target. Under a majority vote, which decides each window at the
+          cut-off, a target scored per person reads it whatever the target,
+          and the policy names the vote: ``'{"policy": "fixed", "units":
+          "majority_vote", "value": 0.5}'``. Empty where no cut-off policy
+          applies, as for a target that reads the scores alone, such as the
+          AUROC or the Brier score, which no cut-off changes.
+        - ``learner`` (str): the folder the model's fits are in,
+          ``learner-<model>-<16 hex>``, whose fingerprint covers the learner,
+          its inputs and how it is fitted (how people are weighted, and, for
+          a permutation control, the shuffling of the labels), not its
+          settings. The same learner reading the same inputs, fitted the same
+          way, is one model, whatever each experiment named it, and so one
+          row.
+        - ``model`` (str): the learner, by its name in the spec, such as
+          ``logreg``.
+        - ``role`` (str): ``learner`` (a model that reads inputs),
+          ``reference`` (a trivial baseline, which reads no input and
+          predicts from the training labels alone or at random) or
+          ``control`` (a permutation control).
+        - ``setting`` (str): the setting the row's experiment keeps for the
+          model, by the 16 hexadecimal characters of its folder,
+          ``setting-<16 hex>``: under a single split, the one chosen on the
+          selection data; under nested cross-validation, the final
+          round's, the one the kept model is fitted with, empty until the
+          final round is complete; in a descriptive experiment, its one
+          setting.
+        - ``score`` (float): the model's score on ``target``, on the
+          selection data, in the experiment where it was best: under a single
+          split, its chosen setting's score on the model-selection set (on the
+          training and model-selection sets together, for a model that fits
+          nothing across people); under nested cross-validation, the mean
+          over the rounds of the score each
+          round's own chosen setting gave on that round's selection data, the
+          score the experiment's choice compared. For a model run with several
+          seeds, such as a permutation control's draws, the mean over its
+          seeds. Empty in a descriptive experiment, and where the model was
+          given no score on the selection data (under nested
+          cross-validation, in some round).
+        - ``setting_score`` (float): the score of the setting in
+          ``setting``, on the selection data: the same as ``score`` under a
+          single split; under nested cross-validation, the score the final
+          round chose that setting by, which may differ from ``score``, the
+          mean of each round's own choice.
+        - ``analysis_id`` (str): the id of the experiment the row comes from,
+          ``ex-<16 hex>``.
+        - ``rung`` (str): the model's name in that experiment, its key in the
+          spec's ``rungs``.
+        - ``chosen_overall`` (bool): whether that experiment chose the model;
+          under nested cross-validation, the one the mean over the rounds
+          picked.
+        - ``n_experiments`` (int): how many experiments tried the model under
+          the row's protocol, inner scheme, target, level and cut-off policy
+          (in a descriptive experiment, at the row's setting).
+        - ``n_settings`` (int): how many settings of the model have been
+          tried in the task folder in total: its setting folders, whichever
+          experiment fitted them, under any protocol or target, recorded or
+          not.
+
+        The rows are grouped by ``protocol``, ``inner``, ``target``,
+        ``level`` and ``threshold_policy``, sorted by each in turn with empty
+        values first, and ranked within each group as above. Empty, with
+        these columns, when no experiment in the task folder is read.
 
     Raises
     ------
     ValueError
-        ``task_node`` is not a task node's name.
+        If ``task_node`` is not a task folder's name, as a path or a label
+        file's name is not; if ``root`` is a cloud location and no
+        ``filesystem`` is given.
     FileNotFoundError
-        No such node under ``runs/``.
+        If ``runs/`` in the dataset folder holds no task folder of that name.
+    NotADirectoryError
+        If ``analysis`` in the dataset folder is a file, not a folder.
 
-    It reads each record's ``overall_choice`` (``record.json`` only, never a
-    results table) and the node's directory listings. A record without an
-    overall choice is left out; rescoring it adds one. A
-    descriptive experiment chooses nothing: its
-    rungs are listed under protocol ``descriptive`` with no target and no score
-    (the record's ``described``).
+    See Also
+    --------
+    - ``riseup.experiments.recorded_task_nodes``: the task folders that
+      hold a recorded experiment.
+    - ``riseup.experiments.experiments_view``: each experiment in the task
+      folder, with its own choice.
+    - ``riseup.experiments.read_experiment``: one experiment in full, its
+      scores on the evaluation set included.
+
+    Notes
+    -----
+    Where a model scored equally well in two experiments, its row comes from
+    the one whose id sorts first. An id is a fingerprint of what the
+    experiment ran, so that order says nothing about when each ran.
+
+    A selection level of ``participant`` is read as ``person``, the level
+    it is a synonym of, so an experiment that wrote one word and one that
+    wrote the other are ranked together.
+
+    Examples
+    --------
+    The examples use the models demo ``riseup-demo-models``: 60 invented
+    people with label files, a split, feature sets and recorded experiments.
+    These commands recorded the experiments the examples read, each from an
+    example spec file:
+
+    ```bash
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-nested.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-single-split.json
+    ```
+
+    ``group-nested.json`` compares four models of ``group`` under nested
+    cross-validation: a trivial baseline, logistic regression on step
+    features, the same on steps and heart rate, and gradient boosting on step
+    features. ``group-single-split.json`` asks the same question under a
+    single split, with the baseline, the logistic regression on step
+    features, and a permutation control of it with 20 draws. The two share a
+    task folder:
+
+    >>> from riseup import experiments
+    >>> nodes = experiments.recorded_task_nodes("riseup-demo-models")
+    >>> node = nodes.loc[nodes["labelling"] == "group", "task_node"].iloc[0]
+    >>> task = experiments.task_view("riseup-demo-models", node)
+    >>> columns = ["protocol", "rung", "role", "score", "chosen_overall", "n_experiments"]
+    >>> print(task[columns].round(2).to_string(index=False))
+        protocol                  rung      role  score  chosen_overall  n_experiments
+       nested_cv             hgb_steps   learner   0.67            True              1
+       nested_cv       logreg_steps_hr   learner   0.65           False              1
+       nested_cv          logreg_steps   learner   0.64           False              1
+       nested_cv              baseline reference   0.50           False              1
+    single_split          logreg_steps   learner   0.61            True              1
+    single_split              baseline reference   0.50           False              1
+    single_split logreg_steps_shuffled   control   0.57           False              1
+
+    Each protocol is ranked on its own. The permutation control is listed
+    last, with the mean of its 20 draws, and is never ranked. The logistic
+    regression on step features ran in both experiments: the same learner
+    reading the same inputs, its two rows, one per protocol, name one learner
+    folder, in which one setting was fitted:
+
+    >>> logreg = task.loc[task["rung"] == "logreg_steps"]
+    >>> logreg["learner"].nunique(), logreg["n_settings"].tolist()
+    (1, [1, 1])
     """
-    if not TASK_NODE_PATTERN.fullmatch(str(task_node)):
-        raise ValueError(f"{task_node!r} is not a task node's name (task-<labelling>-<16 hex>, a directory under "
-                         "runs/)")
-    if not paths.exists(paths.join(runs.runs_dir(root), task_node), filesystem):
-        raise FileNotFoundError(f"no task node {task_node!r} under {runs.runs_dir(root)}")
+    # Reads record.json only (overall_choice, described) and the node's listings (settings_tried); the policy is
+    # threshold_policy_of's, the nested_cv setting score _final_setting's. A record without an overall choice is left
+    # out (rescoring it adds one).
+    _require_task_node(root, task_node, filesystem)
     tried = settings_tried(root, task_node, filesystem=filesystem)
     candidates = []
     for analysis_id in results_store.list_experiments(root, filesystem=filesystem):
@@ -682,7 +882,8 @@ def task_view(root: paths.StorePath, task_node: str, *, filesystem=None) -> pd.D
                 record, rung)
             candidates.append({
                 "protocol": protocol, "inner": inner, "target": choice["target"]["name"],
-                "level": choice["target"]["level"],
+                # One level under either word, so the two are grouped and ranked together.
+                "level": selection.canonical_level(str(choice["target"]["level"])),
                 "threshold_policy": threshold_policy_of(record, choice["target"]["name"]),
                 "greater": bool(choice["target"]["greater_is_better"]),
                 "learner": info["learner"], "model": info["model"], "role": info["role"],
@@ -699,8 +900,12 @@ def task_view(root: paths.StorePath, task_node: str, *, filesystem=None) -> pd.D
     for members in groups.values():
         greater = members[0]["greater"]
         scored = sorted((m for m in members if m["score"] is not None), key=lambda m: m["analysis_id"])
-        # The best score in the target's direction; on a tie, the first experiment by id (max keeps the first).
-        best = max(scored, key=lambda m: m["score"] if greater else -m["score"]) if scored else members[0]
+        # The best score in the target's direction; on a tie (schema.scores_tie: one score stored as two floats is
+        # one score), the first experiment by id.
+        best = members[0]
+        if scored:
+            top = max(scored, key=lambda m: m["score"] if greater else -m["score"])["score"]
+            best = next(m for m in scored if schema.scores_tie(m["score"], top))
         order = np.inf if best["score"] is None else (-best["score"] if greater else best["score"])
         rows.append({**{k: v for k, v in best.items() if k != "greater"}, "_order": order,
                      # A control models nothing: listed after the learners, never ranked among them.
@@ -716,6 +921,24 @@ def task_view(root: paths.StorePath, task_node: str, *, filesystem=None) -> pd.D
     return view.astype(TASK_VIEW_DTYPES).reset_index(drop=True)
 
 
+def _require_task_node(root: paths.StorePath, task_node: str, filesystem) -> None:
+    """Refuse what :func:`task_view` and :func:`experiments_view` cannot read alike: a root named as a URI with no
+    filesystem (``paths.location``, the one definition), a name that is not a task node's, a task node ``runs/``
+    does not hold. One check, so the two views refuse the same names the same way."""
+    paths.location(root, filesystem)
+    if not TASK_NODE_PATTERN.fullmatch(str(task_node)):
+        raise ValueError(f"{task_node!r} is not a task node's name (task-<labelling>-<16 hex>, a directory under "
+                         "runs/)")
+    if not paths.exists(paths.join(runs.runs_dir(root), task_node), filesystem):
+        raise FileNotFoundError(f"no task node {task_node!r} under {runs.runs_dir(root)}")
+
+
+def _models_named(rungs: t.Iterable[str]) -> int:
+    """How many models ``rungs`` names: a model run with several seeds (``<base>@seed<k>``, ``schema.SEED_RUNG``)
+    once, as an overall choice's ``rungs`` count it."""
+    return len({found["base"] if (found := schema.SEED_RUNG.match(str(name))) else str(name) for name in rungs})
+
+
 #: What the experiments view says a descriptive experiment chose on.
 DESCRIBED_SELECTION: str = "nothing: the descriptive mode chooses nothing"
 
@@ -723,24 +946,157 @@ DESCRIBED_SELECTION: str = "nothing: the descriptive mode chooses nothing"
 RECORDED_TASK_NODE_COLUMNS: tuple[str, ...] = ("task_node", "labelling", "split", "n_experiments", "analysis_ids",
                                                "protocols")
 
+#: Their dtypes, the views' convention (pandas strings, ``<NA>`` where empty), whether a row is found or none: the two
+#: lists stay ``object``, one Python list per row.
+RECORDED_TASK_NODE_DTYPES: dict[str, str] = {"task_node": "string", "labelling": "string", "split": "string",
+                                             "n_experiments": "int64", "analysis_ids": "object",
+                                             "protocols": "object"}
+
 
 def recorded_task_nodes(root: paths.StorePath, *, filesystem=None) -> pd.DataFrame:
-    """The task nodes experiments are recorded on: what a reader picks before an experiment.
+    """List the task folders of a dataset folder that hold a recorded experiment.
 
-    Read from each experiment record's ``runs`` (``record.json`` only, as
-    :func:`task_view` reads them): a node with no recorded experiment is left
-    out, since there is nothing on it to read.
+    An experiment fits its models under ``runs/`` in the dataset folder, in
+    one *task folder* for the question it asks,
+    ``runs/task-<label>-<16 hex>/``. The question is the task the experiment
+    spec states (the label file it reads, its groups, its windows), asked of
+    one split's people, with the label file, the split and the canonical
+    tables as they stand; the 16 hexadecimal characters are a fingerprint of
+    all of these. Every experiment that asks the same question fits its
+    models in the same task folder, whatever its protocol and its models, so
+    the folder gathers them; a change to any of these, a new build of the
+    canonical tables included, starts another. Use this function to find the
+    task folder to pass to ``riseup.experiments.experiments_view`` and
+    ``riseup.experiments.task_view``, or to the ``--task`` option of
+    ``python -m riseup.run.leaderboard``. The dashboard's Results tab offers
+    the same folders as its questions.
+
+    It reads each *experiment record*, ``analysis/ex-<16 hex>/record.json``
+    in the dataset folder, and opens no other file. Only complete records are
+    read, those holding ``record.json``, and a task folder is listed only
+    where a complete record names it: a folder whose experiment stopped
+    before its record was written is left out, since there is nothing in it
+    to read. An experiment that applies kept models (protocol ``apply``) fits
+    nothing in a task folder, so it names none and is not counted.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``analysis/``. A cloud location
+        such as ``"gs://bucket/study"`` is read when ``filesystem`` is given.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
 
     Returns
     -------
     pandas.DataFrame
-        ``task_node``, ``labelling`` and ``split`` (the label file and the
-        split its task reads, from the record's task spec; ``None`` for none),
-        ``n_experiments``, ``analysis_ids`` (a list) and ``protocols`` (each
-        protocol its experiments ran under, once, in the order first met),
-        sorted by node. Two nodes may share a labelling: what tells them apart
-        for a reader is the split, then the protocols.
+        One row per task folder, sorted by its name, with these columns,
+        each typed as in ``riseup.experiments.task_view``'s table: text as
+        pandas strings, empty as ``<NA>``:
+
+        - ``task_node`` (str): the task folder's name. Its label is the
+          task's label file (``task-group-…``), with ``.clustering`` after it
+          for a clustering, ``clustering`` alone for a clustering with no
+          label file (``task-clustering-…``), and ``task`` for any other
+          question with no label file. Any character other than a letter, a
+          digit, ``.``, ``_`` or ``-`` is written as ``_``.
+        - ``labelling`` (str): the label file the question reads, as the
+          experiment spec names it; empty where it names none, as for a
+          clustering with no label file.
+        - ``split`` (str): the split whose people the question is asked of;
+          empty where the spec names none.
+        - ``n_experiments`` (int): how many complete experiment records name
+          the folder.
+        - ``analysis_ids`` (list of str): their ids, ``ex-<16 hex>``, sorted.
+        - ``protocols`` (list of str): each protocol those experiments ran
+          under, once, in the order of their ids: ``single_split``,
+          ``nested_cv`` or ``descriptive``.
+
+        Empty, with these columns and types, when the dataset folder holds
+        no complete experiment record, and when the folder itself does not
+        exist (see Notes).
+
+    Raises
+    ------
+    ValueError
+        If ``root`` is a cloud location and no ``filesystem`` is given.
+    NotADirectoryError
+        If ``analysis`` in the dataset folder is a file rather than a folder.
+
+    See Also
+    --------
+    - ``riseup.experiments.experiments_view``: the experiments recorded in
+      one task folder, each with the model it chose.
+    - ``riseup.experiments.task_view``: every model tried on the question,
+      at its best across those experiments.
+    - ``riseup.experiments.list_experiments``: the ids of every complete
+      experiment record, whatever its task folder.
+
+    Notes
+    -----
+    An experiment's id is a fingerprint of what it ran, so the order of the
+    ids, in ``analysis_ids`` and in ``protocols``, says nothing about when
+    each experiment ran: find a task folder by its columns, as the examples
+    do, never by its position.
+
+    Two rows may share a label file and a split: the question then differs
+    in something else the task states (its windows or its groups, say), or
+    the label file, the split or the canonical tables were written again
+    between the experiments. Each experiment's record, which
+    ``riseup.experiments.read_experiment`` reads, tells them apart: its
+    spec, and the versions of what it read, such as the canonical tables'
+    build (``canonical_build_id``) and the split's assignment
+    (``split_id``).
+
+    A dataset folder that does not exist gives an empty frame rather than an
+    error, as a folder with no experiment does: check the folder's name when
+    you expected task folders and get none.
+
+    Examples
+    --------
+    The examples use the models demo ``riseup-demo-models``: 60 invented
+    people with label files, a split, feature sets and recorded experiments.
+    These commands recorded the experiments the examples read, each from an
+    example spec file:
+
+    ```bash
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-nested.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-single-split.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment lifestyle-clusters.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment symptom-regression.json
+    ```
+
+    ``group-nested.json`` compares four models of ``group`` under nested
+    cross-validation, and ``group-single-split.json`` asks the same question
+    under a single split. ``lifestyle-clusters.json`` clusters the people,
+    with no label file, and chooses nothing. ``symptom-regression.json``
+    predicts ``symptom_score``, a number, under a single split.
+
+    >>> from riseup import experiments
+    >>> nodes = experiments.recorded_task_nodes("riseup-demo-models")
+    >>> print(nodes[["task_node", "labelling", "split", "n_experiments"]].to_string(index=False))
+                              task_node     labelling           split  n_experiments
+       task-clustering-…          <NA> by_group_5folds              1
+            task-group-…         group by_group_5folds              2
+    task-symptom_score-… symptom_score by_group_5folds              1
+
+    The two experiments on ``group`` asked one question, under two
+    protocols, so they share a task folder. Find it by its label file:
+
+    >>> node = nodes.loc[nodes["labelling"] == "group", "task_node"].iloc[0]
+    >>> node
+    'task-group-…'
+    >>> sorted(nodes.loc[nodes["labelling"] == "group", "protocols"].iloc[0])
+    ['nested_cv', 'single_split']
+
+    A dataset folder with no experiment lists no task folder:
+
+    >>> experiments.recorded_task_nodes("riseup-demo-longitudinal").empty
+    True
     """
+    # Reads each record's ``runs`` (``record.json`` only, as task_view does); the node is record_task_node's.
+    paths.location(root, filesystem)
     found: dict[str, dict[str, t.Any]] = {}
     for analysis_id in results_store.list_experiments(root, filesystem=filesystem):
         record = results_store.read_record(root, analysis_id, filesystem=filesystem)
@@ -755,31 +1111,234 @@ def recorded_task_nodes(root: paths.StorePath, *, filesystem=None) -> pd.DataFra
         if protocol is not None and protocol not in entry["protocols"]:
             entry["protocols"].append(protocol)
     rows = [{**e, "n_experiments": len(e["analysis_ids"])} for _, e in sorted(found.items())]
-    return pd.DataFrame(rows, columns=list(RECORDED_TASK_NODE_COLUMNS))
+    return pd.DataFrame(rows, columns=list(RECORDED_TASK_NODE_COLUMNS)).astype(RECORDED_TASK_NODE_DTYPES)
 
 
 def headline(results: pd.DataFrame, *, metric: str, analysis: str = "unmatched") -> tuple[str | None, pd.DataFrame]:
-    """Leaderboard (b)'s headline: every rung's pooled result on ``metric``, on each scored subset. **Pure.**
+    """Pick the rows an experiment reports first from its results: each model's score with its interval.
 
-    The rows a reader is shown first: the ``analysis`` reading, the result
-    over every fold (``models.schema.FOLD_ALL``), on everyone (stratum
-    ``all``) or, for a prevalence-dependent metric reported on the
-    representative sample only, on that sample.
+    An experiment's results table holds, for every model, a row for each
+    fold and one for the mean over the folds, for each set of people it was
+    scored on, each *stratum* (everyone scored, or some of them, such as the
+    people drawn from the population), each *reading* (every case against
+    every control, or within matched sets) and each metric, with counts
+    beside them. What an experiment reports first is a few of those rows:
+    for each model, the mean over the folds, on everyone scored, for one
+    metric. This function picks them, as ``python -m riseup.run.experiment``
+    does for the table it prints as *leaderboard (b)*, and the dashboard's
+    Results tab for its table of what the experiment found, so you need not
+    filter the long table by hand. It reads no file: pass it the results
+    that ``riseup.experiments.read_experiment`` returns.
+
+    It keeps the rows of ``metric`` in the reading ``analysis`` at fold
+    ``all``, the mean over the folds, on everyone scored (stratum ``all``)
+    where the results hold the metric there. Some scores depend on how
+    common each group is among the people evaluated, such as precision and
+    the Brier score, and are computed only on the people drawn from the
+    population the question is about (the task's ``representative``); where
+    the results hold such a score only for them, their rows (stratum
+    ``representative``) are kept instead. Every model has one row for each
+    set it was scored on, except where its score could not be computed in
+    some fold: where the metric is undefined there, as precision is when
+    nobody is decided positive, or, in the ``representative`` stratum, where
+    the fold lacks one of the groups. The results then hold only a count
+    row for that model (``<metric>:n_folds_undefined`` or
+    ``n_folds_one_class``), which this function does not return.
+
+    Parameters
+    ----------
+    results : pandas.DataFrame
+        An experiment's results table, as the ``results`` attribute of
+        ``riseup.experiments.read_experiment``'s answer.
+    metric : str
+        The metric, by its name in the spec's ``metrics.report``, such as
+        ``"auroc"``.
+    analysis : str, default "unmatched"
+        The reading. ``"unmatched"`` scores everyone of each fold together
+        (for two groups, every case against every control). An experiment
+        that scored a split's *matched sets* (each case with the controls it
+        is compared with) also holds ``"matched"``, each set scored over its
+        case's dates, or ``"matched_common"``, each set over the dates all
+        its members cover, or both, as its spec asks.
 
     Returns
     -------
-    tuple
-        The stratum read (``"all"``, ``"representative"``, or ``None`` when
-        the results hold neither), and its rows: ``rung``, ``role``,
-        ``choice``, ``task_set``, ``value``, ``ci_low``, ``ci_high``,
-        ``n_participants``, in the results' order.
+    stratum : str or None
+        The stratum the rows are on: ``"all"`` (everyone scored),
+        ``"representative"`` (only the people drawn from the population), or
+        ``None`` when the results hold neither for ``metric`` in
+        ``analysis``, as for a metric the experiment did not report.
+    rows : pandas.DataFrame
+        One row per model and set scored, but for the models left out as
+        said above, in the results' order, with these columns:
+
+        - ``rung`` (str): the model, by its name in the spec's ``rungs``.
+          Two kinds of name are added. Under nested cross-validation,
+          ``overall_choice@rounds`` is *the procedure's row*: each round's
+          choice scored on that round's evaluation fold. It, and not the
+          chosen model's own row, estimates how the chosen model does on
+          people like these it has not seen, since every fold helps choose in
+          another round. A model run with several
+          seeds, such as a permutation control's draws, has one row per seed,
+          ``<name>@seed<k>``, and one for their mean, ``<name>@seeds``.
+        - ``role`` (str): ``learner`` (a model that reads inputs),
+          ``reference`` (a trivial baseline, which reads no input and
+          predicts from the training labels alone or at random), ``control``
+          (a permutation control: the model trained again with the labels
+          shuffled among the people) or ``overall_choice`` (the procedure's
+          row).
+        - ``choice`` (str): where the model stands in the experiment's
+          choice: ``chosen`` (the chosen model under a single split, the
+          procedure's row under nested cross-validation),
+          ``chosen_on_its_evaluation_parts`` (under nested cross-validation,
+          the model the mean over the rounds picked: its own row is
+          optimistic, since it was chosen on folds that are also its
+          evaluation folds), ``not_chosen`` (it competed and another was
+          chosen), ``not_competing`` (a permutation control, or a model the
+          spec's ``choose_among`` leaves out) or ``no_choice`` (nothing was
+          chosen, as in a descriptive experiment).
+        - ``task_set`` (str): the set scored. Under a single split, every
+          model is scored on ``task_select``, the model-selection set, where
+          the choice was made, so that its scores there are optimistic, and
+          on ``task_evaluate``, the evaluation set; the chosen model's score
+          on the evaluation set estimates how it does on people like these it
+          has not seen. ``descriptive`` for a descriptive experiment, scored
+          on everyone it was fitted on. Empty under nested cross-validation,
+          where every row is over the rounds' evaluation folds, and for an
+          experiment that applies kept models.
+        - ``value`` (float): the score, the mean over the folds of each
+          fold's score; under a single split each set is one fold, and its
+          value that fold's.
+        - ``ci_low``, ``ci_high`` (float): the bounds of the interval, the
+          range the score would plausibly take with other people like these.
+          RISE UP draws the people of each fold again, with replacement, as
+          many times as the spec's ``bootstrap.n`` says, scores each draw,
+          and keeps the middle 95 %; the trained models stay as they are. So
+          the interval leaves out how the score would move with another
+          training run, and under nested cross-validation, where each fold
+          also trained the other rounds' models, it is narrower than it
+          should be, most of all near chance. Where the question has groups,
+          each draw keeps the number of people in each; for
+          ``matched_concordance``, a matched reading's share of pairs in
+          which the case scores higher, the matched sets are drawn again
+          instead of the people. Empty where the score has no interval: where
+          ``bootstrap.n`` is 0; where no draw could differ from the people
+          scored, as when each group of every fold holds one person; for a
+          score the fitted model computes itself, such as a clustering's
+          silhouette; and on a ``<name>@seeds`` row, since the seeds' spread
+          is no interval.
+        - ``n_participants`` (int): the people the score is computed on, over
+          every fold; on a ``<name>@seeds`` row, the fewest of any seed.
+
+        Empty, with these columns typed as the results type them, when
+        ``stratum`` is ``None``.
+
+    Raises
+    ------
+    KeyError
+        If ``results`` lacks a column named above, or ``analysis``,
+        ``metric``, ``fold`` or ``stratum``, as a table that is not an
+        experiment's results does.
+
+    See Also
+    --------
+    - ``riseup.experiments.read_experiment``: an experiment's record and its
+      tables, the results among them.
+    - ``riseup.experiments.experiments_view``: the experiments of one
+      question, to find the one to read.
+    - ``riseup.experiments.task_view``: every model tried on the question,
+      at its best on the selection data.
+
+    Notes
+    -----
+    Under nested cross-validation the dashboard's Results tab also shows,
+    beside this interval, a corrected interval across the rounds; this
+    function does not compute it. Neither interval says whether a model
+    beats chance: comparing its score with a permutation control's draws
+    does, with at least 99 draws before the comparison is reported.
+
+    Examples
+    --------
+    The examples use the models demo ``riseup-demo-models``: 60 invented
+    people with label files, a split, feature sets and recorded experiments.
+    These commands recorded the experiments the examples read, each from an
+    example spec file:
+
+    ```bash
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-nested.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-single-split.json
+    ```
+
+    ``group-nested.json`` compares four models of ``group`` under nested
+    cross-validation, over five folds. Find the experiment and read its
+    results:
+
+    >>> from riseup import experiments
+    >>> nodes = experiments.recorded_task_nodes("riseup-demo-models")
+    >>> node = nodes.loc[nodes["labelling"] == "group", "task_node"].iloc[0]
+    >>> view = experiments.experiments_view("riseup-demo-models", node)
+    >>> analysis_id = view.loc[view["protocol"] == "nested_cv", "analysis_id"].iloc[0]
+    >>> results = experiments.read_experiment("riseup-demo-models", analysis_id).results
+    >>> len(results)
+    90
+    >>> stratum, rows = experiments.headline(results, metric="auroc")
+    >>> stratum
+    'all'
+    >>> columns = ["rung", "role", "choice", "value", "ci_low", "ci_high"]
+    >>> print(rows[columns].round(2).to_string(index=False))
+                     rung           role                         choice  value  ci_low  ci_high
+                 baseline      reference                     not_chosen   0.50    0.50     0.50
+             logreg_steps        learner                     not_chosen   0.65    0.49     0.79
+          logreg_steps_hr        learner                     not_chosen   0.64    0.49     0.80
+                hgb_steps        learner chosen_on_its_evaluation_parts   0.62    0.45     0.77
+    overall_choice@rounds overall_choice                         chosen   0.63    0.47     0.78
+    >>> rows["n_participants"].tolist()
+    [60, 60, 60, 60, 60]
+
+    Each row is the mean over the five evaluation folds, on all 60 people.
+    The gradient boosting model was chosen on the selection data; the
+    procedure's row scores each round's choice on that round's evaluation
+    fold.
+
+    ``group-single-split.json`` asks the same question under a single split,
+    where every model is scored on the model-selection set and on the
+    evaluation set:
+
+    >>> single = view.loc[view["protocol"] == "single_split", "analysis_id"].iloc[0]
+    >>> results = experiments.read_experiment("riseup-demo-models", single).results
+    >>> stratum, rows = experiments.headline(results, metric="auroc")
+    >>> models = rows.loc[rows["role"] != "control", ["rung", "choice", "task_set", "value"]]
+    >>> print(models.round(2).to_string(index=False))
+            rung     choice      task_set  value
+        baseline not_chosen   task_select   0.50
+    logreg_steps     chosen   task_select   0.61
+        baseline not_chosen task_evaluate   0.50
+    logreg_steps     chosen task_evaluate   0.64
+
+    Its permutation control, with 20 draws, has a row per draw and per set,
+    and one for the mean of its draws on each set, with no interval:
+
+    >>> mean = rows.loc[rows["rung"] == "logreg_steps_shuffled@seeds", ["task_set", "value", "ci_low"]]
+    >>> print(mean.round(2).to_string(index=False))
+         task_set  value  ci_low
+      task_select   0.57     NaN
+    task_evaluate   0.51     NaN
+
+    A metric the experiment did not report has no rows:
+
+    >>> stratum, rows = experiments.headline(results, metric="precision")
+    >>> stratum is None, rows.empty
+    (True, True)
     """
+    # Pure. The headline rows: the reading, fold models.schema.FOLD_ALL, stratum "all" or else "representative" (a
+    # prevalence-dependent metric reported on the representative sample only).
     reported = results.loc[((results["analysis"] == analysis) & (results["metric"] == metric)
                             & (results["fold"] == schema.FOLD_ALL)).to_numpy(dtype=bool)]
     stratum = next((s for s in ("all", "representative") if (reported["stratum"] == s).any()), None)
     columns = ["rung", "role", "choice", "task_set", "value", "ci_low", "ci_high", "n_participants"]
     if stratum is None:
-        return None, pd.DataFrame(columns=columns)
+        # No row, typed as the rows found would be: the results' own columns.
+        return None, reported.loc[:, columns].iloc[0:0].reset_index(drop=True)
     return stratum, reported.loc[(reported["stratum"] == stratum).to_numpy(dtype=bool), columns].reset_index(drop=True)
 
 
@@ -793,22 +1352,185 @@ EXPERIMENTS_VIEW_DTYPES: dict[str, str] = {
 
 
 def experiments_view(root: paths.StorePath, task_node: str, *, filesystem=None) -> pd.DataFrame:
-    """The experiments recorded on one task node, each with its overall choice: what the task view gathers.
+    """List the experiments recorded in one task folder, each with the model it chose.
 
-    :data:`EXPERIMENTS_VIEW_COLUMNS`, one row per experiment (by id): its
-    protocol, inner scheme, target and level, what it chose on, the rung it
-    chose and that rung's selection score (``task_select``'s, or the mean over
-    the outer rounds), the rungs tied with it and those that competed (comma
-    lists), how many rungs it ran, and its task kind (the record's
-    ``units.task_kind``: a ``novelty`` experiment's choice is one rung across
-    detectors, which its readers label, ``models.novelty.experiment.ACROSS_DETECTORS``).
-    Records without an overall choice are left out, as in
-    :func:`task_view`; a descriptive experiment, which chooses nothing, is listed
-    with no target, no choice and no score.
+    An experiment compares several models on one question and chooses one of
+    them, its *overall choice*, on its *selection data*, never on the
+    evaluation set: the model-selection set under a single split; under
+    nested cross-validation, each round's own (one fold set aside, or the
+    inner folds of a cross-validation over the others); or, for models that
+    fit nothing across people, the training and model-selection sets
+    together. A *task folder*, ``runs/task-<label>-<16 hex>/`` in the
+    dataset folder, gathers every experiment that asked the same question
+    (``riseup.experiments.recorded_task_nodes`` lists them). This function
+    gives one row per experiment recorded in one task folder: its protocol,
+    the metric its choice was made on, the model chosen and that model's
+    score. Use it to see what each experiment chose before reading one in
+    full with ``riseup.experiments.read_experiment``, and to find an
+    experiment's id from what the experiment is: the id is a fingerprint,
+    which tells you nothing about it. ``riseup.experiments.task_view``
+    gathers the same experiments model by model, and
+    ``python -m riseup.run.leaderboard`` prints both.
+
+    It reads each *experiment record*, ``analysis/ex-<16 hex>/record.json``
+    in the dataset folder, and opens no other file. An experiment is listed
+    when its record names the task folder and either made a choice or is
+    descriptive. A descriptive experiment, which fits every model on
+    everyone and chooses nothing, is listed with no target, no choice and no
+    score. An experiment that applies kept models (protocol ``apply``)
+    chooses nothing and fits nothing in a task folder, so it is never
+    listed.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        The dataset folder: the one holding ``analysis/``. A cloud location
+        such as ``"gs://bucket/study"`` is read when ``filesystem`` is given.
+    task_node : str
+        The task folder's name, ``task-<label>-<16 hex>``, as
+        ``riseup.experiments.recorded_task_nodes`` gives it in its
+        ``task_node`` column: the name alone, not its path.
+    filesystem : pyarrow.fs.FileSystem, optional
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per experiment, in the order of their ids (see Notes), with
+        these columns, each empty where it does not apply:
+
+        - ``analysis_id`` (str): the experiment's id, ``ex-<16 hex>``; its
+          record is ``analysis/<id>/``.
+        - ``protocol`` (str): ``single_split``, ``nested_cv`` or
+          ``descriptive``.
+        - ``inner`` (str): under nested cross-validation, how each round
+          chose: ``holdout``, on one fold set aside for it, or ``cv``, by a
+          cross-validation over the remaining folds.
+        - ``target`` (str): the metric the choice was made on, the spec's
+          ``selection.metric``, such as ``auroc``.
+        - ``level`` (str): what the target scored, such as ``unit``, each
+          window's score as it is, or ``person``, one score per person (per
+          session, for a task at session level). A spec that wrote the
+          synonym ``participant`` is listed as ``person``, as
+          :func:`task_view` lists it, so one experiment reads one word
+          everywhere ``riseup.run.leaderboard`` prints it.
+        - ``selection_data`` (str): what the choice was made on, in words,
+          such as ``task_select`` (the model-selection set) under a single
+          split, ``each outer round's select part`` under nested
+          cross-validation with ``holdout``, and ``nothing: the descriptive
+          mode chooses nothing``.
+        - ``chosen`` (str): the model chosen, by its name in the spec's
+          ``rungs``. Empty where nothing was chosen: in a descriptive
+          experiment, and where no competing model could be scored on the
+          selection data (under nested cross-validation, where none was
+          scored in every round).
+        - ``score`` (float): the chosen model's score on ``target``, on the
+          selection data: under a single split, on the model-selection set
+          (on the training and model-selection sets together, for models
+          that fit nothing across people); under nested cross-validation, the
+          mean over the rounds of its score on each round's selection data.
+          It is the best of the models compared, and so optimistic: an
+          experiment's results hold the scores on the evaluation set
+          (``riseup.experiments.read_experiment``;
+          ``riseup.experiments.headline`` picks the rows reported first).
+        - ``tied`` (str): the models tied with the chosen one at that score,
+          the chosen one among them, separated by ``", "``; an empty string
+          where there was no tie. A tie is drawn with the spec's ``seed``.
+        - ``among`` (str): the models that competed for the choice, in the
+          spec's order, separated by ``", "``: every model but the
+          permutation controls (models trained again with the labels
+          shuffled among the people), or only those the spec's
+          ``choose_among`` names. An empty string for a descriptive
+          experiment.
+        - ``n_rungs`` (int): how many models the spec names, permutation
+          controls included. A model run with several seeds counts once.
+        - ``task_kind`` (str): the kind of analysis, as the experiment's task
+          decides it, such as ``binary`` (two groups), ``multiclass``,
+          ``regression`` or ``clustering``.
+
+        Empty, with these columns and types, when no experiment in the task
+        folder is listed.
+
+    Raises
+    ------
+    ValueError
+        If ``task_node`` is not a task folder's name, as a path or a label
+        file's name is not; if ``root`` is a cloud location and no
+        ``filesystem`` is given.
+    FileNotFoundError
+        If ``runs/`` in the dataset folder holds no task folder of that
+        name, as ``riseup.experiments.task_view`` refuses it.
+    NotADirectoryError
+        If ``analysis`` in the dataset folder is a file, not a folder.
+
+    See Also
+    --------
+    - ``riseup.experiments.recorded_task_nodes``: the task folders that
+      hold a recorded experiment.
+    - ``riseup.experiments.task_view``: every model tried on the question,
+      at its best across these experiments.
+    - ``riseup.experiments.read_experiment``: one experiment in full, by its
+      id.
+
+    Notes
+    -----
+    An experiment's id is a fingerprint of what it ran, so the rows' order
+    says nothing about when each experiment ran: select a row by its
+    columns, as the examples do, never by its position.
+
+    Examples
+    --------
+    The examples use the models demo ``riseup-demo-models``: 60 invented
+    people with label files, a split, feature sets and recorded experiments.
+    These commands recorded the experiments the examples read, each from an
+    example spec file:
+
+    ```bash
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-nested.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment group-single-split.json
+    python -m riseup.run.experiment --data-root riseup-demo-models --experiment lifestyle-clusters.json
+    ```
+
+    ``group-nested.json`` compares four models of ``group`` under nested
+    cross-validation, and ``group-single-split.json`` asks the same question
+    under a single split, so the two share a task folder.
+    ``lifestyle-clusters.json`` clusters the people, with no label file, and
+    chooses nothing.
+
+    >>> from riseup import experiments
+    >>> nodes = experiments.recorded_task_nodes("riseup-demo-models")
+    >>> node = nodes.loc[nodes["labelling"] == "group", "task_node"].iloc[0]
+    >>> view = experiments.experiments_view("riseup-demo-models", node)
+    >>> columns = ["protocol", "inner", "selection_data", "chosen", "n_rungs"]
+    >>> print(view.sort_values("protocol")[columns].to_string(index=False))
+        protocol   inner                 selection_data       chosen  n_rungs
+       nested_cv holdout each outer round's select part    hgb_steps        4
+    single_split    <NA>                    task_select logreg_steps        3
+
+    The single split names three models: a trivial baseline, a logistic
+    regression and its permutation control, whose 20 draws count as one.
+    Find the nested cross-validation's id by its protocol, and read what its
+    choice was made among:
+
+    >>> analysis_id = view.loc[view["protocol"] == "nested_cv", "analysis_id"].iloc[0]
+    >>> nested = view.loc[view["analysis_id"] == analysis_id].iloc[0]
+    >>> nested["among"]
+    'baseline, logreg_steps, logreg_steps_hr, hgb_steps'
+    >>> round(float(nested["score"]), 2)
+    0.67
+
+    The clustering is in a task folder of its own, and chose nothing:
+
+    >>> clusters = nodes.loc[nodes["labelling"].isna(), "task_node"].iloc[0]
+    >>> described = experiments.experiments_view("riseup-demo-models", clusters)
+    >>> described[["protocol", "chosen", "n_rungs", "task_kind"]]
+          protocol chosen  n_rungs   task_kind
+    0  descriptive   <NA>        2  clustering
     """
-    if not TASK_NODE_PATTERN.fullmatch(str(task_node)):
-        raise ValueError(f"{task_node!r} is not a task node's name (task-<labelling>-<16 hex>, a directory under "
-                         "runs/)")
+    # Reads record.json only (overall_choice, described, units.task_kind). A novelty experiment's choice is one rung
+    # across detectors, which its readers label (models.novelty.experiment.ACROSS_DETECTORS).
+    _require_task_node(root, task_node, filesystem)
     rows = []
     for analysis_id in results_store.list_experiments(root, filesystem=filesystem):
         record = results_store.read_record(root, analysis_id, filesystem=filesystem)
@@ -816,7 +1538,8 @@ def experiments_view(root: paths.StorePath, task_node: str, *, filesystem=None) 
             # Listed, with nothing chosen.
             rows.append({"analysis_id": analysis_id, "protocol": record["spec"]["protocol"], "inner": None,
                          "target": None, "level": None, "selection_data": DESCRIBED_SELECTION,
-                         "chosen": None, "score": None, "tied": "", "among": "", "n_rungs": len(record["described"]),
+                         "chosen": None, "score": None, "tied": "", "among": "",
+                         "n_rungs": _models_named(record["described"]),
                          "task_kind": (record.get("units") or {}).get("task_kind")})
             continue
         choice = record.get("overall_choice")
@@ -824,7 +1547,8 @@ def experiments_view(root: paths.StorePath, task_node: str, *, filesystem=None) 
             continue
         rows.append({"analysis_id": analysis_id, "protocol": record["spec"]["protocol"],
                      "inner": record["spec"].get("inner"), "target": choice["target"]["name"],
-                     "level": choice["target"]["level"], "selection_data": choice["selection_data"],
+                     "level": selection.canonical_level(str(choice["target"]["level"])),
+                     "selection_data": choice["selection_data"],
                      "chosen": choice["chosen"], "score": choice["score"], "tied": ", ".join(choice["tied"]),
                      "among": ", ".join(choice["among"]), "n_rungs": len(choice["rungs"]),
                      "task_kind": (record.get("units") or {}).get("task_kind")})

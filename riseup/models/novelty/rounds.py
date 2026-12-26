@@ -4,7 +4,7 @@ A stream model fits nothing across people, so a round of it is one **setting** a
 turn: the person's streamed days (``windowing/stream.stream_windows``, whose eligible windows are the noon valid
 days the burn-in counts), their features (``windowing/features/day.day_features``, less the common-mode term where
 the experiment has one, their stratum's, ``models.novelty.common_mode``) and their knowledge dates, scored online
-(``models.novelty.scorer.score_person``). Nothing crosses people, so the people are scored in any order,
+(``models.novelty.scorer.score_person``; :func:`score_people` for the other kinds). Nothing crosses people, so the people are scored in any order,
 in parallel processes, and the round's two tables are written **in parts**, one per canonical shard
 batch (``runs.write_score_part``), each through the gate: no step holds a round's whole table.
 
@@ -15,8 +15,9 @@ calendar days. :func:`price` states the bytes before anything is read; each roun
 shared across rounds is not built: the search service calls its objective once per trial).
 
 **What a round records of how it was scored** (:data:`ROUND_MARKS`): its manifest carries them, and a complete round
-is reused only when they match (:func:`check_reused`), so a round scored before the burn-in counted noon valid days
-is refused rather than read as current.
+is reused only when they match (:func:`check_reused`), so a round scored under another burn-in count or restart rule
+(one made before a silence started a new burn-in with the reference kept, or before the comparator had a burn-in) is
+refused rather than read as current.
 
 :class:`StreamTask` is what every round of one task reads beside its setting: the people, their
 knowledge dates (the ``anchors`` and ``resumes`` events labellings), the task's day and silence settings
@@ -37,6 +38,7 @@ from riseup.models import schema as models_schema
 from riseup.models.io import runs
 from riseup.models.novelty import common_mode
 from riseup.models.novelty import population_reference as reference_mod
+from riseup.models.novelty import recent_change as recent_mod
 from riseup.models.novelty import scorer as scorer_mod
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import canonical
@@ -65,8 +67,8 @@ __all__ = [
 READS: dict[str, tuple[str, ...]] = {"epochs": stream.STREAM_EPOCH_COLUMNS, "intervals": stream.STREAM_INTERVAL_COLUMNS}
 
 #: What a stream round's manifest records of how its scores were made (module docstring): the scorer's burn-in count
-#: (``scorer.BURN_IN_MARKS``). Recorded on every round, the comparator's too, and compared whole on reuse
-#: (:func:`check_reused`); a change to the burn-in rule changes them, so a round scored under the old rule is refused.
+#: and restart rule (``scorer.BURN_IN_MARKS``). Recorded on every round, the comparator's too, and compared whole on
+#: reuse (:func:`check_reused`); a change to either changes them, so a round scored under the old rule is refused.
 ROUND_MARKS: dict[str, t.Any] = dict(scorer_mod.BURN_IN_MARKS)
 
 #: The memory one stream-round process holds, as a container counts it: measured on the Workbench (an n2-standard-16
@@ -83,7 +85,7 @@ _UNWRITTEN_ROUND = "task-timing-0000000000000000/learner-timing-0000000000000000
 
 class RoundOutOfDate(ValueError):
     """A complete stream round whose manifest does not record this code's :data:`ROUND_MARKS`: scored under another
-    burn-in count, so its scores are not today's."""
+    burn-in count or restart rule, so its scores are not today's."""
 
 
 def check_reused(manifest: t.Mapping[str, t.Any], run_id: str) -> None:
@@ -98,8 +100,9 @@ def check_reused(manifest: t.Mapping[str, t.Any], run_id: str) -> None:
     said = scorer_mod.burn_in_marks_differ(manifest)
     if said is not None:
         raise RoundOutOfDate(
-            f"stream round {run_id} {said}, and this code scores under {ROUND_MARKS}: its burn-in was counted "
-            "otherwise, so its scores are not today's; run the experiment again with --overwrite to score it again")
+            f"stream round {run_id} {said}, and this code scores under {ROUND_MARKS}: its detector followed the "
+            "states otherwise, so its scores are not today's; run the experiment again with --overwrite to score it "
+            "again")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,7 +116,8 @@ class StreamTask:
     known, over : pandas.DataFrame
         The ``anchors`` and ``resumes`` events labellings' rows (``participant_id``, ``label_start``).
     epoch_length_s, day_start_hour, min_worn_hours, reset_after_days, min_history_days : int
-        The task's unit and burn-in (``tasks.spec.UnitSpec``, ``TaskSpec.min_history_days``).
+        The task's unit and burn-in (``tasks.spec.UnitSpec``, ``TaskSpec.min_history_days``); the last two set every
+        detector's states, the comparator's too (``scorer.window_states``).
     max_signal_value : float or None
     hourly_wear_rule : str
         The experiment's ``day`` block: the hourly step cap and the wear rule of the step features.
@@ -225,7 +229,8 @@ def score_people(tables: t.Mapping[str, pd.DataFrame], people: t.Sequence[str], 
     A ``population_reference.Config`` scores every person by the population comparator
     (``population_reference.score_person``) against ``task.population_reference``, with no common-mode term
     (same date, so no season term); ``levels``, when given, then counts each scored statistic's cell level into it.
-    Any other configuration is a per-person detector's (``scorer.score_person``).
+    Any other configuration is a per-person detector's, read less the common-mode term where the task holds one: a
+    ``recent_change.Config`` is scored by ``recent_change.score_person``, every other by ``scorer.score_person``.
 
     Raises
     ------
@@ -257,13 +262,15 @@ def score_people(tables: t.Mapping[str, pd.DataFrame], people: t.Sequence[str], 
                                           hourly_wear_rule=task.hourly_wear_rule, features=task.features)
         if comparator:
             s, f = reference_mod.score_person(days, frame, events[person], config, task.population_reference,
-                                              levels=levels)
+                                              min_history_days=task.min_history_days,
+                                              reset_after_days=task.reset_after_days, levels=levels)
             scores.append(s)
             features.append(f)
             continue
         if task.common_mode is not None:
             frame = task.common_mode.apply(person, frame, days.dates)
-        s, f = scorer_mod.score_person(days, frame, events[person], config)
+        score_person = recent_mod.score_person if isinstance(config, recent_mod.Config) else scorer_mod.score_person
+        s, f = score_person(days, frame, events[person], config)
         scores.append(s)
         features.append(f)
     return _concat(scores), _concat(features)

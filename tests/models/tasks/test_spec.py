@@ -105,6 +105,16 @@ def test_a_spec_wrong_on_its_own_is_refused_naming_the_field(changes, message):
         spec.load(_with(**changes))
 
 
+def test_an_unknown_field_is_refused_naming_every_field_a_spec_may_hold():
+    """The refusal lists what the check accepts: the state task's own fields too, said to be the state task's."""
+    with pytest.raises(spec.TaskSpecError, match="unknown field") as caught:
+        spec.load(_with(signals=["steps"]))
+    message = str(caught.value)
+    for name in (*spec._REQUIRED_FIELDS, *spec._OPTIONAL_FIELDS, *spec.STATE_FIELDS, *spec.STATE_OPTIONAL_FIELDS):
+        assert repr(name) in message, f"{name!r} is accepted by the check but not named by the refusal"
+    assert "state task" in message
+
+
 def test_multiclass_takes_no_positive_class_and_no_matched_sets():
     three = {"present": ["present"], "possible": ["possible"], "control": ["control_b"]}
     s = spec.load(_with(classes=three, positive_class=None))

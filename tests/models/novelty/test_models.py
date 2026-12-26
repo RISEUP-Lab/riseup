@@ -8,7 +8,7 @@ from riseup.models import registry, schema
 from riseup.models.novelty import models
 
 KEYS = ("median_forecaster", "median_weekend_forecaster", "forecaster_ensemble", "directional_contrast",
-        "population_reference")
+        "population_reference", "recent_change")
 
 
 def test_the_stream_models_are_per_person_label_free_novelty_rungs():

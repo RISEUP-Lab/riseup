@@ -74,14 +74,18 @@ import pandas as pd
 from riseup.analysis import bootstrap, permutation
 from riseup.analysis.metrics import episodes
 from riseup.analysis.novelty import alarms, readings
-from riseup.analysis.novelty.calibrate import Calibration, Configuration
+from riseup.analysis.novelty.calibrate import Calibration, Configuration, unmarked
 from riseup.analysis.novelty.layout import Layout
+from riseup.models import schema as models_schema
 
 __all__ = [
     "ADDED_COLUMNS",
     "CHANCE_RANDOM_FORM",
     "CHANCE_RANDOM_TABLES",
     "check_chance_random_form",
+    "check_within_person_form",
+    "WITHIN_PERSON_FORM",
+    "WITHIN_PERSON_TABLES",
     "EARLIER_CHANCE_RANDOM_FORMS",
     "ALARM_PROFILE_BIN_DAYS",
     "ALARM_PROFILE_DRAWS",
@@ -182,6 +186,13 @@ EARLIER_CHANCE_RANDOM_FORMS: dict[str | None, str] = {
 #: only from a record of today's form; a novelty record's leaderboard (b) holds it too, and
 #: ``analysis.io.results.read_experiment`` reads that only from such a record).
 CHANCE_RANDOM_TABLES: tuple[str, ...] = ("measures", "curve")
+#: The form of the within-person reference a record's ``within_person_ratio`` holds: hot and cold days compared within
+#: a person and a band of days learned (``analysis.novelty.within_person``). A record that does not say so holds, under
+#: that name and in the ``above_1`` and ``warns`` read off it, the ratio over a person's days whatever the detector had
+#: learned by then, and is refused where they are read (:func:`check_within_person_form`).
+WITHIN_PERSON_FORM: str = "days_learned"
+#: The novelty tables whose rows hold it (as :data:`CHANCE_RANDOM_TABLES`).
+WITHIN_PERSON_TABLES: tuple[str, ...] = ("measures",)
 _STRINGS: dict[str, tuple[str, ...]] = {
     "contrasts": ("task_set", "round", "output", "direction"),
     "aligned_outputs": ("task_set", "round", "output"),
@@ -232,7 +243,8 @@ STATEMENTS: dict[str, str] = {
         "chance_position_matched and lift reads them NaN until a --rescore"),
     "replication": (
         "The choice made on task_fit alone (every configuration of every round calibrated on the controls' "
-        "cold days of task_fit and scored by the selection metric on its starts, ties drawn with the experiment's seed) and read on "
+        "cold days of task_fit and chosen by the study's rule on its starts, ties drawn with the experiment's seed; "
+        "task_fit_score the selection metric less its tie-break term) and read on "
         "task_select at its task_fit threshold, beside task_select's floors, its position-matched floor and its "
         "lift over floor (b) (as rounds'); scope rung; detector (the best of a detector's competing rungs' picks, "
         "rung the detector's name: record.novelty.detector_choices); and overall (the best of every competing "
@@ -259,8 +271,10 @@ STATEMENTS: dict[str, str] = {
 
 def record_entry() -> dict[str, t.Any]:
     """The record's ``novelty.diagnostics`` entry: one statement a table (:data:`STATEMENTS`) and the constants, the
-    random-alarm check's form among them (:data:`CHANCE_RANDOM_FORM`)."""
+    random-alarm check's form (:data:`CHANCE_RANDOM_FORM`) and the within-person reference's
+    (:data:`WITHIN_PERSON_FORM`) among them."""
     return {"tables": dict(STATEMENTS), "chance_random_form": CHANCE_RANDOM_FORM,
+            "within_person_form": WITHIN_PERSON_FORM,
             "aligned_output_days": ALIGNED_OUTPUT_DAYS,
             "aligned_output_draws": ALIGNED_OUTPUT_DRAWS, "surrogate_draws": readings.SURROGATE_DRAWS,
             "position_bands": list(readings.POSITION_BANDS), "alarm_profile_offsets": list(ALARM_PROFILE_OFFSETS),
@@ -287,6 +301,26 @@ def check_chance_random_form(record: t.Mapping[str, t.Any], table: str) -> None:
         raise ValueError(f"{table}: the record {said}: its chance_random is {was}, not today's form "
                          f"({CHANCE_RANDOM_FORM!r}: the renewal share beyond the quiet period); run the "
                          "experiment again with --rescore to rewrite it")
+
+
+def check_within_person_form(record: t.Mapping[str, t.Any], table: str) -> None:
+    """Refuse reading the within-person reference from a novelty record whose ``novelty.diagnostics`` does not say it
+    holds today's form (:data:`WITHIN_PERSON_FORM`), as :func:`check_chance_random_form` refuses the random-alarm
+    check's; ``table`` is the table read, as the refusal names it.
+
+    Raises
+    ------
+    ValueError
+        The record says another form, or none; ``--rescore`` rewrites it from its rounds.
+    """
+    held = (((record.get("novelty") or {}).get("diagnostics") or {}).get("within_person_form"))
+    if held != WITHIN_PERSON_FORM:
+        said = "records no within_person_form" if held is None else f"records within_person_form {held!r}"
+        was = ("the ratio over all of a person's hot and cold days" if held is None
+               else "a form this code does not know")
+        raise ValueError(f"{table}: the record {said}: its within_person_ratio is {was}, not today's form "
+                         f"({WITHIN_PERSON_FORM!r}: days compared at the same length of learning); run the experiment "
+                         "again with --rescore to rewrite it")
 
 
 def frame(name: str, rows: t.Sequence[t.Mapping[str, t.Any]]) -> pd.DataFrame:
@@ -469,7 +503,8 @@ class OutputSums:
 
     def add_rows(self, rows_frame: pd.DataFrame) -> None:
         """A block of a round's ``feature_scores`` rows (``participant_id``, ``date``, ``output``, ``value``), holding
-        whole people: rows of people outside the host, of other outputs or off the grid are skipped."""
+        whole people: rows of people outside the host, of other outputs, off the grid or on a dormant day are
+        skipped, as the daily scores of dormant days are (``alarms.day_series``)."""
         layout = self.layout
         n_people, n_days = layout.series.restart.shape
         outputs = rows_frame["output"]
@@ -486,6 +521,8 @@ class OutputSums:
         day = pd.DatetimeIndex(rows_frame["date"]).values.astype("datetime64[D]").astype("int64")
         cols = np.where(person >= 0, day - layout.series.first_day[np.maximum(person, 0)], -1)
         keep = (which >= 0) & (person >= 0) & (cols >= 0) & (cols < n_days)
+        if layout.series.dormant is not None:
+            keep[keep] &= ~layout.series.dormant[person[keep], cols[keep]]
         value = rows_frame["value"].to_numpy(dtype="float64")
         for o in np.unique(which[keep]):
             here = keep & (which == o)
@@ -714,7 +751,7 @@ def lift(sensitivity: float, floor: float) -> float:
     return float(sensitivity) / float(floor)
 
 
-def alarms_on(layout: Layout, configuration: Configuration, threshold: float, *, refractory: int,
+def alarms_on(layout: Layout, configuration: Configuration, threshold: float, *, quiet_period: int,
               band: np.ndarray | None = None, profile: bool = False) -> Alarms:
     """A configuration's alarms at ``threshold`` on ``layout`` (``analysis.novelty.alarms.alarm_days``), and the
     scored, non-frozen windows its statistic has (``readings``' definition), summarised (:class:`Alarms`).
@@ -728,9 +765,9 @@ def alarms_on(layout: Layout, configuration: Configuration, threshold: float, *,
         Keep the alarm profile's counts (:class:`AlarmProfileCounts`); needs ``band``.
     """
     policy, m = configuration.policy, int(configuration.m)
-    det = readings.Detector(configuration=configuration, threshold=float(threshold), refractory=int(refractory),
+    det = readings.Detector(configuration=configuration, threshold=float(threshold), quiet_period=int(quiet_period),
                             budget=_NAN, grid=np.array([float(threshold)]), secondary={})
-    alarm = alarms.alarm_days(layout.series, policy, m, float(threshold), refractory=int(refractory))
+    alarm = alarms.alarm_days(layout.series, policy, m, float(threshold), quiet_period=int(quiet_period))
     scored = readings._scored(layout, det)
     on_scored = alarm & scored
     cold = layout.cold
@@ -825,16 +862,16 @@ def shifted_sensitivity(al: Alarms, part: Part, fractions: np.ndarray) -> np.nda
     return hits.sum(axis=1) / float(len(starts))
 
 
-def _floor(chances: np.ndarray, stretch_days: np.ndarray, rate: float, refractory: int) -> float:
+def _floor(chances: np.ndarray, stretch_days: np.ndarray, rate: float, quiet_period: int) -> float:
     """Floor (a) at ``rate``, as the readings read it (``readings._floor``: NaN where it does not apply, a stretch
     longer than *R*, or there is no rate); NaN with no start. The tables carry no note: the record's statement says
     what a NaN floor means."""
     if len(chances) == 0:
         return _NAN
-    return readings._floor(chances, stretch_days, rate, refractory)[0]
+    return readings._floor(chances, stretch_days, rate, quiet_period)[0]
 
 
-def read_alarms(layout: Layout, al: Alarms, part: Part, *, refractory: int, fractions: np.ndarray,
+def read_alarms(layout: Layout, al: Alarms, part: Part, *, quiet_period: int, fractions: np.ndarray,
                 weights: np.ndarray | None = None, alpha: float = 0.05) -> dict[str, t.Any]:
     """A configuration's readings on one part, the rows' figures of ``rounds`` and ``replication``.
 
@@ -877,10 +914,10 @@ def read_alarms(layout: Layout, al: Alarms, part: Part, *, refractory: int, frac
     if al.position_counts is not None and n_starts:
         # Each stretch window's own rate summed (its expected alarms), so floor (a)'s form at a rate of 1 (readings').
         expected = al.position_counts[starts] @ _part_band_rates(al, people)
-        position = _floor(expected, days, 1.0 if np.isfinite(expected).all() else _NAN, refractory)
+        position = _floor(expected, days, 1.0 if np.isfinite(expected).all() else _NAN, quiet_period)
     return {"sensitivity": sensitivity, "ci_low": low, "ci_high": high, "false_alarm_rate": float(rate),
-            "chance_analytic": _floor(chances, days, p, refractory),
-            "chance_rate_matched": _floor(chances, days, p_holders, refractory),
+            "chance_analytic": _floor(chances, days, p, quiet_period),
+            "chance_rate_matched": _floor(chances, days, p_holders, quiet_period),
             "chance_time_shift": surrogate, "chance_time_shift_p": float(p_value), "n_starts": n_starts,
             "chance_position_matched": float(position), "lift": lift(sensitivity, surrogate), "draws": draws}
 
@@ -957,13 +994,13 @@ def alarm_profile(layout: Layout, al: Alarms, part: Part, *, round_id: str, conf
 
 
 def pick(candidates: t.Sequence[t.Mapping[str, t.Any]], *, seed: int, what: str) -> t.Mapping[str, t.Any] | None:
-    """The candidate with the best ``task_fit_score``, an exact tie drawn with ``seed`` (as
+    """The candidate with the best ``task_fit_score``, a tie (``models.schema.scores_tie``) drawn with ``seed`` (as
     ``calibrate.select`` draws its own); ``None`` with no candidate scored."""
     scored = [c for c in candidates if c.get("task_fit_score") is not None and math.isfinite(c["task_fit_score"])]
     if not scored:
         return None
     best = max(c["task_fit_score"] for c in scored)
-    tied = [c for c in scored if c["task_fit_score"] == best]
+    tied = [c for c in scored if models_schema.scores_tie(c["task_fit_score"], best)]
     if len(tied) == 1:
         return tied[0]
     rng = bootstrap.draw_seed(seed, what, tuple(str(c["key"]) for c in tied))
@@ -972,7 +1009,8 @@ def pick(candidates: t.Sequence[t.Mapping[str, t.Any]], *, seed: int, what: str)
 
 def replication_row(scope: str, chosen: t.Mapping[str, t.Any] | None) -> dict[str, t.Any]:
     """A ``replication`` row from a :func:`pick` (its readings on ``task_select`` under ``task_select``), or the row
-    of no pick: no round and NaN."""
+    of no pick: no round and NaN. ``task_fit_score`` is shown without what the choice takes off a configuration whose
+    within-person reference is not above 1 (``calibrate.unmarked``)."""
     if chosen is None:
         return {"scope": scope, "chosen_round": None, "configuration": None, "threshold": _NAN,
                 "task_fit_score": _NAN, "task_fit_sensitivity": _NAN, "task_select_sensitivity": _NAN,
@@ -982,7 +1020,7 @@ def replication_row(scope: str, chosen: t.Mapping[str, t.Any] | None) -> dict[st
                 "task_select_chance_position_matched": _NAN, "task_select_lift": _NAN}
     ts = chosen["task_select"]
     return {"scope": scope, "chosen_round": chosen["round"], "configuration": chosen["configuration"],
-            "threshold": float(chosen["threshold"]), "task_fit_score": float(chosen["task_fit_score"]),
+            "threshold": float(chosen["threshold"]), "task_fit_score": unmarked(chosen["task_fit_score"])[0],
             "task_fit_sensitivity": float(chosen["task_fit_sensitivity"]),
             "task_select_sensitivity": ts["sensitivity"], "task_select_ci_low": ts["ci_low"],
             "task_select_ci_high": ts["ci_high"], "task_select_false_alarm_rate": ts["false_alarm_rate"],
@@ -1073,7 +1111,7 @@ def read_round(layouts: t.Mapping[str, Layout], subsets_in: t.Sequence[tuple[str
                round_id: str, setting: str, daily_outputs: t.Sequence[str],
                feature_frames: t.Iterable[pd.DataFrame] | None, feature_outputs: t.Sequence[str],
                directions: t.Mapping[str, str], configurations: t.Sequence[RoundConfiguration],
-               chosen: RoundConfiguration | None, selection_label: str, refractory: int, bootstrap_n: int, seed: int,
+               chosen: RoundConfiguration | None, selection_label: str, quiet_period: int, bootstrap_n: int, seed: int,
                alpha: float) -> dict[str, t.Any]:
     """Every diagnostic of one stream round on the subsets read (module docstring) but the replication.
 
@@ -1149,14 +1187,14 @@ def read_round(layouts: t.Mapping[str, Layout], subsets_in: t.Sequence[tuple[str
             if candidate.threshold is None:
                 continue
             is_chosen = candidate == chosen
-            al = alarms_on(layout, candidate.configuration, candidate.threshold, refractory=refractory,
+            al = alarms_on(layout, candidate.configuration, candidate.threshold, quiet_period=quiet_period,
                            band=band if is_chosen else None, profile=is_chosen)
             for label, part in mine:
                 if label == selection_label and candidate in configurations:
                     observed.append(float(al.hit[part.starts].mean()) if len(part.starts) else _NAN)
                     draws.append(shifted_sensitivity(al, part, fractions[label]))
                 if is_chosen:
-                    read = read_alarms(layout, al, part, refractory=refractory, fractions=fractions[label])
+                    read = read_alarms(layout, al, part, quiet_period=quiet_period, fractions=fractions[label])
                     rows["rounds"].append(_round_row(label, round_id, setting, chosen, read, len(part.starts)))
                     rows["alarm_profile"] += alarm_profile(layout, al, part, round_id=round_id,
                                                            configuration=chosen.configuration.label(),

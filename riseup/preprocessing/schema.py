@@ -50,7 +50,8 @@ definition change:
   that is neither skdh's nor the vendor's: nocturnal **pulse**-rate
   variability, computed by ``sensors/bvp/prv.py`` over the detected sleep
   episode and merely carried through the aggregation. Null wherever the
-  source has no raw PPG waveform, which today is everywhere but the E4.
+  source has no raw pulse wave: of today's devices, all but the Empatica E4
+  and EmbracePlus.
 - Daily table -- one row per ``(participant_id, date)``: vendor daily summaries,
   daily step totals, wear time, resting HR, and per-day validity. The
   validity columns are what :func:`tables.daily.compute_daily_validity`
@@ -144,11 +145,13 @@ To recover the epoch-level view -- telling a real Cole-Kripke-derived ``"wake"``
 apart from one merely assumed because no window was found that night -- join the
 epoch's night onto the interval table and read presence or absence. Note the
 attribution is not a plain calendar-date join: ``sleep_stage`` is assigned over
-``skdh``'s own day windows (noon-to-noon by default), while ``night_date`` is
-the calendar date a detected window *started*.
+``skdh``'s own day windows (noon-to-noon by default), and ``night_date`` is the
+date of the noon that opens the window a sleep period was found in, so an epoch
+between midnight and noon belongs to the night dated the day before.
 """
 
 import re
+from collections.abc import Iterable
 
 import pandas as pd
 
@@ -263,20 +266,21 @@ EPOCH_DTYPES: dict[str, str] = {
     "hr_avg": "float64",
     # Near-body temperature, degC, mean over an epoch's in-bound samples.
     # ONE column for two physical quantities -- a wrist thermopile's SKIN
-    # temperature (Empatica E4) and a sensor package's own DEVICE temperature
-    # (Axivity .cwa, GENEActiv .bin) -- told apart by `source` on the same row,
-    # the way `wear_flag` is. Null wherever the device records none.
+    # temperature (Empatica E4 and EmbracePlus) and a sensor package's own
+    # DEVICE temperature (Axivity .cwa) -- told apart by `source` on the same
+    # row, the way `wear_flag` is. Null wherever the device records none.
     # Interpretable as body-related ONLY where wear_flag is True: off the wrist
-    # the same channel reads room air. See docs/preprocessing/user-guide/data-contracts/canonical-tables.md.
+    # the same channel reads room air. See docs/developer/preprocessing/user-guide/data-contracts/canonical-tables.md.
     "temp_avg": "float64",
     # --- Electrodermal activity, from sensors/eda/ ---------------------------
-    # Raw-EDA devices only (Empatica E4 today); null everywhere else. All four
+    # Raw-EDA devices only (Empatica E4 and EmbracePlus); null everywhere else. All four
     # are written together or not at all, and a null means "this modality did
     # not cover this epoch", never zero.
     #
-    # Mean TONIC skin conductance level, microsiemens, over the epoch's
-    # Kleckner-VALID samples only. Null below `min_eda_coverage` -- the same
-    # coverage rule as temp_avg, for the same reason. This is the channel with
+    # Mean of the epoch's VALID samples (Kleckner's four rules), microsiemens:
+    # the skin conductance level. Taken from the signal as recorded, not from a
+    # tonic component. Null below `min_eda_coverage` -- the same coverage rule
+    # as temp_avg, for the same reason. This is the channel with
     # the free-living evidence behind it; the SCR pair below is more fragile.
     "eda_scl_mean": "float64",
     # Fraction of the epoch's EDA samples passing all four Kleckner 2018 rules
@@ -284,7 +288,7 @@ EPOCH_DTYPES: dict[str, str] = {
     # A DATA-QUALITY and SKIN-CONTACT claim, deliberately NOT folded into
     # wear_flag, which stays on the accelerometer definition -- the two
     # legitimately disagree, because a band can be worn with a dry electrode
-    # making no contact. See docs/preprocessing/user-guide/data-contracts/canonical-tables.md.
+    # making no contact. See docs/developer/preprocessing/user-guide/data-contracts/canonical-tables.md.
     "eda_valid_fraction": "float64",
     # Skin conductance responses whose PEAK falls in this epoch, and the sum of
     # their amplitudes in microsiemens. The detection threshold is ABSOLUTE
@@ -392,16 +396,14 @@ SLEEP_EPISODE_DTYPES: dict[str, str] = {
     "night_qc_flags": "string",  # comma-separated codes; "" when none fired
     "source": "string",
     # --- Nocturnal pulse-rate variability, from sensors/bvp/prv.py ------------
-    # Raw-PPG devices only (Empatica E4 today); null everywhere else, including
+    # Raw-PPG devices only (Empatica E4 and EmbracePlus); null everywhere else, including
     # on every vendor path -- Fitbit exposes no PPG waveform through the All of
     # Us CDR, so AoU emits all seven as null by construction.
     #
     # PRV, NOT HRV. These come from PPG pulse peaks, so they measure
     # *pulse*-rate variability. PRV tracks ECG heart-rate variability well at
-    # rest and degrades with movement (Schaefer & Vagedes 2013), which is part
-    # of why the measurement is confined to the detected sleep episode; the
-    # other part is that daytime wrist PPG on an E4 scores markedly lower mean
-    # pulse quality than at night.
+    # rest and degrades with movement (Schaefer & Vagedes 2013), which is why
+    # the measurement is confined to the detected sleep episode.
     #
     # WHAT THE VALUE IS: consecutive NON-OVERLAPPING windows of
     # `prv_window_length_s` are tiled across the night's sleep episode, the
@@ -411,7 +413,7 @@ SLEEP_EPISODE_DTYPES: dict[str, str] = {
     # window is dropped.
     #
     # RMSSD is the load-bearing one -- the recommended time-domain index for
-    # short recordings (Shaffer & Ginsburg 2017), most robust of the family to
+    # short recordings (Shaffer & Ginsberg 2017), most robust of the family to
     # artefact. SDNN over a 5-minute window is a short-term index and is NOT
     # comparable to the 24 h SDNN most of the clinical literature reports.
     "prv_rmssd_mean": "float64",  # ms
@@ -920,7 +922,10 @@ COVARIATES_DTYPES: dict[str, str] = {
 
 
 class SchemaError(ValueError):
-    """Raised when a table does not conform to its canonical schema."""
+    """The error raised when a table does not conform to its declared schema; the message names the check it failed.
+
+    It is a ``ValueError``, so a caller that catches ``ValueError`` catches it too.
+    """
 
 
 #: The disclosure floor: **the largest count of participants that is withheld**.
@@ -1058,6 +1063,72 @@ def format_count(n: int, *, floor: int | None = DISCLOSURE_FLOOR) -> str:
     return f"{n:,}"
 
 
+def listed(items: Iterable[object], *, quote: bool = False) -> str:
+    """Write several items in a message, separated by commas, never as a Python list.
+
+    The way a message of the gates and the dataset-folder checks names
+    several things. Its reader is fixing a file, not reading Python:
+    ``participant_id, date`` reads as the names it holds, where
+    ``['participant_id', 'date']`` reads as code. A Python call's own
+    argument checks (``must be one of``, an unknown table's name) keep
+    Python's form, since their reader is writing Python.
+
+    Parameters
+    ----------
+    items : iterable
+        The items, in the order to print them.
+    quote : bool, default False
+        ``False`` prints each item bare, for names: columns, keys, files,
+        dictionary keys. ``True`` quotes each one as Python would
+        (``'NA'``), for values a file holds, which may contain a space or a
+        comma, or be a token such as ``NA``, so their edges must show.
+
+    Returns
+    -------
+    str
+        The items separated by ``", "``; ``"none"`` when there are none.
+
+    Examples
+    --------
+    >>> listed(["participant_id", "date"])
+    'participant_id, date'
+    >>> listed(["NA", "#N/A N/A"], quote=True)
+    "'NA', '#N/A N/A'"
+    >>> listed([])
+    'none'
+    """
+    words = [repr(item) if quote else str(item) for item in items]
+    return ", ".join(words) if words else "none"
+
+
+def named_key(key: Iterable[str]) -> str:
+    """Write a table's key in a message as the pages write it.
+
+    A key of one column is its bare name, ``participant_id``; a key of several
+    is the columns in brackets, ``(participant_id, date)``, as the rules and
+    pages write a key, so a message and the page that explains it agree.
+
+    Parameters
+    ----------
+    key : iterable of str
+        The key's columns, in order.
+
+    Returns
+    -------
+    str
+        The key in words.
+
+    Examples
+    --------
+    >>> named_key(["participant_id"])
+    'participant_id'
+    >>> named_key(["participant_id", "date"])
+    '(participant_id, date)'
+    """
+    columns = [str(column) for column in key]
+    return columns[0] if len(columns) == 1 else f"({listed(columns)})"
+
+
 def _assert_columns_and_dtypes(
     df: pd.DataFrame,
     columns: list[str],
@@ -1085,8 +1156,8 @@ def _assert_columns_and_dtypes(
     missing = [c for c in columns if c not in df.columns]
     if missing:
         raise SchemaError(
-            f"{table}: missing required column(s) {missing}. "
-            f"Required: {columns}. Got: {list(df.columns)}"
+            f"{table}: missing required column(s) {listed(missing)}. "
+            f"Required: {listed(columns)}. Got: {listed(df.columns)}"
         )
     # Iterate `dtypes`, not `columns`. A name declared in DTYPES but absent
     # from COLUMNS is this schema's way of saying "optional, but typed if you
@@ -1105,14 +1176,48 @@ def _assert_columns_and_dtypes(
 
 
 def _assert_populated(df: pd.DataFrame, column: str, table: str) -> None:
-    """Assert a column has no nulls and, for strings, no empty values."""
+    """Assert a column has no missing value and, for text, no empty one.
+
+    The message names the column and counts the rows, as every check's does,
+    and shows none of them.
+    """
     if df.empty:
         return
-    if df[column].isna().any():
-        raise SchemaError(f"{table}: {column!r} must be populated on every row, found nulls")
+    missing = int(df[column].isna().sum())
+    if missing:
+        raise SchemaError(f"{table}: {column!r} is missing on {missing:,} row(s); it must be filled on every row")
     if str(df[column].dtype) in ("string", "object"):
-        if (df[column].astype("string").str.len() == 0).any():
-            raise SchemaError(f"{table}: {column!r} must be populated, found empty strings")
+        empty = int((df[column].astype("string").str.len() == 0).sum())
+        if empty:
+            raise SchemaError(f"{table}: {column!r} is empty on {empty:,} row(s); it must be filled on every row")
+
+
+def _assert_midnight(df: pd.DataFrame, column: str, table: str) -> None:
+    """Assert every value of a date column is a calendar date, at midnight.
+
+    The one definition of the rule for the date the canonical tables are joined
+    on (``daily.date``, ``intervals.night_date``, ``coverage.date``). A missing
+    value is not this check's: the caller refuses it first, as missing.
+    """
+    dates = df[column]
+    timed = (dates.notna() & (dates.dt.normalize() != dates)).to_numpy(dtype=bool)
+    if timed.any():
+        offender = dates[timed].iloc[0]
+        raise SchemaError(
+            f"{table}: {column!r} must be a calendar date at midnight; found {int(timed.sum()):,} row(s) with a "
+            f"time of day, the first {offender!r}"
+        )
+
+
+def _assert_on_epoch_grid(times: pd.Series, epoch_length_s: int, table: str) -> None:
+    """Assert every time starts an epoch of ``epoch_length_s`` on the clock (:func:`_off_epoch_grid`)."""
+    off_grid = _off_epoch_grid(times, epoch_length_s)
+    if off_grid.any():
+        raise SchemaError(
+            f"{table}: every timestamp must lie on the {epoch_length_s} s epoch grid (a whole number of "
+            f"epochs after midnight); found {int(off_grid.sum())} row(s) off it. The rows are "
+            "deliberately not shown; the caller has the frame."
+        )
 
 
 def _assert_unique_key(df: pd.DataFrame, key: list[str], table: str) -> None:
@@ -1128,9 +1233,9 @@ def _assert_unique_key(df: pd.DataFrame, key: list[str], table: str) -> None:
         # and a duplicate-key diagnosis does not
         # need one -- the caller has the frame.
         raise SchemaError(
-            f"{table}: key {key} must be unique, found {n} duplicate row(s). "
+            f"{table}: key {named_key(key)} must be unique, found {n} duplicate row(s). "
             "The offending keys are deliberately not shown; inspect the frame "
-            f"with .duplicated(subset={key}, keep=False)."
+            f"with .duplicated(subset={list(key)}, keep=False)."
         )
 
 
@@ -1270,13 +1375,13 @@ def label_mode(df: pd.DataFrame, table: str = "participants") -> str:
     if has_span and len(has_span) != len(LABEL_SPAN_COLUMNS):
         missing = [c for c in LABEL_SPAN_COLUMNS if c not in df.columns]
         raise SchemaError(
-            f"{table}: label span half-declared -- found {has_span}, missing "
-            f"{missing}. A span needs both bounds. {_LABEL_SPAN_CONVENTION}"
+            f"{table}: label span half-declared -- found {listed(has_span)}, missing "
+            f"{listed(missing)}. A span needs both bounds. {_LABEL_SPAN_CONVENTION}"
         )
 
     if has_span and not has_state:
         raise SchemaError(
-            f"{table}: {list(LABEL_SPAN_COLUMNS)} supplied without "
+            f"{table}: the span ({listed(LABEL_SPAN_COLUMNS)}) supplied without "
             f"{LABEL_STATE_COLUMN!r}. A span with no state asserts a period of "
             "*something* without saying what, which no consumer can use. Add "
             f"{LABEL_STATE_COLUMN!r}, or drop the span columns if this file "
@@ -1286,7 +1391,7 @@ def label_mode(df: pd.DataFrame, table: str = "participants") -> str:
     if has_state and not has_span and SESSION_COLUMN not in df.columns:
         raise SchemaError(
             f"{table}: {LABEL_STATE_COLUMN!r} supplied with neither "
-            f"{list(LABEL_SPAN_COLUMNS)} nor {SESSION_COLUMN!r}, so there is no "
+            f"the span ({listed(LABEL_SPAN_COLUMNS)}) nor {SESSION_COLUMN!r}, so there is no "
             "way to place the label in time. Supply the span (span mode) or "
             f"{SESSION_COLUMN!r} (session mode). This is refused rather than "
             "treated as an unlabelled cohort, because a run that silently "
@@ -1492,92 +1597,232 @@ def _overlapping_session_days(days: pd.DataFrame) -> pd.Series:
     )
 
 
-def assert_canonical_epochs(df: pd.DataFrame) -> None:
-    """Assert a table conforms to the canonical epoch-level schema.
+def assert_epoch_keys(df: pd.DataFrame, *, epoch_length_s: int | None = None) -> None:
+    """Check the columns that place an ``epochs`` row: ``participant_id``, ``session_id`` and ``timestamp``.
 
-    Checks required columns and dtypes, a unique ``(participant_id, timestamp)``
-    key, timestamps monotonic within each participant, a **single**
-    ``epoch_length_s`` across the whole table drawn from
-    :data:`ALLOWED_CANONICAL_EPOCH_LENGTHS_S`, every ``timestamp`` on that
-    resolution's grid (a whole number of epochs after its own midnight: an
-    hourly epoch starts on the hour), no two sessions of one participant
-    overlapping within a day, and a populated ``source``.
-
-    Off the grid, two epochs of one participant can overlap one another and
-    the bins of every other table at that resolution; the coverage table, built
-    from these timestamps, refuses such a store too, and checking here names
-    the problem where it is.
-
-    The session rule is the coverage gate's, applied to the session-days this
-    table puts on record (``tables/coverage.build_coverage_table``): a session's
-    span on a date runs from its first epoch there to the end of its last, and
-    no other session of the participant may start inside it. A unique
-    ``(participant_id, timestamp)`` key catches two deployments over the same
-    epochs, but not two interleaved ones (one recording 08:00-10:00 and
-    14:00-16:00, the other 11:00-12:00 the same day); one ending and the next
-    beginning on the same date is a handover, not an overlap.
-
-    One resolution per table is a hard rule, not a convention: mixing a 60 s
-    and a 3600 s row in one table means downstream QC thresholds silently mean
-    two different things.
+    The rules of :func:`assert_canonical_epochs` that these three columns
+    decide alone: each is present with its declared type; ``participant_id`` is
+    filled on every row, and the identifiers are path-safe
+    (:func:`_assert_identifier`); no ``timestamp`` is missing; there is one row
+    per participant and ``timestamp``; and, given ``epoch_length_s``, every
+    ``timestamp`` starts an epoch of that length on the clock. The one
+    definition of them: the epochs gate runs this, and so does deriving the
+    coverage table from epochs that never passed the gate (a study's own
+    tables, ``io/canonical.derive_coverage`` with ``check_epochs``), which
+    reads only these columns.
 
     Parameters
     ----------
     df : pd.DataFrame
-        Candidate epoch table. An empty frame with the right columns and
-        dtypes is conformant -- "no data" is a legitimate result, and padding
-        it into fake rows is the failure this schema exists to prevent.
+        The table, or only its three key columns.
+    epoch_length_s : int, optional
+        The epoch length the rows must lie on, in seconds. ``None`` leaves the
+        grid unchecked: the gate checks it once it has read the table's one
+        epoch length.
 
     Raises
     ------
     SchemaError
-        If any check fails, naming the specific violation.
+        If a rule is broken. Messages carry counts, never identifiers or times.
+    """
+    keys = [PARTICIPANT_ID_COLUMN, SESSION_COLUMN, "timestamp"]
+    _assert_columns_and_dtypes(df, keys, {column: EPOCH_DTYPES[column] for column in keys}, "epochs")
+    _assert_identifier(df, PARTICIPANT_ID_COLUMN, "epochs", required=True)
+    _assert_identifier(df, SESSION_COLUMN, "epochs", required=False)
+    # Before the key: two missing times of one participant would otherwise read as a duplicated row, and one as
+    # rows out of time order.
+    _assert_populated(df, "timestamp", "epochs")
+    _assert_unique_key(df, [PARTICIPANT_ID_COLUMN, "timestamp"], "epochs")
+    if epoch_length_s is not None and not df.empty:
+        _assert_on_epoch_grid(df["timestamp"], int(epoch_length_s), "epochs")
+
+
+def assert_canonical_epochs(df: pd.DataFrame) -> None:
+    """Check an ``epochs`` table against the canonical schema.
+
+    Use it on a table you made yourself, to learn whether RISE UP accepts it
+    and, if not, why. The function returns nothing when the table conforms,
+    and raises an error that names the first check to fail when it does not.
+    ``riseup.preprocessing.write_canonical_tables`` runs the same check before
+    it writes the table.
+
+    An ``epochs`` table has one row per participant and epoch, an *epoch*
+    being a fixed slice of time, such as a minute, that one row summarises.
+    The function checks the table's form, never its measurements, so a column
+    of impossible values passes. It checks that:
+
+    - every canonical column is present and has its declared type, both
+      listed under Parameters;
+    - ``participant_id`` and ``source`` are filled on every row (``source``
+      names the study and the device that a row came from);
+    - ``participant_id``, and ``session_id`` where it is filled, are made of
+      letters, digits, ``.``, ``_`` and ``-`` only, because identifiers end
+      up in file names. A *session* is one deployment of a device on a
+      participant; where a row has none, leave ``session_id`` missing, since
+      an empty text is refused;
+    - there is one row per participant and ``timestamp``, and each
+      participant's rows are in time order, with no ``timestamp`` missing;
+    - the table holds one epoch length, ``epoch_length_s``, and it is 1, 5,
+      10, 15, 30, 60, 300, 900, 1800 or 3600 seconds;
+    - every ``timestamp``, the start of its epoch, falls a whole number of
+      epochs after midnight, so that a minute epoch starts on the minute and
+      an hourly one on the hour;
+    - no two sessions of one participant overlap within a day: on each day,
+      one session's epochs end before the next session's begin. A
+      participant's rows with no ``session_id`` count as one session.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        The table to check. Its columns and their types, in the canonical
+        order, are ``participant_id`` and ``session_id`` (``string``);
+        ``timestamp`` (``datetime64[ns]``); ``epoch_length_s`` (``int64``);
+        ``enmo``, ``mad``, ``steps``, ``hr_avg``, ``temp_avg``,
+        ``eda_scl_mean``, ``eda_valid_fraction``, ``eda_scr_count``,
+        ``eda_scr_amplitude_sum`` and ``bvp_quality_mean`` (``float64``);
+        ``n_valid_minutes`` (``Int64``); ``wear_flag`` (``boolean``);
+        ``sleep_stage`` and ``source`` (``string``). ``timestamp`` is the
+        local clock time at which the epoch starts, held without a time
+        zone: a column with a time zone, UTC included, is refused for its
+        type. A column that the device does not measure is present and
+        empty. The order of the columns is not checked, other columns are
+        allowed and not checked, and a table that has every column and no
+        rows conforms. The user guide's page "The canonical tables" says
+        what each column means and its unit.
+
+    Returns
+    -------
+    None
+        Nothing is returned when the table conforms.
+
+    Raises
+    ------
+    riseup.preprocessing.SchemaError
+        If a check fails. The first check to fail raises, so a table with
+        several problems reports them one call at a time. The message names
+        the check and, where rows fail it, says how many; it shows no row and
+        no identifier. A missing ``timestamp`` is named as missing:
+        ``epochs: 'timestamp' is missing on 2 row(s)``. ``SchemaError`` is a
+        subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.write_canonical_tables``: write the table into a
+      dataset folder, after the same check.
+    - ``riseup.preprocessing.read_canonical_tables``: read a folder's tables;
+      with ``validate=True`` it runs this check on the table it reads.
 
     Notes
     -----
-    ``wear_flag``'s *semantics* differ by source -- a physical claim (device on
-    a body) on the accelerometer path, a data-quality claim (enough reported
-    signal) on the vendor path. That distinction cannot be checked mechanically
-    from the frame alone; it is documented on the column and must be respected
-    by whoever computes a wear-adherence statistic.
+    A type is compared by the name that pandas gives it, so a near miss is
+    refused: text must be pandas' ``string`` type, not ``object``, and a time
+    must be held to the nanosecond and without a time zone, as
+    ``datetime64[ns]``. ``Int64`` and ``boolean``, with their capital and
+    their full spelling, are pandas' types for whole numbers and true-or-false
+    values that may be missing. Convert a column with
+    ``df = df.astype({"timestamp": "datetime64[ns]"})``.
 
-    ``wear_flag`` is **nullable**, and ``<NA>`` is deliberately *not* rejected
-    here: "the source could not determine wear" is a legitimate answer for a
-    whole recording, and the gate's job is to refuse malformed tables, not
-    honest gaps. See :data:`WEAR_FLAG_STATES`.
+    A missing ``wear_flag`` is accepted. It says that the source could not
+    tell whether the device was worn, which is not the same as not worn.
+
+    Examples
+    --------
+    The examples use a demo dataset of four invented people. Make it first,
+    in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-episodic --kind episodic --participants 4
+    ```
+
+    Its minute table conforms, so the call returns nothing and prints
+    nothing:
+
+    >>> from riseup.preprocessing import assert_canonical_epochs, read_canonical_tables
+    >>> epochs = read_canonical_tables("riseup-demo-episodic", tables=["epochs"], epoch_length_s=60)["epochs"]
+    >>> assert_canonical_epochs(epochs)
+
+    Without one of its columns the table is refused, and the message says
+    which column is missing:
+
+    >>> assert_canonical_epochs(epochs.drop(columns="wear_flag"))
+    Traceback (most recent call last):
+        ...
+    riseup.preprocessing.schema.SchemaError: epochs: missing required column(s) wear_flag. Required: participant_id, session_id, timestamp, …
+
+    To make a table of your own, start from the columns that your device
+    measures, then add every other canonical column, empty, with its type.
+    Here an invented watch counts steps and measures heart rate each minute,
+    and nothing else:
+
+    >>> import pandas as pd
+    >>> mine = pd.DataFrame(
+    ...     {
+    ...         "participant_id": ["sub-001", "sub-001"],
+    ...         "timestamp": pd.to_datetime(["2025-03-01 08:00", "2025-03-01 08:01"]),
+    ...         "epoch_length_s": [60, 60],
+    ...         "steps": [12.0, 0.0],
+    ...         "hr_avg": [71.5, 68.0],
+    ...         "source": ["mystudy_mywatch", "mystudy_mywatch"],
+    ...     }
+    ... )
+    >>> mine = mine.astype({"participant_id": "string", "source": "string"})
+    >>> unmeasured = {
+    ...     "session_id": "string", "enmo": "float64", "mad": "float64", "temp_avg": "float64",
+    ...     "eda_scl_mean": "float64", "eda_valid_fraction": "float64", "eda_scr_count": "float64",
+    ...     "eda_scr_amplitude_sum": "float64", "bvp_quality_mean": "float64",
+    ...     "n_valid_minutes": "Int64", "wear_flag": "boolean", "sleep_stage": "string",
+    ... }
+    >>> for column, dtype in unmeasured.items():
+    ...     mine[column] = pd.Series(None, index=mine.index, dtype=dtype)
+    >>> assert_canonical_epochs(mine)
+    >>> mine[["timestamp", "steps", "enmo", "wear_flag"]]
+                timestamp  steps  enmo  wear_flag
+    0 2025-03-01 08:00:00   12.0   NaN       <NA>
+    1 2025-03-01 08:01:00    0.0   NaN       <NA>
     """
+    # `wear_flag` is deliberately not checked beyond its dtype. Its *semantics* differ by source -- a physical
+    # claim (device on a body) on the accelerometer path, a data-quality claim (enough reported signal) on the
+    # vendor path -- which cannot be checked mechanically from the frame alone; it is documented on the column
+    # and must be respected by whoever computes a wear-adherence statistic. And it is nullable: `<NA>` is not
+    # rejected here, since "the source could not determine wear" is a legitimate answer for a whole recording,
+    # and the gate's job is to refuse malformed tables, not honest gaps. See WEAR_FLAG_STATES.
     _assert_columns_and_dtypes(df, EPOCH_COLUMNS, EPOCH_DTYPES, "epochs")
     _assert_populated(df, "source", "epochs")
-    _assert_identifier(df, PARTICIPANT_ID_COLUMN, "epochs", required=True)
-    _assert_identifier(df, SESSION_COLUMN, "epochs", required=False)
-    _assert_unique_key(df, ["participant_id", "timestamp"], "epochs")
+    assert_epoch_keys(df)
     _assert_monotonic_within_participant(df, "timestamp", "epochs")
 
+    # An empty frame with the right columns and dtypes is conformant: "no data" is a legitimate result, and
+    # padding it into fake rows is the failure this schema exists to prevent.
     if df.empty:
         return
 
+    # One resolution per table is a hard rule, not a convention: mixing a 60 s and a 3600 s row in one table
+    # means downstream QC thresholds silently mean two different things.
     lengths = df["epoch_length_s"].unique()
     if len(lengths) != 1:
         raise SchemaError(
-            f"epochs: exactly one epoch_length_s per table ; "
-            f"got {sorted(int(x) for x in lengths)}. Two resolutions means two tables."
+            f"epochs: exactly one epoch_length_s per table; "
+            f"got {listed(sorted(int(x) for x in lengths))}. Two resolutions means two tables."
         )
     length = int(lengths[0])
     if length not in ALLOWED_CANONICAL_EPOCH_LENGTHS_S:
         raise SchemaError(
             f"epochs: epoch_length_s={length} is not one of "
-            f"{ALLOWED_CANONICAL_EPOCH_LENGTHS_S}"
+            f"{listed(ALLOWED_CANONICAL_EPOCH_LENGTHS_S)}"
         )
-    off_grid = _off_epoch_grid(df["timestamp"], length)
-    if off_grid.any():
-        raise SchemaError(
-            f"epochs: every timestamp must lie on the {length} s epoch grid (a whole number of "
-            f"epochs after midnight); found {int(off_grid.sum())} row(s) off it. The rows are "
-            "deliberately not shown; the caller has the frame."
-        )
+    # Off the grid, two epochs of one participant can overlap one another and the bins of every other table
+    # at that resolution; the coverage table, built from these timestamps, refuses such a store too, and
+    # checking here names the problem where it is.
+    _assert_on_epoch_grid(df["timestamp"], length, "epochs")
     # Imported here: tables/coverage imports this module.
     from riseup.preprocessing.tables import coverage as coverage_table
 
+    # The session rule is the coverage gate's, applied to the session-days this table puts on record
+    # (`tables/coverage.build_coverage_table`): a session's span on a date runs from its first epoch there to
+    # the end of its last, and no other session of the participant may start inside it. A unique
+    # `(participant_id, timestamp)` key catches two deployments over the same epochs, but not two interleaved
+    # ones (one recording 08:00-10:00 and 14:00-16:00, the other 11:00-12:00 the same day); one ending and the
+    # next beginning on the same date is a handover, not an overlap.
     overlapping = _overlapping_session_days(coverage_table.build_coverage_table(df, length))
     if overlapping.any():
         raise SchemaError(
@@ -1589,33 +1834,138 @@ def assert_canonical_epochs(df: pd.DataFrame) -> None:
 
 
 def assert_canonical_intervals(df: pd.DataFrame) -> None:
-    """Assert a table conforms to the canonical interval-level schema.
+    """Check an ``intervals`` table against the canonical schema.
 
-    Currently the sleep-episode table -- the interval table with one hard-coded
-    interval type. Checks columns and dtypes, a unique
-    ``(participant_id, night_date)`` key, a populated ``source``, and that each
-    interval's ``sleep_onset`` does not fall after its ``wake_time``.
+    Use it on a table you made yourself, to learn whether RISE UP accepts it
+    and, if not, why. The function returns nothing when the table conforms,
+    and raises an error that names the first check to fail when it does not.
+    ``riseup.preprocessing.write_canonical_tables`` runs the same check before
+    it writes the table.
+
+    An ``intervals`` table has one row per participant and night: the night's
+    sleep, with when it began and ended. The function checks the table's
+    form, never its measurements. It checks that:
+
+    - every canonical column is present and has its declared type, both
+      listed under Parameters;
+    - ``participant_id`` and ``source`` are filled on every row (``source``
+      names the study and the device that a row came from);
+    - ``participant_id``, and ``session_id`` where it is filled, are made of
+      letters, digits, ``.``, ``_`` and ``-`` only, because identifiers end
+      up in file names. A *session* is one deployment of a device on a
+      participant; where a row has none, leave ``session_id`` missing, since
+      an empty text is refused;
+    - there is one row per participant and ``night_date``, the date that the
+      night is recorded under, with no ``night_date`` missing;
+    - every ``night_date`` is a calendar date with no time of day, because
+      the canonical tables are joined on the date;
+    - no night ends before it begins: where both are filled, ``sleep_onset``
+      is not after ``wake_time``.
 
     Parameters
     ----------
-    df : pd.DataFrame
-        Candidate interval table. Empty is conformant: nights with no detected
-        TSO are omitted entirely rather than padded, so a subject with no
-        detectable sleep legitimately contributes no rows.
+    df : pandas.DataFrame
+        The table to check. Its columns and their types, in the canonical
+        order, are ``participant_id`` and ``session_id`` (``string``);
+        ``night_date``, ``sleep_onset`` and ``wake_time``
+        (``datetime64[ns]``); ``TST``, ``WASO``, ``sleep_efficiency`` and
+        ``sleep_latency`` (``float64``); ``midpoint`` (``datetime64[ns]``);
+        ``coverage_fraction``, ``TST_epoch``, ``WASO_epoch``,
+        ``sleep_latency_epoch`` and ``sleep_efficiency_epoch`` (``float64``);
+        ``night_qc_pass`` (``bool``); ``night_qc_flags`` and ``source``
+        (``string``); ``prv_rmssd_mean``, ``prv_rmssd_sd``, ``prv_sdnn_mean``
+        and ``prv_sdnn_sd`` (``float64``); ``prv_n_windows_valid``,
+        ``prv_n_windows_total`` and ``prv_window_length_s`` (``Int64``). A
+        column that the device does not measure is present and empty, except
+        ``night_qc_pass``, which says true or false on every row. The order
+        of the columns is not checked, other columns are allowed and not
+        checked, and a table that has every column and no rows conforms: a
+        participant with no night of sleep on record has no row. The user
+        guide's page "The canonical tables" says what each column means and
+        its unit.
+
+    Returns
+    -------
+    None
+        Nothing is returned when the table conforms.
 
     Raises
     ------
-    SchemaError
-        If any check fails.
+    riseup.preprocessing.SchemaError
+        If a check fails. The first check to fail raises, so a table with
+        several problems reports them one call at a time. The message names
+        the check and, where rows fail it, says how many; it shows no row and
+        no identifier, except that for a ``night_date`` with a time of day it
+        shows the first such value. A missing ``night_date`` is named as
+        missing: ``intervals: 'night_date' is missing on 1 row(s)``.
+        ``SchemaError`` is a subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.write_canonical_tables``: write the table into a
+      dataset folder, after the same check.
+    - ``riseup.preprocessing.read_canonical_tables``: read a folder's tables;
+      with ``validate=True`` it runs this check on the table it reads.
+
+    Notes
+    -----
+    A type is compared by the name that pandas gives it, so a near miss is
+    refused: text must be pandas' ``string`` type, not ``object``, and a time
+    must be held to the nanosecond and without a time zone, as
+    ``datetime64[ns]``. ``Int64`` is pandas' type for whole numbers that may
+    be missing. ``bool`` is the plain true-or-false type, which has no missing
+    value; pandas' ``boolean`` is refused in its place. Convert a column with
+    ``df = df.astype({"night_date": "datetime64[ns]"})``.
+
+    The rows may be in any order: unlike ``epochs`` and ``daily``, this table
+    is not required to be in time order.
+
+    ``night_date`` is checked as ``riseup.preprocessing.assert_canonical_daily``
+    checks ``date``: filled on every row, and at midnight. ``sleep_onset`` and
+    ``wake_time`` may be missing; the order of the two is checked only where
+    both are filled.
+
+    Examples
+    --------
+    The examples use a demo dataset of four invented people. Make it first,
+    in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-episodic --kind episodic --participants 4
+    ```
+
+    Its table of nights conforms, so the call returns nothing and prints
+    nothing:
+
+    >>> from riseup.preprocessing import assert_canonical_intervals, read_canonical_tables
+    >>> intervals = read_canonical_tables("riseup-demo-episodic", tables=["intervals"])["intervals"]
+    >>> assert_canonical_intervals(intervals)
+
+    With the two times exchanged, every night ends before it begins, and the
+    table is refused:
+
+    >>> swapped = intervals.rename(columns={"sleep_onset": "wake_time", "wake_time": "sleep_onset"})
+    >>> assert_canonical_intervals(swapped)
+    Traceback (most recent call last):
+        ...
+    riseup.preprocessing.schema.SchemaError: intervals: sleep_onset must not be after wake_time, found 28 inverted interval(s). …
     """
+    # Currently the sleep-episode table: the interval table with one hard-coded interval type.
     _assert_columns_and_dtypes(df, SLEEP_EPISODE_COLUMNS, SLEEP_EPISODE_DTYPES, "intervals")
     _assert_populated(df, "source", "intervals")
     _assert_identifier(df, PARTICIPANT_ID_COLUMN, "intervals", required=True)
     _assert_identifier(df, SESSION_COLUMN, "intervals", required=False)
+    # `night_date` is the date a night joins the other tables on, checked as `daily.date` is: present before the
+    # key (two missing dates of one participant would read as the same night), then at midnight.
+    _assert_populated(df, "night_date", "intervals")
     _assert_unique_key(df, ["participant_id", "night_date"], "intervals")
 
+    # Empty is conformant: nights with no detected TSO are omitted entirely rather than padded, so a subject
+    # with no detectable sleep legitimately contributes no rows.
     if df.empty:
         return
+
+    _assert_midnight(df, "night_date", "intervals")
 
     both_present = df["sleep_onset"].notna() & df["wake_time"].notna()
     inverted = both_present & (df["sleep_onset"] > df["wake_time"])
@@ -1634,41 +1984,120 @@ def assert_canonical_intervals(df: pd.DataFrame) -> None:
 
 
 def assert_canonical_daily(df: pd.DataFrame) -> None:
-    """Assert a table conforms to the canonical daily schema.
+    """Check a ``daily`` table against the canonical schema.
 
-    Checks columns and dtypes, a unique ``(participant_id, date)`` key, dates
-    monotonic within each participant, a populated ``source``, and that every
-    ``date`` is normalised to midnight -- a daily row carrying a time-of-day
-    component would break the calendar-date join that links the canonical
-    tables.
+    Use it on a table you made yourself, to learn whether RISE UP accepts it
+    and, if not, why. The function returns nothing when the table conforms,
+    and raises an error that names the first check to fail when it does not.
+    ``riseup.preprocessing.write_canonical_tables`` runs the same check before
+    it writes the table.
+
+    A ``daily`` table has one row per participant and calendar day: how long
+    the device was worn that day, and whether the day counts as valid. The
+    function checks the table's form, never its measurements. It checks that:
+
+    - every canonical column is present and has its declared type, both
+      listed under Parameters;
+    - ``participant_id`` and ``source`` are filled on every row (``source``
+      names the study and the device that a row came from);
+    - ``participant_id``, and ``session_id`` where it is filled, are made of
+      letters, digits, ``.``, ``_`` and ``-`` only, because identifiers end
+      up in file names. A *session* is one deployment of a device on a
+      participant; where a row has none, leave ``session_id`` missing, since
+      an empty text is refused;
+    - there is one row per participant and ``date``, and each participant's
+      rows are in date order, with no ``date`` missing;
+    - every ``date`` is a calendar date with no time of day, because the
+      canonical tables are joined on it.
 
     Parameters
     ----------
-    df : pd.DataFrame
-        Candidate daily table.
+    df : pandas.DataFrame
+        The table to check. Its columns and their types, in the canonical
+        order, are ``participant_id`` and ``session_id`` (``string``);
+        ``date`` (``datetime64[ns]``); ``steps_total``, ``wear_minutes`` and
+        ``resting_hr`` (``float64``); ``n_valid_hours`` (``Int64``);
+        ``is_valid_day`` (``bool``); ``min_wear_fraction_per_hour``
+        (``float64``); ``min_valid_hours_per_day`` (``Int64``); ``source``
+        (``string``). A column that the device does not measure is present
+        and empty, except ``is_valid_day``, which says true or false on every
+        row. The order of the columns is not checked, other columns are
+        allowed and not checked, and a table that has every column and no
+        rows conforms. The user guide's page "The canonical tables" says what
+        each column means and its unit.
+
+    Returns
+    -------
+    None
+        Nothing is returned when the table conforms.
 
     Raises
     ------
-    SchemaError
-        If any check fails.
+    riseup.preprocessing.SchemaError
+        If a check fails. The first check to fail raises, so a table with
+        several problems reports them one call at a time. The message names
+        the check and, where rows fail it, says how many; it shows no row and
+        no identifier, except that for a ``date`` with a time of day it shows
+        the first such value. A missing ``date`` is named as missing:
+        ``daily: 'date' is missing on 1 row(s)``. ``SchemaError`` is a
+        subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.write_canonical_tables``: write the table into a
+      dataset folder, after the same check.
+    - ``riseup.preprocessing.read_canonical_tables``: read a folder's tables;
+      with ``validate=True`` it runs this check on the table it reads.
+    - ``riseup.preprocessing.build_daily_table``: make one participant's
+      ``daily`` rows from their ``epochs`` rows.
+
+    Notes
+    -----
+    A type is compared by the name that pandas gives it, so a near miss is
+    refused: text must be pandas' ``string`` type, not ``object``, and a date
+    must be held to the nanosecond and without a time zone, as
+    ``datetime64[ns]``. ``Int64`` is pandas' type for whole numbers that may
+    be missing. ``bool`` is the plain true-or-false type, which has no missing
+    value; pandas' ``boolean`` is refused in its place. Convert a column with
+    ``df = df.astype({"date": "datetime64[ns]"})``.
+
+    Examples
+    --------
+    The examples use a demo dataset of four invented people. Make it first,
+    in a terminal:
+
+    ```bash
+    python -m riseup.run.demo --data-root riseup-demo-episodic --kind episodic --participants 4
+    ```
+
+    Its table of days conforms, so the call returns nothing and prints
+    nothing:
+
+    >>> from riseup.preprocessing import assert_canonical_daily, read_canonical_tables
+    >>> daily = read_canonical_tables("riseup-demo-episodic", tables=["daily"])["daily"]
+    >>> assert_canonical_daily(daily)
+
+    With one day entered twice, the table is refused:
+
+    >>> import pandas as pd
+    >>> assert_canonical_daily(pd.concat([daily, daily.head(1)]))
+    Traceback (most recent call last):
+        ...
+    riseup.preprocessing.schema.SchemaError: daily: key (participant_id, date) must be unique, found 1 duplicate row(s). …
     """
     _assert_columns_and_dtypes(df, DAILY_COLUMNS, DAILY_DTYPES, "daily")
     _assert_populated(df, "source", "daily")
     _assert_identifier(df, PARTICIPANT_ID_COLUMN, "daily", required=True)
     _assert_identifier(df, SESSION_COLUMN, "daily", required=False)
+    # Before the key and the order: a missing date would otherwise read as a duplicated day or rows out of order.
+    _assert_populated(df, "date", "daily")
     _assert_unique_key(df, ["participant_id", "date"], "daily")
     _assert_monotonic_within_participant(df, "date", "daily")
 
     if df.empty:
         return
 
-    dates = df["date"]
-    if not (dates.dt.normalize() == dates).all():
-        offender = dates[dates.dt.normalize() != dates].iloc[0]
-        raise SchemaError(
-            f"daily: 'date' must be a calendar date normalised to midnight, "
-            f"got a value with a time component: {offender!r}"
-        )
+    _assert_midnight(df, "date", "daily")
 
 
 def assert_canonical_coverage(df: pd.DataFrame) -> None:
@@ -1715,11 +2144,11 @@ def assert_canonical_coverage(df: pd.DataFrame) -> None:
     if len(lengths) != 1:
         raise SchemaError(
             f"{table}: exactly one epoch_length_s per table; got "
-            f"{sorted(int(x) for x in lengths)}. Two resolutions means two tables."
+            f"{listed(sorted(int(x) for x in lengths))}. Two resolutions means two tables."
         )
     length = int(lengths[0])
     if length not in ALLOWED_CANONICAL_EPOCH_LENGTHS_S:
-        raise SchemaError(f"{table}: epoch_length_s={length} is not one of {ALLOWED_CANONICAL_EPOCH_LENGTHS_S}")
+        raise SchemaError(f"{table}: epoch_length_s={length} is not one of {listed(ALLOWED_CANONICAL_EPOCH_LENGTHS_S)}")
 
     def _refuse(mask: pd.Series, what: str) -> None:
         if mask.any():
@@ -1728,8 +2157,8 @@ def assert_canonical_coverage(df: pd.DataFrame) -> None:
                 "deliberately not shown; the caller has the frame."
             )
 
+    _assert_midnight(df, "date", table)
     date = df["date"]
-    _refuse(date.dt.normalize() != date, "'date' must be a calendar date at midnight")
     first, end = df["first_epoch"], df["last_epoch_end"]
     _refuse(
         (first < date) | (first >= end) | (end > date + pd.Timedelta(1, "D")),
@@ -1750,25 +2179,110 @@ def assert_canonical_coverage(df: pd.DataFrame) -> None:
 
 
 def assert_canonical_sessions(df: pd.DataFrame) -> None:
-    """Assert a table conforms to the canonical sessions schema.
+    """Check a ``sessions`` table against the canonical schema.
 
-    Checks columns and dtypes; ``participant_id`` and ``session_id``
-    populated, path-safe identifiers; ``participants_session_id`` an
-    identifier where present; and one row per ``(participant_id,
-    session_id)``. What a row says about the store and the participants file
-    (every coverage session listed, each ``participants_*`` pair naming exactly
-    one participants row) needs both, so it is ``tables/sessions.check_sessions``.
+    Use it on a table you made yourself, to learn whether RISE UP accepts it
+    and, if not, why. The function returns nothing when the table conforms,
+    and raises an error that names the first check to fail when it does not.
+    ``riseup.preprocessing.write_canonical_tables`` runs the same check before
+    it writes the table.
+
+    A ``sessions`` table is optional, and most studies have none. A *session*
+    is one deployment of a device on a participant, and usually the
+    participants file names each one in its ``session_id`` column. A study
+    needs this table when it does not: when the sessions of the canonical
+    tables were cut from the recordings themselves, say, while the
+    participants file has one row per study visit. The table then has one row
+    per participant and session, saying which row of the participants file
+    describes that session. The function checks that:
+
+    - every column is present and has its declared type, both listed under
+      Parameters;
+    - ``participant_id`` and ``session_id`` are filled on every row;
+    - ``participant_id``, ``session_id``, and ``participants_session_id``
+      where it is filled, are made of letters, digits, ``.``, ``_`` and ``-``
+      only, because identifiers end up in file names; an empty text is
+      refused;
+    - there is one row per participant and ``session_id``.
 
     Parameters
     ----------
-    df : pd.DataFrame
-        Candidate sessions table. Empty is conformant.
+    df : pandas.DataFrame
+        The table to check. Its columns and their types are
+        ``participant_id``, ``session_id`` and ``participants_session_id``
+        (``string``), and ``participants_timestamp`` (``datetime64[ns]``).
+        ``session_id`` is the session as the canonical tables name it. The
+        two ``participants_`` columns hold the ``session_id`` and the
+        ``timestamp`` of the row of the participants file that describes it,
+        each left empty when the participants file has no such column. The
+        order of the columns is not checked, other columns are allowed and
+        not checked, and a table that has every column and no rows conforms.
+
+    Returns
+    -------
+    None
+        Nothing is returned when the table conforms.
 
     Raises
     ------
-    SchemaError
-        If any check fails. Messages carry counts, never identifiers.
+    riseup.preprocessing.SchemaError
+        If a check fails. The first check to fail raises, so a table with
+        several problems reports them one call at a time. The message names
+        the check and, where rows fail it, says how many; it shows no row and
+        no identifier. ``SchemaError`` is a subclass of ``ValueError``.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.write_canonical_tables``: write the table into a
+      dataset folder, after the same check.
+    - ``riseup.preprocessing.read_canonical_tables``: read a folder's tables;
+      with ``validate=True`` it runs this check on the table it reads.
+
+    Notes
+    -----
+    A type is compared by the name that pandas gives it, so a near miss is
+    refused: text must be pandas' ``string`` type, not ``object``, and a time
+    must be held to the nanosecond and without a time zone, as
+    ``datetime64[ns]``. Convert a column with
+    ``df = df.astype({"session_id": "string"})``.
+
+    The function sees the table alone. Whether it lists the sessions that the
+    canonical tables hold, and whether each row points to exactly one row of
+    the participants file, takes the whole dataset folder to check: the
+    command ``python -m riseup.run.check_tables`` does that.
+
+    Examples
+    --------
+    No demo dataset holds a ``sessions`` table, so this example makes a small
+    one: two sessions of one participant, each described by the participants
+    file's row for a visit. pandas holds plain Python text as ``object``, so
+    the table is refused at first:
+
+    >>> import pandas as pd
+    >>> from riseup.preprocessing import assert_canonical_sessions
+    >>> sessions = pd.DataFrame(
+    ...     {
+    ...         "participant_id": ["sub-001", "sub-001"],
+    ...         "session_id": ["ses-01", "ses-02"],
+    ...         "participants_session_id": ["visit-1", "visit-2"],
+    ...         "participants_timestamp": [pd.NaT, pd.NaT],
+    ...     }
+    ... )
+    >>> assert_canonical_sessions(sessions)
+    Traceback (most recent call last):
+        ...
+    riseup.preprocessing.schema.SchemaError: sessions: wrong dtype(s) -- participant_id: expected 'string', got 'object', …
+
+    With its three text columns converted, it conforms, and the call returns
+    nothing and prints nothing:
+
+    >>> text_columns = ["participant_id", "session_id", "participants_session_id"]
+    >>> sessions = sessions.astype({column: "string" for column in text_columns})
+    >>> assert_canonical_sessions(sessions)
     """
+    # What a row says about the store and the participants file (every coverage session listed, each
+    # `participants_*` pair naming exactly one participants row) needs both, so it is
+    # `tables/sessions.check_sessions`, not this gate.
     table = "sessions"
     _assert_columns_and_dtypes(df, SESSIONS_COLUMNS, SESSIONS_DTYPES, table)
     _assert_identifier(df, PARTICIPANT_ID_COLUMN, table, required=True)
@@ -1790,8 +2304,10 @@ def assert_canonical_participants(df: pd.DataFrame, *, table: str = "participant
     ``tables/participants.py`` is what reads the file and calls this. That is
     also why there is no ``source`` check -- see :data:`PARTICIPANT_COLUMNS`.
 
-    Only the core key is checked. A dataset's own clinical and demographic
-    columns ride alongside it and are declared per dataset -- fixing those
+    Only the core key is checked: with a ``timestamp`` column, a
+    ``timestamp`` on every row (a missing one is refused as missing, since a
+    row with none cannot be placed in time). A dataset's own clinical and
+    demographic columns ride alongside it and are declared per dataset -- fixing those
     definitions here would be a cohort-definition change requiring explicit
     sign-off.
 
@@ -1827,6 +2343,10 @@ def assert_canonical_participants(df: pd.DataFrame, *, table: str = "participant
     # duplicate-key error instead of the real diagnosis. Called for its
     # refusals; the mode it returns is labeling.py's business, not the gate's.
     label_mode(df, table)
+    # A `timestamp` is part of the key, so it is filled on every row: refused as missing before the key, which would
+    # otherwise read two missing times of one participant as one row twice, and pass one.
+    if "timestamp" in df.columns:
+        _assert_populated(df, "timestamp", table)
     _assert_unique_key(df, participants_key(df), table)
     assert_label_rows_complete(df, table)
     _assert_label_spans(df, table)

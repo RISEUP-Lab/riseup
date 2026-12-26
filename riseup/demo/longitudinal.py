@@ -32,7 +32,6 @@ Every effect is planted (``cohort.EFFECTS``) and has no clinical meaning.
 
 from __future__ import annotations
 
-import importlib.metadata
 import math
 import typing as t
 from pathlib import Path
@@ -95,7 +94,9 @@ QUALITY_CASES: tuple[str, ...] = ("no_hr_sensor", "low_adherence", "lost_device"
 LOW_ADHERENCE_P: float = 0.3
 #: Inclusive.
 LOST_DEVICE_DAYS: tuple[int, int] = (90, 110)
-DROPOUT_DAY: int = 70
+#: An early dropout leaves the study at their second visit and hands the band back: nothing is recorded from this
+#: day, so their record ends on the visit's day and every session it holds is closed by a visit.
+DROPOUT_DAY: int = 2 * SESSION_DAYS
 
 #: Stream constants (``cohort.person_rng``): each person's start, the episodes, the events, the pulse gaps.
 START_STREAM: int = 301
@@ -205,7 +206,7 @@ def events(people: pd.DataFrame, nights: pd.DataFrame, *, start: pd.Series, n_da
         pid = str(person["participant_id"])
         rng = cohort.person_rng(seed, EVENTS_STREAM, int(index))
         first = pd.Timestamp(start.loc[pid])
-        end_of_record = first + pd.Timedelta(days=n_days)
+        end_of_record = first + pd.Timedelta(n_days, "D")
         mine = nights[nights["participant_id"].astype(str) == pid]
 
         def add(a: pd.Timestamp, b: pd.Timestamp, kind: str) -> None:
@@ -220,18 +221,18 @@ def events(people: pd.DataFrame, nights: pd.DataFrame, *, start: pd.Series, n_da
             length = int(rng.integers(CHARGE_MINUTES[0], CHARGE_MINUTES[1] + 1))
             if day >= n_days:
                 break
-            a = first + pd.Timedelta(days=day, minutes=at)
-            add(a, a + pd.Timedelta(minutes=length), "absent")
+            a = first + pd.Timedelta(day, "D") + pd.Timedelta(at, "min")
+            add(a, a + pd.Timedelta(length, "min"), "absent")
         wakes = pd.DatetimeIndex(mine["wake_time"])
         shower = rng.random(len(wakes)) < SHOWER_P
         delay = rng.integers(SHOWER_DELAY_MINUTES[0], SHOWER_DELAY_MINUTES[1] + 1, size=len(wakes))
         length = rng.integers(SHOWER_MINUTES[0], SHOWER_MINUTES[1] + 1, size=len(wakes))
         for wake, yes, wait, minutes_off in zip(wakes, shower, delay, length):
             if yes:
-                a = wake + pd.Timedelta(minutes=int(wait))
-                add(a, a + pd.Timedelta(minutes=int(minutes_off)), "off_wrist")
+                a = wake + pd.Timedelta(int(wait), "min")
+                add(a, a + pd.Timedelta(int(minutes_off), "min"), "off_wrist")
         off_night = rng.random(len(mine)) < NIGHT_OFF_WRIST_P
-        pad = pd.Timedelta(minutes=NIGHT_OFF_PAD_MINUTES)
+        pad = pd.Timedelta(NIGHT_OFF_PAD_MINUTES, "min")
         for onset, wake, yes in zip(pd.DatetimeIndex(mine["sleep_onset"]), wakes, off_night):
             if yes:
                 add(onset - pad, wake + pad, "off_wrist")
@@ -239,13 +240,13 @@ def events(people: pd.DataFrame, nights: pd.DataFrame, *, start: pd.Series, n_da
         case = case_of.get(pid)
         if case == "low_adherence":
             for d in np.flatnonzero(rng.random(n_days) < LOW_ADHERENCE_P):
-                a = first + pd.Timedelta(days=int(d))
-                add(a, a + pd.Timedelta(days=1), "off_wrist")
+                a = first + pd.Timedelta(int(d), "D")
+                add(a, a + pd.Timedelta(1, "D"), "off_wrist")
         elif case == "lost_device":
-            add(first + pd.Timedelta(days=LOST_DEVICE_DAYS[0]), first + pd.Timedelta(days=LOST_DEVICE_DAYS[1] + 1),
+            add(first + pd.Timedelta(LOST_DEVICE_DAYS[0], "D"), first + pd.Timedelta(LOST_DEVICE_DAYS[1] + 1, "D"),
                 "absent")
         elif case == "early_dropout":
-            add(first + pd.Timedelta(days=DROPOUT_DAY), end_of_record, "absent")
+            add(first + pd.Timedelta(DROPOUT_DAY, "D"), end_of_record, "absent")
     frame = pd.DataFrame(rows, columns=list(minutes.EVENT_DTYPES)).astype(minutes.EVENT_DTYPES)
     return frame.sort_values(["participant_id", "start", "end", "kind"], kind="stable").reset_index(drop=True)
 
@@ -294,14 +295,18 @@ def hourly_epochs(pid: str, mins: pd.DataFrame, *, first: pd.Timestamp, hr_gap: 
 def nightly_intervals(pid: str, mins: pd.DataFrame, nights: pd.DataFrame, *, first: pd.Timestamp,
                       n_days: int, epochs: pd.DataFrame) -> pd.DataFrame:
     """One person's ``intervals``: a row per planned night inside the record, recorded and worn for at least half
-    its window; ``WASO`` the worn minutes awake in the window, ``TST`` the minutes asleep."""
+    its window; ``WASO`` the worn minutes awake in the window, ``TST`` the minutes asleep.
+
+    A night's session is the one its ``night_date`` falls in. A night dated the evening before the record's first
+    day (its sleep starts after midnight, on the first day) keeps its date and is the first session's, the session
+    whose epochs hold its sleep, so every night names a session the person's epochs hold."""
     worn = mins["worn"].to_numpy()
     asleep = mins["asleep"].to_numpy()
     rows = []
     end_minute = n_days * MINUTES_PER_DAY
     for night in nights.itertuples(index=False):
-        a = int((night.sleep_onset - first) / pd.Timedelta(minutes=1))
-        b = int((night.wake_time - first) / pd.Timedelta(minutes=1))
+        a = int((night.sleep_onset - first) / pd.Timedelta(1, "min"))
+        b = int((night.wake_time - first) / pd.Timedelta(1, "min"))
         if a < 0 or b > end_minute:
             continue
         window = b - a
@@ -309,7 +314,7 @@ def nightly_intervals(pid: str, mins: pd.DataFrame, nights: pd.DataFrame, *, fir
         if 2 * n_worn < window:
             continue
         tst = float(asleep[a:b].sum())
-        night_day = int((night.night_date - first) / pd.Timedelta(days=1))
+        night_day = max(int((night.night_date - first) / pd.Timedelta(1, "D")), 0)  # the eve of day 0 is day 0's
         rows.append({
             "participant_id": pid, "session_id": session_ids(np.array([night_day]))[0],
             "night_date": night.night_date, "sleep_onset": night.sleep_onset, "wake_time": night.wake_time,
@@ -324,7 +329,7 @@ def nightly_intervals(pid: str, mins: pd.DataFrame, nights: pd.DataFrame, *, fir
     for column in ("prv_n_windows_valid", "prv_n_windows_total", "prv_window_length_s"):
         frame[column] = pd.array([pd.NA] * len(frame), dtype="Int64")
     frame["source"] = SOURCE
-    span = (epochs["timestamp"].min(), epochs["timestamp"].max() + pd.Timedelta(seconds=EPOCH_LENGTH_S))
+    span = (epochs["timestamp"].min(), epochs["timestamp"].max() + pd.Timedelta(EPOCH_LENGTH_S, "s"))
     attach_night_qc(frame, epoch_span=span)
     return frame[schema.SLEEP_EPISODE_COLUMNS].astype(schema.SLEEP_EPISODE_DTYPES)
 
@@ -346,7 +351,7 @@ def participants_frame(people: pd.DataFrame, *, start: pd.Series, severity: np.n
                 continue
             rows.append({
                 "participant_id": pid, "session_id": f"ses-{k + 1:02d}",
-                "timestamp": pd.Timestamp(start.loc[pid]) + pd.Timedelta(days=int(day)), "visit": k + 1,
+                "timestamp": pd.Timestamp(start.loc[pid]) + pd.Timedelta(int(day), "D"), "visit": k + 1,
                 "group": person.group, cohort.SUBTYPE_COLUMN: getattr(person, cohort.SUBTYPE_COLUMN),
                 "sex": person.sex, "age": int(person.age), "symptom_score": int(scores[row, k]),
                 "mood_state": "episode" if severity[row, day] >= EPISODE_SEVERITY else "well",
@@ -387,31 +392,20 @@ def dictionary(n_sessions: int) -> dict[str, dict[str, t.Any]]:
     }
 
 
-def riseup_version() -> str:
-    """The installed package's version, for the description."""
-    return importlib.metadata.version("riseup")
-
-
 def description(*, seed: int, n_participants: int) -> dict[str, t.Any]:
-    """``dataset_description.json``: its keys in the order written."""
-    version = riseup_version()
+    """``dataset_description.json``: its keys in the order written, what every demo root says of itself
+    (``riseup.demo.description_about``) after ``DatasetType``."""
     return {
         "Name": "RISE UP demo dataset: longitudinal (synthetic)",
         "DatasetType": "derivative",
-        "Description": ("Invented people and invented data, made by RISE UP's demo generator for learning the "
-                        "software. Nobody's data; the effects are planted and have no clinical meaning."),
-        "License": "CC-BY-4.0",
-        "Authors": ["RISE UP"],
-        "HowToAcknowledge": ("Synthetic data generated by RISE UP (https://github.com/RISEUP-Lab/riseup), "
-                             "Copyright (c) 2026 Imperial College London, CC BY 4.0."),
+        **riseup.demo.description_about(),
         "Acronym": ACRONYM,
         "TabularFileFormat": write.TABULAR_FORMAT,
         "DeploymentRegime": "continuous",
-        "RISEUPVersion": version,
+        "RISEUPVersion": riseup.demo.version(),
         "UnusableColumns": {"intervals": {
             "sleep_latency": "The demo wristband reports no sleep latency: the column is empty on every night."}},
-        "GeneratedBy": [{"Name": "riseup.run.demo", "Version": version,
-                         "CodeURL": "https://github.com/RISEUP-Lab/riseup"}],
+        "GeneratedBy": riseup.demo.generated_by(),
         riseup.demo.DEMO_KEY: {"kind": KIND, "seed": int(seed), "participants": int(n_participants)},
     }
 
@@ -467,13 +461,13 @@ def build(seed: int = DEFAULT_SEED, *, n_participants: int = N_PARTICIPANTS, n_d
         pid = str(person["participant_id"])
         first = pd.Timestamp(start.loc[pid])
         mins = minutes.render(person, days_by[pid], nights_by[pid], events_by.get(pid, minutes.empty_events()),
-                              start=first, end=first + pd.Timedelta(days=n_days), seed=seed)
+                              start=first, end=first + pd.Timedelta(n_days, "D"), seed=seed)
         hr_gap = cohort.person_rng(seed, HR_GAP_STREAM, int(index)).random(len(mins)) < HR_GAP_P
         person_epochs = hourly_epochs(pid, mins, first=first, hr_gap=hr_gap, has_hr_sensor=pid not in no_sensor)
         epochs.append(person_epochs)
         intervals.append(nightly_intervals(pid, mins, nights_by[pid], first=first, n_days=n_days,
                                            epochs=person_epochs))
-        daily.append(daily_table.build_daily_table(person_epochs, signal_column="steps"))
+        daily.append(daily_table.build_daily_table(person_epochs))
     canonical = {
         "epochs": pd.concat(epochs, ignore_index=True).astype(schema.EPOCH_DTYPES),
         "intervals": pd.concat(intervals, ignore_index=True).astype(schema.SLEEP_EPISODE_DTYPES),

@@ -121,13 +121,34 @@ def test_provenance_reports_each_session_separately(monkeypatch, two_sessions):
     assert provenance["n_sessions_calibrated"] == sum(
         1 for s in provenance["sessions"] if s["qc"]["calibrated"]
     )
+    # What each session's fit read rides per session; the band it was given is a constant of the
+    # recording, and the counts of clipped, stuck and flat windows add up across the sessions.
+    from riseup.preprocessing.sensors.accelerometer import axis_checks, calibration
+
+    for session in provenance["sessions"]:
+        assert tuple(session["calibration_fit_report"]) == calibration.FIT_REPORT_KEYS
+        assert session["qc"]["calibration_gravity_band_g"] == list(calibration.GRAVITY_BAND_G)
+        assert session["qc"]["calibration_max_gain_difference"] == calibration.MAX_GAIN_DIFFERENCE
+        assert session["qc"]["calibration_apply_fit_above_target"] is calibration.APPLY_FIT_ABOVE_TARGET
+        # Beside `calibrated`: whether its fit met the target, None where none was applied.
+        keys = list(session["qc"])
+        assert keys.index("calibration_target_met") == keys.index("calibrated") + 1
+        assert (session["qc"]["calibration_target_met"] is None) is (not session["qc"]["calibrated"])
+        assert set(axis_checks.AXIS_REPORT_KEYS) <= set(session["qc"])
+        assert 0 < session["qc"]["n_still_windows"] <= _N // int(10 * _FS)
+    assert provenance["qc"]["calibration_gravity_band_g"] == [0.5, 1.5]
+    assert provenance["qc"]["calibration_max_gain_difference"] == 0.2
+    assert provenance["qc"]["calibration_apply_fit_above_target"] is True
+    for count in ("n_still_windows", "n_still_windows_below_gravity_band", "n_still_windows_above_gravity_band"):
+        assert provenance["qc"][count] == sum(s["qc"][count] for s in provenance["sessions"])
+    assert provenance["qc"]["frac_windows_clipping"] == 0.0
 
 
 def test_a_rejected_calibration_is_not_counted_and_each_fit_is_kept_per_session(
     monkeypatch, two_sessions
 ):
     # `calibrated` means a fit was applied. Session 1's fit is applied, session 2's
-    # is rejected by skdh (the signal left as recorded): the subject is not calibrated, one
+    # is rejected (the signal left as recorded): the subject is not calibrated, one
     # session is, a rejection is reported, and only session 2 carries rejected coefficients.
     # Only session 1 carries applied coefficients, so a degenerate accepted fit (this
     # one shrinks every axis) can be seen.
@@ -142,9 +163,10 @@ def test_a_rejected_calibration_is_not_counted_and_each_fit_is_kept_per_session(
         rejected = {"offset": [0.1, 0.0, 0.0], "scale": [1.3, 1.0, 1.0],
                     "temperature_scale": [0.0, 0.0, 0.0]}
         if len(calls) == 1:
-            return {**result, "calibrated": True, "applied_fit": applied, "rejected_fit": None}
-        return {**result, "calibrated": False, "accel": accel, "applied_fit": None,
-                "rejected_fit": rejected}
+            return {**result, "calibrated": True, "target_met": True, "applied_fit": applied, "rejected_fit": None,
+                    "rejected_reason": None}
+        return {**result, "calibrated": False, "target_met": None, "accel": accel, "applied_fit": None,
+                "rejected_fit": rejected, "rejected_reason": "gain"}
 
     monkeypatch.setattr(sensors_extraction.calibration, "calibrate", outcomes)
     provenance = _run(monkeypatch, two_sessions)["provenance"]
@@ -154,11 +176,86 @@ def test_a_rejected_calibration_is_not_counted_and_each_fit_is_kept_per_session(
     assert [s["qc"]["calibration_rejected"] for s in sessions] == [False, True]
     assert sessions[0]["calibration_rejected_fit"] is None
     assert sessions[1]["calibration_rejected_fit"]["scale"] == [1.3, 1.0, 1.0]
+    assert [s["calibration_rejected_reason"] for s in sessions] == [None, "gain"]
     assert sessions[0]["calibration_applied_fit"]["scale"] == [0.04, 0.13, 0.001]
     assert sessions[1]["calibration_applied_fit"] is None
     assert provenance["n_sessions_calibrated"] == 1
     assert provenance["qc"]["calibrated"] is False
     assert provenance["qc"]["calibration_rejected"] is True
+    # Whether a fit met the target is said of an applied fit only, so the subject, one of whose sessions had none
+    # applied, has no single answer.
+    assert [s["qc"]["calibration_target_met"] for s in sessions] == [True, None]
+    assert provenance["qc"]["calibration_target_met"] is None
+    assert provenance["n_sessions_calibrated_above_target"] == 0
+
+
+@pytest.mark.parametrize("met, subject, n_short", [
+    ((True, True), True, 0), ((True, False), False, 1), ((False, False), False, 2)])
+def test_a_subject_meets_the_calibration_target_only_where_every_session_s_applied_fit_does(
+    monkeypatch, two_sessions, met, subject, n_short
+):
+    # A fit applied above the target (the last fit, which lowered the error short of 0.01 g) is calibrated, and
+    # says so: the subject is calibrated, and met the target only if both sessions' fits did.
+    real = sensors_extraction.calibration.calibrate
+    calls = []
+
+    def outcomes(time, accel, **kwargs):
+        calls.append(1)
+        result = real(time, accel, **kwargs)
+        applied = {"offset": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0], "temperature_scale": [0.0, 0.0, 0.0]}
+        return {**result, "calibrated": True, "target_met": met[len(calls) - 1], "applied_fit": applied,
+                "rejected_fit": None, "rejected_reason": None}
+
+    monkeypatch.setattr(sensors_extraction.calibration, "calibrate", outcomes)
+    provenance = _run(monkeypatch, two_sessions)["provenance"]
+    assert [s["qc"]["calibration_target_met"] for s in provenance["sessions"]] == list(met)
+    assert provenance["qc"]["calibrated"] is True and provenance["n_sessions_calibrated"] == 2
+    assert provenance["qc"]["calibration_target_met"] is subject
+    assert provenance["n_sessions_calibrated_above_target"] == n_short
+
+
+@pytest.mark.parametrize("met", [(False, None), (True, None)])
+def test_a_session_applied_short_of_the_target_is_counted_though_another_had_no_fit(monkeypatch, two_sessions, met):
+    # The subject's calibration_target_met is None as soon as one session had no fit applied, so [False, None] and
+    # [True, None] roll up alike; the count tells them apart.
+    real = sensors_extraction.calibration.calibrate
+    calls = []
+
+    def outcomes(time, accel, **kwargs):
+        calls.append(1)
+        result = real(time, accel, **kwargs)
+        if met[len(calls) - 1] is None:
+            rejected = {"offset": [0.05, 0.0, 0.0], "scale": [1.0, 1.0, 1.0], "temperature_scale": [0.0, 0.0, 0.0]}
+            return {**result, "calibrated": False, "target_met": None, "accel": accel, "applied_fit": None,
+                    "rejected_fit": rejected, "rejected_reason": "error"}
+        applied = {"offset": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0], "temperature_scale": [0.0, 0.0, 0.0]}
+        return {**result, "calibrated": True, "target_met": met[len(calls) - 1], "applied_fit": applied,
+                "rejected_fit": None, "rejected_reason": None}
+
+    monkeypatch.setattr(sensors_extraction.calibration, "calibrate", outcomes)
+    provenance = _run(monkeypatch, two_sessions)["provenance"]
+    assert [s["qc"]["calibration_target_met"] for s in provenance["sessions"]] == list(met)
+    assert provenance["qc"]["calibration_target_met"] is None and provenance["qc"]["calibrated"] is False
+    assert provenance["n_sessions_calibrated"] == 1
+    assert provenance["n_sessions_calibrated_above_target"] == (1 if met[0] is False else 0)
+
+
+def test_a_fit_reported_and_not_applied_says_nothing_of_the_target(monkeypatch, two_sessions):
+    # apply=False: a fit is reported, not applied (calibrate's outcome below), so the record says nothing about an
+    # applied fit's target.
+    real = sensors_extraction.calibration.calibrate
+
+    def reported_only(time, accel, **kwargs):
+        assert kwargs["apply"] is False
+        result = real(time, accel, **kwargs)
+        return {**result, "calibrated": False, "target_met": True, "accel": accel, "offset": np.zeros(3),
+                "scale": np.ones(3), "temperature_scale": np.zeros((1, 3)), "applied_fit": None,
+                "rejected_fit": None, "rejected_reason": None}
+
+    monkeypatch.setattr(sensors_extraction.calibration, "calibrate", reported_only)
+    provenance = _run(monkeypatch, two_sessions, calibration_kwargs={"apply": False})["provenance"]
+    assert all(s["qc"]["calibrated"] is False for s in provenance["sessions"])
+    assert all(s["qc"]["calibration_target_met"] is None for s in provenance["sessions"])
 
 
 def test_subject_level_qc_rolls_up_by_the_right_reduction(monkeypatch, two_sessions):
@@ -192,7 +289,10 @@ def test_no_field_is_dropped_when_rolling_up(monkeypatch, two_sessions):
     provenance = _run(monkeypatch, two_sessions)["provenance"]
     sessions = provenance["sessions"]
 
-    assert set(provenance["qc"]) == set(sessions[0]["qc"])
+    # Beside every session field, the subject's qc counts the sessions without
+    # temperature and names those DETACH set aside, which no session reports.
+    assert set(provenance["qc"]) == set(sessions[0]["qc"]) | {
+        "n_sessions_without_temperature", "sessions_set_aside"}
     if provenance["resampling"] is not None:
         assert set(provenance["resampling"]) == set(sessions[0]["resampling"])
 
@@ -421,9 +521,8 @@ def test_provenance_carries_both_wear_denominators(monkeypatch, two_sessions):
 # --- each session at its own nominal rate ------------------------------------
 #
 # One person may wear the device at one rate in one deployment and another in
-# the next. "nominal" re-grids
-# each session at the rate its own file declares; nothing about the rate is
-# decided per subject.
+# the next. "nominal" re-grids each session at its own nominal rate, as its
+# adapter gives it; nothing about the rate is decided per subject.
 
 
 @pytest.fixture
@@ -502,3 +601,356 @@ def test_a_session_with_no_declared_rate_is_refused_by_name(monkeypatch, two_rat
                 source="synthetic",
                 dataset="axivity",
             )
+
+
+def test_a_hole_inside_a_session_is_filled_with_rows_that_have_no_movement(monkeypatch):
+    # The other side of the rule above: inside one deployment the recording's holes ARE
+    # filled, because the index-based sleep stage needs a continuous signal, so the hole's
+    # epochs have rows. They are not worn, and they hold no movement value: nothing was
+    # measured, so ENMO and MAD are missing rather than the zero of a device at rest.
+    session = synthetic.make_session(n_samples=_N, sample_rate_hz=_FS, session_id="ses-001")
+    data = session["data"]
+    hole = (data.index >= pd.Timestamp("2026-01-01 10:00:30")) & (data.index < pd.Timestamp("2026-01-01 10:30:00"))
+    session["data"] = data[~hole]
+
+    epochs = _run(monkeypatch, [session], epoch_length_s=60)["epochs"].set_index("timestamp")
+
+    in_hole = epochs.loc["2026-01-01 10:01:00":"2026-01-01 10:29:00"]
+    assert len(in_hole) == 29, "the hole's epochs have rows"
+    assert (in_hole["wear_flag"] == False).all()  # noqa: E712 -- a nullable boolean, compared by value
+    assert in_hole["sleep_stage"].isna().all()
+    # The fill places the recording after the hole to the nearest sample, so the hole's last
+    # minute may hold a recorded sample and keep a value; every minute before it was filled
+    # throughout.
+    filled = in_hole.loc[:"2026-01-01 10:28:00"]
+    assert filled["enmo"].isna().all() and filled["mad"].isna().all()
+    # The epoch the hole starts in keeps the movement of its recorded half minute, and every
+    # epoch outside the hole has a value.
+    assert epochs.loc[pd.Timestamp("2026-01-01 10:00:00"), "enmo"] >= 0.0
+    assert epochs.drop(in_hole.index)[["enmo", "mad"]].notna().all().all()
+
+
+# --- a session shorter than the wear method's window ----------------------------------------------------------------
+
+
+def _times(n: int, fs: float = 12.5):
+    return (pd.Timestamp("2026-03-02") + pd.to_timedelta(np.arange(n) / fs, unit="s")).to_numpy()
+
+
+@pytest.mark.parametrize("fs", [12.5, None])
+def test_a_session_is_short_exactly_where_the_wear_method_refuses_it(fs):
+    """The library refuses a session holding fewer samples than its window, and only such a session is set aside."""
+    import types
+
+    from riseup.preprocessing.sensors.accelerometer import nonwear
+
+    settings = types.SimpleNamespace(wear_method="accel_threshold", wear_kwargs=None)
+    accel = np.random.default_rng(0).normal(0, 0.03, (45_000, 3)) + [0, 0, 1]
+    for n in (44_999, 45_000):  # one sample short of 60 minutes at 12.5 Hz, and the whole window
+        short = sensors_extraction._shorter_than_wear_window(_times(n), fs, settings)
+        try:
+            nonwear.detect_wear(_times(n), accel[:n], fs=fs)
+            refused = False
+        except ValueError as error:
+            refused = "window length larger than the computation axis" in str(error)
+        assert (short is not None) == refused, (n, fs, short)
+    assert sensors_extraction._shorter_than_wear_window(_times(44_999), 12.5, settings) == (
+        "44,999 samples at 12.5 Hz where a window of 60 minutes is 45,000")
+
+
+def test_the_window_is_the_libraries():
+    import types
+
+    thirty = types.SimpleNamespace(wear_method="accel_threshold", wear_kwargs={"window_length": 30})
+    assert sensors_extraction._shorter_than_wear_window(_times(30_000), 12.5, thirty) is None
+    assert sensors_extraction._shorter_than_wear_window(_times(22_499), 12.5, thirty) is not None
+    # DETACH's five minutes are the library's own, whatever its settings say: its window_size is a window of seconds.
+    for wear_kwargs in (None, {"window_size": 15}):
+        detach = types.SimpleNamespace(wear_method="detach", wear_kwargs=wear_kwargs)
+        assert sensors_extraction._shorter_than_wear_window(_times(3_750), 12.5, detach) is None
+        assert sensors_extraction._shorter_than_wear_window(_times(3_749), 12.5, detach) is not None
+
+
+# Rates of the three raw-sensor adapters: an Axivity at 25 Hz, an E4 at 32 Hz, an EmbracePlus at 64 Hz.
+@pytest.mark.parametrize("rate", [25.0, 32.0, 64.0])
+@pytest.mark.parametrize("given", [True, False], ids=["fs-given", "fs-estimated"])
+@pytest.mark.parametrize("wear_kwargs", [None, {"window_size": "original"}, {"window_size": 15}])
+def test_under_detach_a_session_is_short_exactly_where_detach_refuses_it(rate, given, wear_kwargs):
+    """DETACH judges wear over five minutes, counted in samples at the rate it is given or estimates from the times;
+    a session is set aside exactly where the library refuses it, at every rate for ``window_size`` a whole number of
+    seconds or ``"original"`` (``"scaled"`` agrees from 10 to 300 Hz only: ``DETACH_WINDOW_MIN``'s comment)."""
+    import types
+
+    from riseup.preprocessing.sensors.accelerometer import nonwear
+
+    fs = rate if given else None
+    settings = types.SimpleNamespace(wear_method="detach", wear_kwargs=wear_kwargs)
+    window = int(rate * 60 * 5)
+    rng = np.random.default_rng(0)
+    accel = rng.normal(0, 0.03, (window + 1, 3)) + [0, 0, 1]
+    temperature = np.full(window + 1, 31.0)
+    verdicts = []
+    for n in range(window - 2, window + 2):  # either side of the window, at the rate given or the one estimated
+        short = sensors_extraction._shorter_than_wear_window(_times(n, rate), fs, settings)
+        try:
+            nonwear.detect_wear(_times(n, rate), accel[:n], temperature[:n], fs=fs, method="detach",
+                                wear_kwargs=wear_kwargs)
+            refused = False
+        except ValueError as error:
+            refused = "larger than the computation axis" in str(error)
+        assert (short is not None) == refused, (n, fs, short)
+        verdicts.append(refused)
+    assert verdicts[0] and not verdicts[-1], "the samples tried do not straddle the library's boundary"
+    if given:  # at the rate given, the window is five minutes' samples: one short is refused, the whole kept
+        assert verdicts == [True, True, False, False]
+
+
+def test_under_detach_a_short_session_is_described_by_its_samples_and_the_window():
+    import types
+
+    detach = types.SimpleNamespace(wear_method="detach", wear_kwargs=None)
+    assert sensors_extraction._shorter_than_wear_window(_times(7_499, _FS), _FS, detach) == (
+        "7,499 samples at 25 Hz where a window of 5 minutes is 7,500")
+
+
+# --- a session too short to fill one epoch --------------------------------------------------------------------------
+#
+# On every wear method, a session whose samples cover less than one epoch is set aside before any step runs: the
+# re-grid needs two samples, and each wear method judges wear over a window longer than any epoch, so no row could be
+# made from it, and the step that refuses it would fail the participant.
+
+#: Two hours at 25 Hz: longer than either wear method's window, shorter than calibration's 12 hours.
+_HOURS_2 = int(_FS * 3600 * 2)
+
+
+def _extract(monkeypatch, sessions, *, no_temperature=(), **kwargs):
+    """``extract_epochs`` on ``sessions``, warnings left to the caller; the sessions named in ``no_temperature`` hold
+    no temperature value, as a multi-session adapter pads a session whose temperature file is missing."""
+
+    def read(*a, **k):
+        raw, metadata = adapt.adapt_subject(sessions)
+        raw.loc[raw[rawsignal.SESSION_COLUMN].isin(no_temperature), rawsignal.TEMPERATURE_COLUMN] = np.nan
+        return raw, metadata
+
+    monkeypatch.setattr(sensors_extraction, "_read_subject", read)
+    return sensors_extraction.extract_epochs(
+        "/nonexistent", "sub-001", participant_id="sub-001", source="synthetic", dataset="axivity", **kwargs)
+
+
+def _run_warned(monkeypatch, sessions, *, no_temperature=(), **kwargs):
+    """``_run``, keeping the warnings' words (see :func:`_extract`)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = _extract(monkeypatch, sessions, no_temperature=no_temperature, **kwargs)
+    return result, [str(w.message) for w in caught]
+
+
+def _refusal_and_warnings(monkeypatch, sessions, *, no_temperature=(), **kwargs):
+    """The refusal of a participant and the words of every warning said before it (see :func:`_extract`)."""
+    from riseup.preprocessing.provenance import ParticipantRefused
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ParticipantRefused) as refused:
+            _extract(monkeypatch, sessions, no_temperature=no_temperature, **kwargs)
+    return str(refused.value), [str(w.message) for w in caught]
+
+
+def _session(n_samples, session_id, *, start="2026-01-01 00:00:00", **kwargs):
+    return synthetic.make_session(start=start, n_samples=n_samples, sample_rate_hz=_FS, session_id=session_id,
+                                  **kwargs)
+
+
+def test_a_session_is_short_of_one_epoch_by_what_its_own_samples_cover():
+    epoch = 60
+    assert sensors_extraction._shorter_than_one_epoch(_times(1500, _FS), epoch) is None  # one epoch's samples exactly
+    assert sensors_extraction._shorter_than_one_epoch(_times(1499, _FS), epoch) == (
+        "1,499 samples covering 59.96 s, where an epoch is 60 s")
+    assert sensors_extraction._shorter_than_one_epoch(_times(750, _FS), 30) is None
+    assert sensors_extraction._shorter_than_one_epoch(_times(5, _FS), epoch) == (
+        "5 samples covering 0.2 s, where an epoch is 60 s")
+    assert sensors_extraction._shorter_than_one_epoch(_times(1, _FS), epoch) == "1 sample, where an epoch is 60 s"
+    same_time = np.repeat(_times(1, _FS), 3)  # no time covered, whatever the count
+    assert sensors_extraction._shorter_than_one_epoch(same_time, epoch) is not None
+    # The rate is the samples' own: two samples a minute apart cover two minutes.
+    assert sensors_extraction._shorter_than_one_epoch(_times(2, 1 / 60), epoch) is None
+
+
+@pytest.mark.parametrize("wear_method", ["accel_threshold", "detach"])
+def test_a_session_of_a_few_samples_is_set_aside_before_any_step_on_every_wear_method(monkeypatch, wear_method):
+    calibrated, regridded = [], []
+    real_calibrate = sensors_extraction.calibration.calibrate
+    real_resample = sensors_extraction.resampling.resample_to_uniform
+    monkeypatch.setattr(sensors_extraction.calibration, "calibrate",
+                        lambda time, accel, **k: calibrated.append(len(time)) or real_calibrate(time, accel, **k))
+    monkeypatch.setattr(sensors_extraction.resampling, "resample_to_uniform",
+                        lambda time, *a, **k: regridded.append(len(time)) or real_resample(time, *a, **k))
+    sessions = [_session(_HOURS_2, "ses-001"), _session(5, "ses-002", start="2026-01-08 09:00:00")]
+
+    result, said = _run_warned(monkeypatch, sessions, wear_method=wear_method)
+
+    assert calibrated == [_HOURS_2] and regridded == [_HOURS_2], "the short session reached no step"
+    assert set(result["epochs"]["session_id"]) == {"ses-001"}
+    assert result["provenance"]["qc"]["sessions_set_aside"] == [
+        {"session_id": "ses-002", "reason": sensors_extraction.SHORTER_THAN_ONE_EPOCH}]
+    assert [s["session_id"] for s in result["provenance"]["sessions"]] == ["ses-001"]
+    assert ("sub-001/ses-002: set aside: " + sensors_extraction.SHORTER_THAN_ONE_EPOCH
+            + " (5 samples covering 0.2 s, where an epoch is 60 s). The participant's other sessions are processed."
+            ) in said
+
+
+@pytest.mark.parametrize("n_samples", [1, 5])
+@pytest.mark.parametrize("wear_method", ["accel_threshold", "detach"])
+def test_a_participant_whose_every_session_is_short_of_one_epoch_is_refused(monkeypatch, wear_method, n_samples):
+    from riseup.preprocessing.provenance import ParticipantRefused
+
+    sessions = [_session(n_samples, "ses-001"), _session(n_samples, "ses-002", start="2026-01-08 09:00:00")]
+    with pytest.raises(ParticipantRefused) as refused:
+        _run_warned(monkeypatch, sessions, wear_method=wear_method, epoch_length_s=30)
+    assert str(refused.value) == (
+        "every session is set aside, each too short to fill one epoch of 30 s (ses-001, ses-002), so none is left "
+        "to process.")
+
+
+def test_a_participant_set_aside_for_more_than_one_cause_is_refused_with_each_and_no_warning_first(monkeypatch):
+    # Under the default wear method: one session too short for an epoch, the other for the wear window (30 minutes).
+    sessions = [_session(5, "ses-001"), _session(int(_FS * 1800), "ses-002", start="2026-01-08 09:00:00")]
+    refusal, said = _refusal_and_warnings(monkeypatch, sessions)
+    assert refusal == (
+        "every session is set aside, so none is left to process: ses-001 ("
+        + sensors_extraction.SHORTER_THAN_ONE_EPOCH + "); ses-002 (" + sensors_extraction.SHORTER_THAN_WEAR_WINDOW
+        + ").")
+    assert not any("set aside" in message for message in said), said
+
+    # Under detach, before any session is processed: one session without temperature, the other too short.
+    sessions = [_session(_HOURS_2, "ses-001"), _session(5, "ses-002", start="2026-01-08 09:00:00")]
+    refusal, said = _refusal_and_warnings(monkeypatch, sessions, wear_method="detach", no_temperature=["ses-001"])
+    assert refusal == (
+        "every session is set aside, so none is left to process: ses-001 (" + sensors_extraction.DETACH_NO_TEMPERATURE
+        + "); ses-002 (" + sensors_extraction.SHORTER_THAN_ONE_EPOCH + ").")
+    assert not any("set aside" in message for message in said), said
+
+
+def test_a_session_short_of_one_epoch_is_named_for_that_under_detach_whatever_its_temperature(monkeypatch):
+    sessions = [_session(_HOURS_2, "ses-001"), _session(5, "ses-002", start="2026-01-08 09:00:00")]
+    result, _ = _run_warned(monkeypatch, sessions, wear_method="detach", no_temperature=["ses-002"])
+    assert result["provenance"]["qc"]["sessions_set_aside"] == [
+        {"session_id": "ses-002", "reason": sensors_extraction.SHORTER_THAN_ONE_EPOCH}]
+
+
+@pytest.mark.parametrize("wear_method", ["accel_threshold", "detach"])
+def test_a_session_at_least_one_epoch_long_is_treated_as_before(monkeypatch, wear_method):
+    """A session that fills one epoch is untouched by the floor: switched off, the same epochs, record and words."""
+    sessions = [_session(_HOURS_2, "ses-001"), _session(int(_FS * 1800), "ses-002", start="2026-01-08 09:00:00")]
+    with_floor, said = _run_warned(monkeypatch, sessions, wear_method=wear_method)
+    monkeypatch.setattr(sensors_extraction, "_shorter_than_one_epoch", lambda *a: None)
+    without, said_without = _run_warned(monkeypatch, sessions, wear_method=wear_method)
+    pd.testing.assert_frame_equal(with_floor["epochs"], without["epochs"])
+    assert with_floor["provenance"] == without["provenance"]
+    assert said == said_without
+    # Under the default the 30-minute session is set aside for the wear window, as before; under detach, processed.
+    expected = ([{"session_id": "ses-002", "reason": sensors_extraction.SHORTER_THAN_WEAR_WINDOW}]
+                if wear_method == "accel_threshold" else [])
+    assert with_floor["provenance"]["qc"]["sessions_set_aside"] == expected
+
+
+# --- under detach, a session shorter than its five-minute window ----------------------------------------------------
+#
+# DETACH judges wear over five minutes and refuses a shorter session, which failed the whole participant. Such a
+# session is set aside, exactly where the library refuses it, as a session shorter than the default method's window is.
+
+#: Five minutes at 25 Hz, DETACH's window in samples.
+_FIVE_MINUTES = int(_FS * 300)
+
+
+@pytest.mark.parametrize("n_short", [_FIVE_MINUTES - 1, _FIVE_MINUTES], ids=["one-sample-short", "the-window"])
+def test_under_detach_a_session_one_sample_short_of_five_minutes_is_set_aside_and_the_window_kept(
+        monkeypatch, n_short):
+    sessions = [_session(_HOURS_2, "ses-001"), _session(n_short, "ses-002", start="2026-01-08 09:00:00")]
+
+    result, said = _run_warned(monkeypatch, sessions, wear_method="detach")
+
+    rows = result["epochs"].groupby("session_id").size().to_dict()
+    set_aside = result["provenance"]["qc"]["sessions_set_aside"]
+    if n_short < _FIVE_MINUTES:
+        assert rows == {"ses-001": 120}, "the long session is built, the short one left out"
+        assert set_aside == [{"session_id": "ses-002", "reason": sensors_extraction.DETACH_SHORTER_THAN_WEAR_WINDOW}]
+        assert [s["session_id"] for s in result["provenance"]["sessions"]] == ["ses-001"]
+        assert ("sub-001/ses-002: set aside: " + sensors_extraction.DETACH_SHORTER_THAN_WEAR_WINDOW
+                + " (7,499 samples at 25 Hz where a window of 5 minutes is 7,500). The participant's other sessions "
+                "are processed.") in said
+    else:
+        assert rows == {"ses-001": 120, "ses-002": 5}, "a session of exactly five minutes is processed"
+        assert set_aside == []
+        assert not any("set aside" in message for message in said)
+
+
+def test_under_detach_a_participant_whose_every_session_is_under_five_minutes_is_refused(monkeypatch):
+    four_minutes = int(_FS * 240)
+    sessions = [_session(four_minutes, "ses-001"), _session(four_minutes, "ses-002", start="2026-01-08 09:00:00")]
+    refusal, said = _refusal_and_warnings(monkeypatch, sessions, wear_method="detach")
+    assert refusal == ("every session is set aside, each shorter than the window of 5 minutes --wear-method detach "
+                       "judges wear over (ses-001, ses-002), so none is left to process.")
+    assert not any("set aside" in message for message in said), "no session is warned of before the refusal"
+
+
+def test_under_detach_a_participant_set_aside_for_its_temperature_and_its_length_is_refused_with_each(monkeypatch):
+    sessions = [_session(_HOURS_2, "ses-001"), _session(int(_FS * 240), "ses-002", start="2026-01-08 09:00:00")]
+    refusal, said = _refusal_and_warnings(monkeypatch, sessions, wear_method="detach", no_temperature=["ses-001"])
+    assert refusal == (
+        "every session is set aside, so none is left to process: ses-001 (" + sensors_extraction.DETACH_NO_TEMPERATURE
+        + "); ses-002 (" + sensors_extraction.DETACH_SHORTER_THAN_WEAR_WINDOW + ").")
+    # The session without temperature is not first warned of as if the other were processed.
+    assert not any("set aside" in message for message in said), said
+
+
+def test_under_detach_a_session_of_five_minutes_or_more_is_treated_as_before(monkeypatch):
+    """No participant DETACH could build moves: with the rule switched off under detach, as it was, the same epochs,
+    record and words."""
+    sessions = [_session(_HOURS_2, "ses-001"), _session(_FIVE_MINUTES, "ses-002", start="2026-01-08 09:00:00")]
+    with_rule, said = _run_warned(monkeypatch, sessions, wear_method="detach")
+    real = sensors_extraction._shorter_than_wear_window
+    monkeypatch.setattr(sensors_extraction, "_shorter_than_wear_window",
+                        lambda time, fs, settings: None if settings.wear_method == "detach" else real(time, fs, settings))
+    without, said_without = _run_warned(monkeypatch, sessions, wear_method="detach")
+    pd.testing.assert_frame_equal(with_rule["epochs"], without["epochs"])
+    assert with_rule["provenance"] == without["provenance"]
+    assert said == said_without
+
+
+# --- under detach, a session in which no wear is found ---------------------------------------------------------------
+
+
+def _still_session(session_id, *, start, temperature_c, still_h=1.0, moving_h=1.0):
+    """A session that lies still, then moves, at one temperature throughout."""
+    n = int(_FS * 3600 * (still_h + moving_h))
+    session = _session(n, session_id, start=start)
+    rng = np.random.default_rng(1)
+    sd = np.where(np.arange(n) < int(_FS * 3600 * still_h), 0.001, 0.1)
+    signal = session["data"]
+    signal[["x", "y", "z"]] = rng.normal(0, 1, (n, 3)) * sd[:, None] + [0, 0, 1]
+    signal["temperature"] = temperature_c
+    return session
+
+
+def test_a_session_detach_finds_never_worn_is_kept_as_not_worn_and_named(monkeypatch):
+    sessions = [_session(_HOURS_2, "ses-001"),
+                _still_session("ses-002", start="2026-01-08 09:00:00", temperature_c=24.0)]
+
+    result, said = _run_warned(monkeypatch, sessions, wear_method="detach")
+
+    epochs = result["epochs"]
+    assert epochs.groupby("session_id").size().to_dict() == {"ses-001": 120, "ses-002": 120}
+    unworn = epochs[epochs["session_id"] == "ses-002"]
+    assert (unworn["wear_flag"] == False).all() and unworn["wear_flag"].notna().all()  # noqa: E712
+    assert unworn["enmo"].notna().all(), "the movement is kept"
+    assert result["provenance"]["qc"]["sessions_set_aside"] == []
+    named = [message for message in said if sensors_extraction.DETACH_FOUND_NO_WEAR in message]
+    assert named == [f"sub-001/ses-002: {sensors_extraction.DETACH_FOUND_NO_WEAR}."]
+
+
+def test_the_default_method_records_a_session_never_worn_without_that_warning(monkeypatch):
+    sessions = [_still_session("ses-001", start="2026-01-08 09:00:00", temperature_c=20.0, still_h=2.0, moving_h=0.0)]
+    result, said = _run_warned(monkeypatch, sessions)
+    assert not result["epochs"]["wear_flag"].any()
+    assert not any("no time worn" in message for message in said)

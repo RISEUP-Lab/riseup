@@ -205,6 +205,56 @@ def test_a_weighted_fit_of_a_model_that_takes_no_weights_is_refused_before_any_r
     assert _fit(tmp_path, ok, units, inputs).state == "fitted"
 
 
+def test_every_table_fit_is_given_each_rows_person(tmp_path, monkeypatch):
+    """The round's fit and its refit pass each fit row's person (``groups``), which ``CalibratedClassifierCV``'s
+    folds are grouped by: one per row, the person of that row."""
+    from riseup.models.tabular import models as table_models
+
+    units = _units.units_table()
+    inputs = _units.inputs_for(units)
+    real = table_models.TableModel.fit
+    given: list[tuple[int, list]] = []
+
+    def recording(self, X, *args, groups=None, **kwargs):
+        assert groups is not None and len(groups) == len(X)
+        given.append((len(X), sorted(set(groups))))
+        return real(self, X, *args, groups=groups, **kwargs)
+
+    monkeypatch.setattr(table_models.TableModel, "fit", recording)
+    spec = _spec(model="sklearn", params={"estimator": "sklearn.calibration.CalibratedClassifierCV",
+                                          "estimator_params": {"cv": 2}})
+    assert _fit(tmp_path, spec, units, inputs).state == "fitted"
+    u_fit, u_tune, _ = _round(units)
+    fit_people = sorted(set(u_fit["participant_id"].astype(str)))
+    refit_people = sorted(set(pd.concat([u_fit, u_tune])["participant_id"].astype(str)))
+    assert given == [(len(u_fit), fit_people), (len(u_fit) + len(u_tune), refit_people)]
+
+
+def test_a_nested_runs_inner_cv_fits_and_its_final_round_give_each_rows_person(tmp_path_factory, monkeypatch):
+    """Under ``nested_cv`` with ``inner: "cv"``, the inner rounds' fits and the final round's fit pass each fit row's
+    person too, so ``CalibratedClassifierCV``'s folds are grouped there as in a single split."""
+    from riseup import experiments
+    from riseup.models.tabular import models as table_models
+    from tests.models import _kept_root as kr
+
+    root = kr.write_root(tmp_path_factory.mktemp("grouped-nested") / "root")
+    kr.build_features(root)
+    real = table_models.TableModel.fit
+    given: list[bool] = []
+
+    def recording(self, X, *args, groups=None, **kwargs):
+        given.append(groups is not None and len(groups) == len(X))
+        return real(self, X, *args, groups=groups, **kwargs)
+
+    monkeypatch.setattr(table_models.TableModel, "fit", recording)
+    rung = {"model": "sklearn", "params": {"estimator": "sklearn.calibration.CalibratedClassifierCV",
+                                           "estimator_params": {"cv": 2}}, "sources": [kr.FEATURES]}
+    path = kr.spec(root.parent / "specs", "nested_cv", "cv", rungs={"cal": rung}, metrics=("auroc",))
+    experiments.run(root, path, progress=False)
+    plan = experiments.prepare(root, experiments.load(path))
+    assert len(given) > len(plan.rounds) and all(given), given
+
+
 def test_a_round_that_fails_mid_fit_is_recorded_failed_and_resumes(tmp_path, monkeypatch):
     from riseup.models.tabular import models as table_models
 
@@ -279,7 +329,102 @@ def test_an_array_model_states_its_epochs_and_a_selection_metric_waits_for_the_s
     fn, direction = fit._selection({"metric": "brier", "level": "person"}, lent, tune_index, class_names=CLASSES,
                                    positive_class="case", output_kind="probability")
     assert direction == "min" and fn(np.array([1]), np.array([[0.2, 0.8]])) == 0.7
-    assert seen == {"names": ["brier"], "n": 1}
+    assert seen == {"names": ["brier"], "n": 1, "threshold": None}
+
+
+def test_a_networks_chooser_scores_its_selection_data_at_the_rounds_threshold():
+    """Under a vote every selection score is taken at the round's cut-off, what a network stops early on too: the
+    chooser passes the scorer the threshold it is given (the round's, ``_Scoring.threshold_for``, which its recorded
+    selection scores read), and AUROC then reads each person's share of windows at or above it."""
+    from riseup.analysis import selection as analysis_selection
+    from riseup.experiments import pipeline
+
+    index = pd.DataFrame({"participant_id": [f"p{i // 3}" for i in range(12)],
+                          "target": ["case"] * 6 + ["control"] * 6,
+                          "window_start": pd.date_range("2022-01-03", periods=12, freq="7D"),
+                          "window_end": pd.date_range("2022-01-10", periods=12, freq="7D")})
+    positive = np.array([0.9, 0.6, 0.2, 0.7, 0.3, 0.2, 0.4, 0.6, 0.1, 0.2, 0.1, 0.3])
+    proba = np.column_stack([1 - positive, positive])  # a binary model's positive class is its column 1
+    voting = pipeline._selection_scorer("binary", "participant", level="participant", positive_class="case",
+                                        aggregation="majority_vote")
+    fn, direction = fit._selection({"metric": "auroc", "level": "participant"}, voting, index, class_names=CLASSES,
+                                   positive_class="case", output_kind="probability", threshold=0.5)
+    rows = fit._selection_rows(index, proba, class_names=CLASSES, positive_class="case", output_kind="probability")
+    expected = analysis_selection.score(rows, metric="auroc", level="participant", task_level="participant",
+                                        task_kind="binary", positive_class="case", aggregation="majority_vote",
+                                        threshold=0.5)
+    # Shares 2/3, 1/3 (cases) and 1/3, 0 (controls): one tie across the classes.
+    assert direction == "max" and fn(None, proba) == expected == 0.875
+
+
+def test_a_selection_score_undefined_on_the_tuning_data_fails_the_trial_and_a_refusal_stops_the_run():
+    """A network's chooser on a tuning fold of one class only cannot score it: the trial fails with the reason
+    (``search.TrialFailed``), so the round has no model there and the run goes on; a metric's ``ValueError`` is
+    read the same way. A refusal (any other ``SchemaError``) is a configuration, and is raised."""
+    from riseup.experiments import pipeline
+    from riseup.models import search
+
+    def index(targets):
+        return pd.DataFrame({"participant_id": [f"p{i}" for i in range(len(targets))], "target": targets,
+                             "window_start": pd.date_range("2022-01-03", periods=len(targets), freq="7D"),
+                             "window_end": pd.date_range("2022-01-10", periods=len(targets), freq="7D")})
+
+    real = pipeline._selection_scorer("binary", "participant", level="participant", positive_class="case")
+    proba = np.tile([0.3, 0.7], (4, 1))
+    selection = {"metric": "auroc", "level": "participant"}
+    kw = dict(class_names=CLASSES, positive_class="case", output_kind="probability")
+    fn, _ = fit._selection(selection, real, index(["case", "control"] * 2), **kw)
+    assert fn(None, proba) == 0.5
+    fn, _ = fit._selection(selection, real, index(["control"] * 4), **kw)
+    with pytest.raises(search.TrialFailed) as failed:
+        fn(None, proba)
+    assert failed.value.reason == fit.NOT_SCORED_ON_SELECTION.format(
+        reason="the rows hold one class only; a selection score needs people of both")
+
+    def lent(error):
+        def scorer(rows, **kw):
+            raise error
+        return lambda names: (scorer, {"auroc": "max"})
+
+    fn, _ = fit._selection(selection, lent(ValueError("undefined here")), index(["case", "control"] * 2), **kw)
+    with pytest.raises(search.TrialFailed, match="undefined here"):
+        fn(None, proba)
+    fn, _ = fit._selection(selection, lent(schema.SchemaError("refused")), index(["case", "control"] * 2), **kw)
+    with pytest.raises(schema.SchemaError, match="refused") as refused:
+        fn(None, proba)
+    assert not isinstance(refused.value, search.TrialFailed)
+
+
+def test_a_per_epoch_report_leaves_out_what_is_undefined_metric_by_metric_and_raises_a_refusal():
+    """A network's per-epoch report on a set chooses nothing: a regressor's constant prediction leaves out the
+    calibration slope alone (its MAE reported), NaN predictions leave out every metric; a refusal is raised."""
+    from riseup.experiments import pipeline
+
+    def scoring(scorer):
+        return fit._Scoring(scorer=scorer, target={"metric": "mae", "level": "participant"},
+                            tracked=("mae", "calibration_slope"), threshold_policy=None, round_threshold=None,
+                            class_names=(), positive_class=None, task_level="session")
+
+    n = 8
+    index = pd.DataFrame({"participant_id": pd.array([f"p{i % 4}" for i in range(n)], dtype="string"),
+                          "session_id": pd.array([f"s{i}" for i in range(n)], dtype="string"),
+                          "window_start": pd.date_range("2026-01-05", periods=n, freq="D"),
+                          "window_end": pd.date_range("2026-01-06", periods=n, freq="D"),
+                          "target_value": np.arange(n, dtype="float64")})
+    real = pipeline._selection_scorer(schema.REGRESSION, "session", level="participant", positive_class=None,
+                                      aggregation="mean_value")
+    report = scoring(real).epoch_scorer(index, None, output_kind="regression")
+    constant = report(None, np.full(n, 0.5))
+    assert set(constant) == {"mae"} and constant["mae"] == pytest.approx(np.mean(np.abs(0.5 - np.arange(n))))
+    assert report(None, np.full(n, np.nan)) == {}
+
+    def refusing(names):
+        def fn(rows, **kw):
+            raise schema.SchemaError("refused")
+        return fn, {name: "min" for name in names}
+
+    with pytest.raises(schema.SchemaError, match="refused"):
+        scoring(refusing).epoch_scorer(index, None, output_kind="regression")(None, np.full(n, 0.5))
 
 
 # --- the refit's iteration count ----------------------------------------------------------------------

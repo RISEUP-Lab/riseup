@@ -24,8 +24,10 @@ model's facts and the open study's windows (:func:`slots_of`).
   :func:`weights_words`, :func:`download_label`: weights not on this machine;
 - the form: :func:`gives_words`, :data:`MEASURES_LABEL`, :func:`measure_option`, :func:`measures_for` (the measures
   a model may read), :func:`unscored_window_words`, :func:`as_recorded_words` (with :data:`FITTED_INPUT_WORDS` for a
-  model standardised across people), :func:`gap_words`, :func:`resample_words`, :func:`regularisation_words`;
-- the card: :func:`card_lines`, :func:`card_markdown`, :data:`TRAINED_TO_WORDS`, :func:`card_heading`;
+  model standardised across people, :data:`SHIFT_WORDS` for one fed each measure less a value), :func:`gap_words`
+  (with :data:`FILLED_GAP_WORDS`), :func:`resample_words`, :func:`regularisation_words`;
+- the card: :func:`card_lines`, :func:`card_markdown`, :data:`TRAINED_TO_WORDS`, :data:`RESCALE_WORDS`,
+  :func:`card_heading`;
 - a readout's one name on every page, :func:`readout_label` (:data:`READOUT_WORDS`, by learner), and a model in the
   experiment's list and plan: :func:`readout_line`, :func:`readout_what`;
 - ⑤: :func:`reading_needed_words`, :func:`read_label`, :func:`unscored_words`,
@@ -50,6 +52,7 @@ from riseup.viz.words import size_words
 
 __all__ = [
     "DESIGN_REFUSAL_WORDS",
+    "FILLED_GAP_WORDS",
     "KIND",
     "KIND_CAPTION",
     "KIND_WORDS",
@@ -65,6 +68,8 @@ __all__ = [
     "READING_LIVE_WORDS",
     "READING_STOP_WORDS",
     "READOUT_WORDS",
+    "RESCALE_WORDS",
+    "SHIFT_WORDS",
     "STRONGER",
     "TRAINED_TO_WORDS",
     "as_recorded_words",
@@ -139,15 +144,27 @@ class Model:
     width: int
     max_series_length: int | None
     resamples_to: int | None
+    #: The step that subtracts a value from each series first (``facts["shifts_by"]``, a key of
+    #: :data:`SHIFT_WORDS`: TimesFM 2.5's), or ``None``.
+    shifts_by: str | None
     gaps: str
+    #: For a model whose gaps are filled, what RISE UP does at a window's edges (``facts["gap_edges"]``, a key of
+    #: :data:`FILLED_GAP_WORDS`: MantisV2's ``"held"``, TimesFM 2.5's ``"start_left_out"``), or ``None``.
+    gap_edges: str | None
     channels: str
     rescales: bool
+    #: For a model that rescales its input itself, how (``facts["rescales_by"]``, a key of :data:`RESCALE_WORDS`:
+    #: ``"series"``, ``"running"``), or ``None``.
+    rescales_by: str | None
     fitted_input: str | None
     reads: tuple[str, ...] | None
     epochs_per_day: int | None
     size_bytes: int
     licence: str
     code_licence: str
+    #: Whether it reads blocks of values and reads no window with no block of a measure recorded whole
+    #: (``facts["whole_blocks"]``: MOMENT's and PAT's rule).
+    whole_blocks: bool
     #: The command installing its library by hand, where no extra can carry it (``foundation.catalogue.BY_HAND``:
     #: MOMENT's); ``None`` for every other model.
     by_hand: str | None = None
@@ -161,12 +178,14 @@ def model_from(key: str, card: t.Mapping[str, t.Any], facts: t.Mapping[str, t.An
                  parameters=int(card["parameters"]), trained_on=card["trained_on"], trained_to=card["trained_to"],
                  worth_knowing=card.get("worth_knowing"), width=int(facts["width"]),
                  max_series_length=facts["max_series_length"], resamples_to=facts["resamples_to"],
-                 gaps=facts["gaps"], channels=facts["channels"], rescales=bool(facts["rescales"]),
+                 shifts_by=facts["shifts_by"], gaps=facts["gaps"], gap_edges=facts["gap_edges"],
+                 channels=facts["channels"], rescales=bool(facts["rescales"]), rescales_by=facts["rescales_by"],
                  fitted_input=facts["fitted_input"],
                  reads=None if facts["reads"] is None else tuple(facts["reads"]),
                  epochs_per_day=facts["epochs_per_day"],
                  size_bytes=int(weights["size_bytes"]),
-                 licence=weights["licence"], code_licence=weights["code_licence"], by_hand=by_hand)
+                 licence=weights["licence"], code_licence=weights["code_licence"],
+                 whole_blocks=bool(facts["whole_blocks"]), by_hand=by_hand)
 
 
 def option(model: Model) -> str:
@@ -361,8 +380,13 @@ def gives_words(model: Model, *, learner: str) -> str:
 def unscored_window_words(model: Model) -> str:
     """Said under the measures: a window a chosen measure was never recorded in gets no numbers, and Results says how
     many people that leaves without a score (``experiments.results.readouts``' count, in people). **Pure.**"""
-    return (f"{model.name} gives no numbers for a window where a chosen measure was never recorded; that window is "
-            "not scored, and Results says how many people this leaves without a score.")
+    return (f"{model.name} gives no numbers for a window where a chosen measure was never recorded"
+            f"{_NO_WHOLE_BLOCK if model.whole_blocks else ''}; that window is not scored, and Results says how many "
+            "people this leaves without a score.")
+
+
+#: The second reason a model that reads blocks of values (``Model.whole_blocks``) leaves a window unread.
+_NO_WHOLE_BLOCK: str = ", or where no block of values it reads was recorded whole for one of them"
 
 
 #: How a model whose input is standardised across people (``Model.fitted_input``) is fed, in the words of
@@ -374,27 +398,66 @@ FITTED_INPUT_WORDS: str = (
     "cross-validated experiment: from everyone), never from people that round chooses or scores on.")
 
 
+#: How each measure goes in where RISE UP subtracts a value from it first, by the step's name (``facts["shifts_by"]``,
+#: ``foundation.base.SHIFTS``'s names; a test holds the two lists equal), in the words of :func:`as_recorded_words`.
+SHIFT_WORDS: dict[str, str] = {
+    "first_observed": ("with its first recorded value in the window subtracted from all its values, so a measure "
+                       "that holds one value from the start is read as constant"),
+}
+
+
 def as_recorded_words(model: Model) -> str:
     """How every measure goes in, and what the model does with its level and spread: its own declared
-    facts (``facts["fitted_input"]``, ``facts["rescales"]``, from the model's code). A model standardised across
-    people at each moment of the window (PAT) is said so (:data:`FITTED_INPUT_WORDS`); one that standardises each
-    series makes the unit a measure is recorded in change nothing; one that reads the level and spread as well
-    (MantisV2) makes it matter. **Pure.**"""
+    facts (``facts["fitted_input"]``, ``facts["shifts_by"]``, ``facts["rescales"]``, from the model's code). A model
+    standardised across people at each moment of the window (PAT) is said so (:data:`FITTED_INPUT_WORDS`); a measure
+    RISE UP subtracts a value from first (TimesFM 2.5) is said so (:data:`SHIFT_WORDS`), any other goes as
+    recorded; one that standardises each series makes the unit a measure is recorded in change nothing; one that
+    reads the level and spread as well (MantisV2, each patch's; Chronos-3, each series') makes it matter. **Pure.**"""
     if model.fitted_input is not None:
         return FITTED_INPUT_WORDS.format(name=model.name)
+    how = "as recorded" if model.shifts_by is None else SHIFT_WORDS[model.shifts_by]
     if model.rescales:
-        return f"Each measure goes to {model.name} as recorded; {model.name} rescales it itself."
-    return (f"Each measure goes to {model.name} as recorded. {model.name} reads each stretch's own level and spread "
-            "as well as its shape, so the unit a measure is recorded in matters.")
+        return f"Each measure goes to {model.name} {how}; {model.name} rescales it itself."
+    return (f"Each measure goes to {model.name} {how}. Besides its shape, {model.name} reads its level and "
+            "spread, so the unit a measure is recorded in matters.")
+
+
+#: What a model whose gaps are filled is told, and what RISE UP does first, by the adapter's rule at a window's edges
+#: (``facts["gap_edges"]``, ``foundation.base.GAP_EDGE_RULES``' names; a test holds the two lists equal), after the
+#: model's name in :func:`gap_words` and after "it" on the card. A gap between two recorded values is filled with a
+#: straight line either way (each adapter's one ``gap_fill`` rule, ``"linear"``). ``"held"`` (MantisV2) holds the
+#: first recorded value flat back to the window's start and the last to its end; ``"start_left_out"`` (TimesFM 2.5)
+#: hands the stretch before the first recorded value to the model as padding, which it reads as absent (its mask is
+#: for front padding alone), and holds the last recorded value flat to the end.
+FILLED_GAP_WORDS: dict[str, str] = {
+    "held": ("cannot be told where values are missing, so RISE UP fills each gap first: a straight line between the "
+             "recorded values on either side, the first recorded value held flat back to the window's start and the "
+             "last held flat to its end"),
+    "start_left_out": ("can be told only that a series starts late, not where it has gaps, so RISE UP leaves out the "
+                       "stretch before the first recorded value, as if the series started there, and fills each later "
+                       "gap first: a straight line between the recorded values on either side, the last recorded "
+                       "value held flat to the window's end"),
+}
 
 
 def gap_words(model: Model) -> str | None:
-    """For a model that cannot be told where values are missing (``facts["gaps"] == "filled"``): what RISE UP does
-    first; ``None`` for one that is told. **Pure.**"""
+    """For a model whose gaps are filled (``facts["gaps"] == "filled"``): what it is told and what RISE UP does
+    first, by the adapter's rule at a window's edges (:data:`FILLED_GAP_WORDS`); ``None`` for one that is told
+    where values are missing. **Pure.**"""
     if model.gaps != "filled":
         return None
-    return (f"{model.name} cannot be told where the recording has gaps, so RISE UP fills each gap by drawing a "
-            "straight line across it first.")
+    return f"{model.name} {FILLED_GAP_WORDS[model.gap_edges]}."
+
+
+#: How a model that rescales its input itself does it (``facts["rescales_by"]``, ``foundation.base.RESCALINGS``'
+#: names; a test holds the two lists equal), in the card's words: each series by the mean and spread of its recorded
+#: values (Chronos-2, MOMENT), or each block of values (a patch) by the running mean and spread of the values read up to
+#: and including it, filled ones among them (TimesFM 2.5).
+RESCALE_WORDS: dict[str, str] = {
+    "series": "it rescales each series by its own mean and spread, so a measure's unit changes nothing",
+    "running": ("it rescales each block of values as it reads it, by the mean and spread of the values from the "
+                "series' start to the block's end, so a measure's unit changes nothing"),
+}
 
 
 def resample_words(model: Model, *, slots: int) -> str | None:
@@ -461,17 +524,16 @@ def _reads(model: Model, *, slots: int | None) -> str:
     if model.epochs_per_day is not None:
         length = f"{_resolution_words(model.epochs_per_day)} only, the resolution it was trained on; {length}"
     gaps = ("it is told where values are missing" if model.gaps == "told"
-            else "it cannot be told where values are missing, so RISE UP fills each gap with a straight line first")
+            else f"it {FILLED_GAP_WORDS[model.gap_edges]}")
     if model.fitted_input is not None:
         scale = ("each value is compared with the mean and spread, at the same moment of the window, of the people "
                  "in the training set, worked out again in each round from that round's training set (the final "
                  "model of a cross-validated experiment: from everyone), never from people that round chooses or "
                  "scores on, so a measure's unit changes nothing")
     elif model.rescales:
-        scale = "it rescales each series by its own mean and spread, so a measure's unit changes nothing"
+        scale = RESCALE_WORDS[model.rescales_by]
     else:
-        scale = ("it reads each stretch's level and spread as recorded as well as its shape, so a measure's unit "
-                 "matters")
+        scale = "besides the shape, it reads the level and spread as recorded, so a measure's unit matters"
     said = f"{together[:1].upper()}{together[1:]}; {length}; {gaps}; {scale}."
     if model.reads is not None:
         said += f" It reads only {_reads_words(model)}."
@@ -603,19 +665,24 @@ def read_words(model: Model, *, n_windows: int, n_runs: int) -> str:
     return f"{model.name} has read the {_count(n_windows)} windows, once for each of {_count(n_runs)} training sets."
 
 
+_NO_WHOLE_BLOCK_IN_THEM: str = ", or no block of values it reads was recorded whole"
+
+
 def unscored_words(model: Model, *, n_windows: int, n_not_read: int,
                    by_measure: t.Mapping[str, int] | None) -> str | None:
     """How many windows a model could not read once its run is complete (``n_not_embeddable``,
     ``n_channel_unobserved``), and why; ``None`` when it read every one. **Pure.**
 
     Every window unread is said plainly: a chosen measure was never recorded on this dataset (a table whose
-    columns are kept in csv or tsv is not checked for it beforehand).
+    columns are kept in csv or tsv is not checked for it beforehand), or, for a model that reads blocks of values
+    (``Model.whole_blocks``), no block of one was recorded whole.
     """
     if not n_not_read:
         return None
     measures = [f"{cohort_summary_view.signal_words(str(c))} in {_count(n)}" for c, n in (by_measure or {}).items()
                 if n]
     why = f" (never recorded: {', '.join(measures)})" if measures else ""
+    why = (_NO_WHOLE_BLOCK_IN_THEM if model.whole_blocks else "") + why
     if int(n_not_read) >= int(n_windows):
         return (f"{model.name} could read none of the {_count(n_windows)} windows: a measure chosen for it was never "
                 f"recorded in them{why}. Remove that measure from it, or remove the model.")

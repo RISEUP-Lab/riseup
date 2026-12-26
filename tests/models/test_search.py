@@ -424,9 +424,56 @@ def test_a_tie_is_flagged_and_drawn_with_the_rungs_seed_the_same_on_a_rerun():
 
 def test_choosing_refuses_a_nan_and_draws_only_among_the_tied():
     assert search.choose([0.2, 0.9, 0.9], greater_is_better=True, seed=3)[1] == (1, 2)
-    assert search.choose([0.2, 0.9, 0.9 - 1e-12], greater_is_better=True, seed=3) == (1, (1,))  # no tolerance
+    assert search.choose([0.2, 0.9, 0.9 - 1e-9], greater_is_better=True, seed=3) == (1, (1,))  # a real difference
     with pytest.raises(ValueError, match="NaN"):
         search.choose([0.2, float("nan")], greater_is_better=True, seed=0)
+
+
+def test_one_score_stored_as_two_floats_is_a_tie_and_drawn_with_the_seed():
+    """An AUROC of 21/36 comes out of scikit-learn as both 0.5833333333333333 and 0.5833333333333334, by the order
+    its sums were taken in: that is one score, so the seed draws between the two trials and the higher float does not
+    win by its last bit. A loss with no bound ties relative to its size."""
+    low, high = 0.5833333333333333, 0.5833333333333334
+    assert low != high and low == pytest.approx(21 / 36, abs=1e-15)
+    drawn = {search.choose([0.5, high, low], greater_is_better=True, seed=seed) for seed in range(12)}
+    assert {tied for _, tied in drawn} == {(1, 2)} and {chosen for chosen, _ in drawn} == {1, 2}
+    assert search.choose([2.0, low, high], greater_is_better=False, seed=0)[1] == (1, 2)  # lower is better alike
+    assert search.choose([1e6, 1e6 + 1e-10, 2e6], greater_is_better=False, seed=0)[1] == (0, 1)
+    assert search.choose([1e6, 1e6 + 1e-3], greater_is_better=False, seed=0) == (0, (0,))
+    assert search.choose([1.0, float("inf")], greater_is_better=False, seed=0) == (0, (0,))  # inf ties only inf
+    assert search.better(high, low, greater_is_better=True) is False  # a tie is never better, as choose reads it
+    assert search.better(low + 1e-9, low, greater_is_better=True) is True
+
+
+def test_a_finished_record_keeps_its_choice_while_it_is_still_one_of_the_best(tmp_path):
+    """A record chosen under the exact tie rule (the higher float won) is replayed and rescored as it is: the rounds
+    after it were fitted under its setting. Only a fresh record (``--overwrite``) draws among the tie anew."""
+    low, high = 0.5833333333333333, 0.5833333333333334
+    block = search.check_search(_block("grid", parameters={"max_iter": _values(10, 20, 30)}), model="hgb",
+                                params={})
+    scores = {10: 0.5, 20: high, 30: low}
+    calls = []
+
+    def objective(params, context):
+        calls.append(params)
+        return {"score": scores[params["max_iter"]]}
+
+    target = search.Target("score", True, "metric")
+    seed = next(s for s in range(50) if search.choose([0.5, high, low], greater_is_better=True, seed=s)[0] == 2)
+    path = tmp_path / "searches" / "search-0123456789abcdef.json"
+    assert search.run_search(block, objective, target=target, seed=seed, record=search.SearchRecord(path)).chosen == {
+        "max_iter": 30}
+    written = json.loads(path.read_text(encoding="utf-8"))
+    written["chosen"] = {**written["chosen"], "setting": written["visits"][1]["setting"], "trial": 1, "score": high,
+                         "tied": []}  # as the exact rule chose and recorded it
+    path.write_text(json.dumps(written), encoding="utf-8", newline="\n")
+    before, calls[:] = path.read_text(encoding="utf-8"), []
+    replayed = search.run_search(block, objective, target=target, seed=seed, record=search.SearchRecord(path))
+    assert replayed.chosen == {"max_iter": 20} and replayed.chosen_trial == 1 and replayed.tied == (1,)
+    assert path.read_text(encoding="utf-8") == before and calls == []  # nothing fitted, nothing rewritten
+    afresh = search.run_search(block, objective, target=target, seed=seed,
+                               record=search.SearchRecord(path, fresh=True))
+    assert afresh.chosen == {"max_iter": 30} and afresh.tied == (1, 2)
 
 
 def test_a_trial_that_scores_nan_is_a_failed_trial_and_a_search_of_nothing_else_fails():
@@ -478,3 +525,15 @@ def test_equivalent_spellings_of_a_choice_share_one_id():
     assert forest["space"][0]["max_features"]["values"] == [1, 1.0]
     with pytest.raises(ValueError, match="listed twice once read"):
         checked([1, 1.0])
+
+
+def test_the_reason_scikit_learns_searches_are_not_used_holds_under_every_protocol():
+    """By default scikit-learn's searches split rows, but given ``cv=GroupKFold`` and groups they split people, and
+    under ``nested_cv`` with ``inner: "cv"`` RISE UP too chooses on folds of the data it refits on: the reasons that
+    hold everywhere are the service's own (array rungs, a record that resumes, the bayes method)."""
+    said = " ".join(search.__doc__.split())
+    assert "their cross-validation splits rows, where" not in said
+    assert "they would choose on cross-validation folds" not in said
+    assert "By default they split rows and score rows" in said and "GroupKFold" in said
+    assert "the split alone is no reason" in said
+    assert "a network is no scikit-learn estimator" in said and "bayes" in search.METHODS

@@ -1,55 +1,78 @@
-"""Make a demo dataset: invented people and invented data, written into an empty folder on this machine.
+"""Make a demo dataset: invented people and invented data, to try RISE UP on.
 
-Three kinds, each a whole dataset folder RISE UP can open (``riseup.demo``):
+There are three kinds:
 
-- ``longitudinal``: a wristband cohort followed for months in daily life,
-  already as canonical tables (hourly steps and heart rate, nights, days):
-  the modelling demo, ready for Explore, Study design, Models and Results;
-- ``episodic``: a wrist-sensor study with a short recording at each of four
-  visits a month apart, already as the canonical tables its processing writes
-  (minute and hourly epochs, nights, days): modelling an episodic study;
-- ``sessions``: short wrist-sensor recordings in the device's own export
-  format: the processing demo, processed with its pathway.
+  longitudinal  a wristband worn in daily life for months, as canonical
+                tables: to try features, study design, models and results
+  episodic      four short recordings a month apart, as canonical tables: to
+                try the same on a study of separate sessions
+  sessions      Empatica E4 recordings, as the device exports them: to try
+                processing
 
-Usage::
+Nothing in a demo is anyone's data, and every effect in it was put there: none
+has a clinical meaning. It is written only into a folder that does not exist
+yet or an empty folder, on this computer, if the disk has room for it (a
+quarter more than its estimated size, and 1 GiB left free). To make a demo
+again, delete its folder.
 
-    python -m riseup.run.demo --data-root riseup-demo-longitudinal --kind longitudinal
-    python -m riseup.run.demo --data-root riseup-demo-sessions --kind sessions --dry-run
+examples:
+  # What would be made, its size and the time it takes; makes nothing.
+  python -m riseup.run.demo --data-root riseup-demo-sessions --kind sessions --dry-run
 
-Nothing in a demo dataset is anyone's data, and every effect in it is planted
-and has no clinical meaning. The data carry the package's licence, CC BY 4.0
-(``dataset_description.json`` says so and how to acknowledge it).
-
-**An empty folder only.** A demo dataset includes the files a dataset's owner
-supplies (the participants file, ``participants.json``,
-``dataset_description.json``), so it is written only into a folder that is
-absent or empty (a ``.DS_Store``, ``Thumbs.db`` or ``desktop.ini`` alone counts
-as empty), never beside anyone's own files. There is no ``--overwrite``: to make
-a demo again, delete its folder. A run that stops part-way (Ctrl-C, a stop from
-the dashboard, a crash) leaves its folder marked unfinished, and such a folder
-is refused as an interrupted demo until it is deleted. A demo of the same kind,
-seed and size already there is complete (exit 3).
-
-**On this machine only, and within bounds.** A folder in cloud storage
-(``gs://``) is refused as bad arguments. ``--participants``
-is at most each kind's ceiling (``riseup.demo.MAX_PARTICIPANTS``), and a demo
-whose estimated size does not fit on the folder's disk, with room to spare
-(a quarter more than its estimated size, and 1 GiB left free), is refused
-before anything is made. A ``~`` at the start of ``--data-root`` is the home
-folder.
-
-``--dry-run`` makes the same checks in the same order as a run, the disk's room
-included, then prints what would be made and an estimate of its size and of the
-time to make it; it makes nothing, not even the folder.
-
-Exit codes: 0 written (or the dry run printed); 1 refused (the folder is not
-empty: a different demo, an interrupted demo, other files, or a link to
-nothing; or the disk has not the room); 2 bad arguments (a missing or unknown
-flag, an empty or remote root, a negative ``--seed``, ``--participants`` not a
-positive multiple of 4 or above the kind's ceiling); 3 a complete demo of this
-kind, seed and size is already there; 4 another run is writing this folder; 6
-out of memory; 143 stopped.
+  # Make it.
+  python -m riseup.run.demo --data-root riseup-demo-longitudinal --kind longitudinal
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Make a demo dataset: invented people and invented data, written into an empty folder on this machine.
+#
+# Three kinds, each a whole dataset folder RISE UP can open (``riseup.demo``):
+#
+# - ``longitudinal``: a wristband cohort followed for months in daily life,
+#   already as canonical tables (hourly steps and heart rate, nights, days):
+#   the modelling demo, ready for Explore, Study design, Models and Results;
+# - ``episodic``: a wrist-sensor study with four short recording sessions a
+#   month apart, already as the canonical tables its processing writes
+#   (minute and hourly epochs, nights, days): modelling an episodic study;
+# - ``sessions``: short wrist-sensor recordings in the device's own export
+#   format: the processing demo, processed with its adapter.
+#
+# Nothing in a demo dataset is anyone's data, and every effect in it is planted
+# and has no clinical meaning. The data carry the package's licence, CC BY 4.0
+# (``dataset_description.json`` says so and how to acknowledge it).
+#
+# **An empty folder only.** A demo dataset includes the files a dataset's owner
+# supplies (the participants file, ``participants.json``,
+# ``dataset_description.json``), so it is written only into a folder that is
+# absent or empty (a ``.DS_Store``, ``Thumbs.db`` or ``desktop.ini`` alone counts
+# as empty), never beside anyone's own files. There is no ``--overwrite``: to make
+# a demo again, delete its folder. A run that stops part-way (Ctrl-C, a stop from
+# the dashboard, a crash) leaves its folder marked unfinished, and such a folder
+# is refused as an interrupted demo until it is deleted. A demo of the same kind,
+# seed and size already there is complete (exit 3).
+#
+# **On this machine only, and within bounds.** A folder in cloud storage
+# (``gs://``) is refused as bad arguments. ``--participants``
+# is at most each kind's ceiling (``riseup.demo.MAX_PARTICIPANTS``), and a demo
+# whose estimated size does not fit on the folder's disk, with room to spare
+# (a quarter more than its estimated size, and 1 GiB left free), is refused
+# before anything is made. A ``~`` at the start of ``--data-root`` is the home
+# folder.
+#
+# ``--dry-run`` makes the same checks in the same order as a run, the disk's room
+# included, then prints what would be made and an estimate of its size and of the
+# time to make it; it makes nothing, not even the folder.
+#
+# Exit codes: 0 written (or the dry run printed); 1 refused (the folder is not
+# empty: a different demo, an interrupted demo, other files, or a link to
+# nothing; or the disk has not the room); 2 bad arguments (a missing or unknown
+# flag, an empty or remote folder, a negative ``--seed``, ``--participants`` not a
+# positive multiple of 4 or above the kind's ceiling); 3 a complete demo of this
+# kind, seed and size is already there; 4 another run is writing this folder; 6
+# out of memory; 130 interrupted (Ctrl-C); 143 stopped (the dashboard's Stop, or a
+# termination signal). After 6, 130 or 143, a folder it had begun to write is
+# marked unfinished: delete it and run the same command again.
 
 from __future__ import annotations
 
@@ -70,6 +93,18 @@ NAME: str = "demo"
 #: The room a demo needs on its disk: its estimated size times this, and :data:`DISK_RESERVE_BYTES` left free.
 DISK_HEADROOM: float = 1.25
 DISK_RESERVE_BYTES: int = 1024**3
+
+#: What a stopped run leaves, said after ``Stopped: …`` (``_entry.run_main``'s ``stopped``): a run stopped while it
+#: wrote marks its folder unfinished (``riseup.demo.write``), and the same command refuses such a folder, so the
+#: shared "run the same command again" would be refused.
+STOPPED_WORDS: str = ("If it had begun to write, the folder is marked unfinished: delete the folder and run the same "
+                      "command again.")
+
+#: What to do when the computer ran out of memory (``_entry.run_main``'s ``out_of_memory``), for the same reason;
+#: ``--participants`` is the demo's size here, not how many are processed at a time.
+OUT_OF_MEMORY_WORDS: str = ("If it had begun to write, the folder is marked unfinished: delete the folder. Then close "
+                            "other programs and run the command again, or make a smaller demo (--participants), or "
+                            "make it on a computer with more memory.")
 
 
 def _description(root: Path) -> dict | None:
@@ -199,7 +234,8 @@ def run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """The runner's command line, one definition: the dashboard composes from it too."""
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=_entry.help_description(__doc__, "demo"),
+                                     formatter_class=_entry.CommandHelpFormatter)
     parser.add_argument("--data-root", required=True, type=_entry.dataset_root,
                         help="The folder to write: absent (it is created) or empty. On this machine; never a bucket.")
     parser.add_argument("--kind", required=True, choices=riseup.demo.KINDS,
@@ -211,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "kind's own size, which --dry-run prints.")
     parser.add_argument("--seed", type=int, default=0,
                         help="The random seed, 0 or more: the same seed gives the same data. Recorded in the "
-                             "dataset's description. (default: 0)")
+                             "dataset's description.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Check the folder and say what would be made, with an estimate of its size and time; "
                              "make nothing.")
@@ -242,7 +278,7 @@ def get_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     """Console entry point: parse ``argv`` and run. Returns the exit code."""
-    return _entry.run_main(NAME, run, get_args, argv)
+    return _entry.run_main(NAME, run, get_args, argv, stopped=STOPPED_WORDS, out_of_memory=OUT_OF_MEMORY_WORDS)
 
 
 if __name__ == "__main__":

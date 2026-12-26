@@ -29,7 +29,8 @@ def _argv(root, *extra):
 def test_a_dry_run_prints_counts_and_writes_nothing(root, capsys):
     assert runner.main(_argv(root, "--dry-run")) == 0
     out = capsys.readouterr().out
-    assert "participants : 12" in out and "outer folds  : 2 over the held-out participants" in out and "--dry-run" in out
+    assert "participants   : 12" in out and "outer folds    : 2 over the held-out participants" in out
+    assert "--dry-run" in out
     assert not (root / "splits").exists()
     assert "sub-0" not in out  # counts only, never an identifier
 
@@ -45,7 +46,7 @@ def test_a_run_freezes_the_drawn_split_with_its_provenance(root, capsys):
         "strategy": "hash", "seed": 7, "pretrain_held_out_fraction": 0.5, "pretrain_select_fraction": 0.25, "n_folds": 2,
         "fold_rule": "dealt", "stratified_on": None, "balanced_on": [], "n_excluded": 0, "subsets": None,
         "defaults": ["fold_rule"]}
-    assert "record       : splits/mine_v1.frozen.json" in capsys.readouterr().out
+    assert "record         : splits/mine_v1.frozen.json" in capsys.readouterr().out
     assert not run_marker.read_marker(root)
 
 
@@ -96,7 +97,7 @@ def test_each_setting_left_out_takes_its_recorded_default(root, capsys):
     assert runner.main(["--data-root", str(root), "--name", "dflt", "--n-folds", "5"]) == 0
     out = capsys.readouterr().out
     assert "seed 0 (default), held-out fraction 1 (default), pre-training selection fraction 0 (default)" in out
-    assert "outer folds  : 5 over the held-out participants, dealt (default)" in out
+    assert "outer folds    : 5 over the held-out participants, dealt (default)" in out
     assert "fit=2-4,select=1,evaluate=0 (the default mapping) (default)" in out
     frozen = split_files.read_frozen_split(root, "dflt")
     provenance = frozen.record["provenance"]
@@ -152,12 +153,21 @@ def test_add_subsets_dry_run_prints_the_mapping_and_counts_and_writes_nothing(ro
     assert {p.name: p.read_bytes() for p in (root / "splits").iterdir()} == before
 
 
+def test_add_subsets_reads_the_split_past_the_budget_only_with_force_full_read(root, capsys):
+    _drawn_three(root)
+    capsys.readouterr()
+    argv = ["--data-root", str(root), "--name", "mine_v1", "--add-subsets", "--byte-budget-gib", "0.000001"]
+    assert (root / "splits" / "mine_v1.parquet").stat().st_size > 0.000001 * 1024**3
+    assert runner.main(argv) == 1 and "byte budget" in capsys.readouterr().err
+    assert runner.main([*argv, "--force-full-read"]) == 0
+
+
 def test_add_subsets_freezes_them_from_the_folds_and_a_second_run_writes_nothing(root, capsys):
     drawn = _drawn_three(root)
     capsys.readouterr()
     argv = ["--data-root", str(root), "--name", "mine_v1", "--add-subsets", "fit=0,select=1,evaluate=2"]
     assert runner.main(argv) == 0
-    assert "record       : splits/mine_v1.frozen.json" in capsys.readouterr().out
+    assert "record         : splits/mine_v1.frozen.json" in capsys.readouterr().out
     frozen = split_files.read_frozen_split(root, "mine_v1")
     assert frozen.subsets_frozen and frozen.assignment_hash == drawn.assignment_hash
     assert frozen.fold_assignment_hash == drawn.fold_assignment_hash
@@ -349,7 +359,7 @@ def test_a_store_participant_missing_from_a_supplied_file_is_refused_or_put_outs
     assert runner.main(argv) == 1 and "1 participant(s) of the store are not in theirs.csv" in capsys.readouterr().err
     assert runner.main([*argv, "--outside-split"]) == 0
     out = capsys.readouterr().out
-    assert "1 not in the store" in out and "outside      : 1 store participant" in out
+    assert "1 not in the store" in out and "outside        : 1 store participant" in out
     frozen = split_files.read_frozen_split(root, "theirs")
     assert frozen.record["provenance"]["n_outside_split"] == 1 and frozen.record["provenance"]["n_not_in_store"] == 1
     assert frozen.frame.set_index("participant_id").loc["sub-001", "pretrain_set"] is pd.NA
@@ -419,7 +429,7 @@ def test_a_supplied_text_file_reads_only_n_a_and_empty_as_missing(root, tmp_path
     assert runner.main(["--data-root", str(root), "--name", "theirs", "--from-file", str(path)]) == 1
     err = capsys.readouterr().err
     assert "theirs.tsv" in err and "splits/theirs.parquet" not in err
-    assert "['NA', 'None']" in err and "2 row(s)" in err and participants_table.MISSING_RULE in err
+    assert "'NA', 'None'" in err and "2 row(s)" in err and participants_table.MISSING_RULE in err
     assert not (root / "splits" / "theirs.parquet").exists()
 
 
@@ -726,3 +736,108 @@ def test_a_category_fewer_than_k_keeps_its_facts_with_the_sets_it_misses(root, t
     assert category["missed_sets"] == [{0: "task_evaluate", 1: "task_select", 2: "task_fit"}[missed]]
     assert split_use.warning_words(category).startswith(
         f"Only 2 people have the category rare of mood, fewer than the 3 folds: fold {missed} has none, and so the ")
+
+
+# --- a supplied file without pretrain_set --------------------------------------------------------------
+
+
+def test_a_supplied_file_without_pretrain_set_holds_everyone_it_lists_out_of_pretraining(root, tmp_path, capsys):
+    """Said in the printout, frozen with the column written in full, and the same split as the file with it."""
+    path = tmp_path / "theirs.csv"
+    pd.DataFrame({"participant_id": IDS[1:], "task_fold": [i % 2 for i in range(11)]}).to_csv(
+        path, index=False, lineterminator="\n")
+    argv = ["--data-root", str(root), "--name", "theirs", "--from-file", str(path), "--outside-split"]
+    assert runner.main([*argv, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "pretrain_set   : not in theirs.csv, so everyone it lists is held out from pre-training" in out
+    assert "  pretrain_held_out: 11" in out and "  pretrain_fit     : 0" in out
+    assert runner.main(argv) == 0
+    frozen = split_files.read_frozen_split(root, "theirs")
+    by_id = frozen.frame.set_index("participant_id")["pretrain_set"]
+    assert by_id.loc["sub-001"] is pd.NA  # the store participant the file does not list: in no set (--outside-split)
+    assert by_id.drop("sub-001").tolist() == ["pretrain_held_out"] * 11
+    filled = tmp_path / "filled.csv"
+    pd.read_csv(path).assign(pretrain_set="pretrain_held_out").to_csv(filled, index=False, lineterminator="\n")
+    assert runner.main(["--data-root", str(root), "--name", "filled", "--from-file", str(filled),
+                        "--outside-split"]) == 0
+    other = split_files.read_frozen_split(root, "filled")
+    assert (other.assignment_hash, other.fold_assignment_hash) == (frozen.assignment_hash,
+                                                                   frozen.fold_assignment_hash)
+
+
+def test_a_supplied_file_without_participant_id_is_refused_by_name(root, tmp_path, capsys):
+    path = tmp_path / "theirs.csv"
+    pd.DataFrame({"person": IDS, "pretrain_set": ["pretrain_held_out"] * 12}).to_csv(path, index=False,
+                                                                                     lineterminator="\n")
+    assert runner.main(["--data-root", str(root), "--name", "theirs", "--from-file", str(path)]) == 1
+    assert "theirs.csv lacks the column(s) ['participant_id']" in capsys.readouterr().err
+
+
+def test_pretraining_refuses_a_split_supplied_without_pretrain_set_by_name(root, tmp_path, capsys):
+    pytest.importorskip("torch")
+    from riseup.run import pretrain
+
+    path = tmp_path / "theirs.csv"
+    pd.DataFrame({"participant_id": IDS}).to_csv(path, index=False, lineterminator="\n")
+    assert runner.main(["--data-root", str(root), "--name", "theirs", "--from-file", str(path)]) == 0
+    capsys.readouterr()
+    code = pretrain.main(["--data-root", str(root), "--model", "dummy", "--objective", "next_token",
+                          "--window-len", "2", "--max-gap-days", "7", "--day-start-hour", "0",
+                          "--split-strategy", "frozen", "--split-name", "theirs", "--device", "cpu", "--dry-run"])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "the split puts nobody in pretrain_fit" in err and "without a pretrain_set column" in err
+
+
+# --- a live run seen first, and the refusals in the command's own words ----------------------------------------------
+
+
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)])
+@pytest.mark.parametrize("way", ["draw", "supply", "add_subsets"])
+def test_a_live_run_is_seen_before_anything_is_read(root, tmp_path, capsys, monkeypatch, way, extra):
+    if way == "add_subsets":
+        _drawn_three(root)
+    argv = {"draw": _argv(root),
+            "supply": ["--data-root", str(root), "--name", "mine_v1", "--from-file", str(tmp_path / "not-there.tsv")],
+            "add_subsets": ["--data-root", str(root), "--name", "mine_v1", "--add-subsets"]}[way]
+    capsys.readouterr()
+    with monkeypatch.context() as patched:
+        patched.setattr(runner, "store_participants",
+                        lambda *a, **k: pytest.fail("the store was read beside a live run"))
+        patched.setattr(split_files, "read_frozen_split",
+                        lambda *a, **k: pytest.fail("the split was read beside a live run"))
+        with run_marker.hold(root, command="another run"):
+            assert runner.main([*argv, *extra]) == _entry.EXIT_RUN_IN_PROGRESS
+        out = capsys.readouterr()
+        assert "REFUSING TO START: Another run is writing this dataset" in out.err and out.out == ""
+        with run_marker.reading(root, command="a model run", reads=run_marker.parts(splits=["mine_v1"])):
+            assert runner.main([*argv, *extra]) == _entry.EXIT_RUN_IN_PROGRESS
+        assert "A model run is reading split 'mine_v1'" in capsys.readouterr().err
+
+
+def test_a_split_already_frozen_the_same_way_is_refused_too_beside_a_live_run(root, capsys):
+    assert runner.main(_argv(root)) == 0
+    with run_marker.hold(root, command="another run"):
+        assert runner.main(_argv(root)) == _entry.EXIT_RUN_IN_PROGRESS
+    with run_marker.reading(root, command="a model run", reads=run_marker.parts(splits=["another"])):
+        assert runner.main(_argv(root)) == 0
+
+
+def test_a_refused_redraw_names_the_commands_option(root, capsys):
+    assert runner.main(_argv(root)) == 0
+    other = [a if a != "7" else "8" for a in _argv(root)]
+    capsys.readouterr()
+    for extra in ((), ("--dry-run",)):
+        assert runner.main([*other, *extra]) == 1
+        err = capsys.readouterr().err
+        assert "or pass --overwrite to replace it" in err and "overwrite=True" not in err
+
+
+def test_a_coverage_read_over_the_byte_budget_is_refused_with_one_prefix(root, capsys, monkeypatch):
+    from riseup.preprocessing.io import budget, canonical
+
+    monkeypatch.setattr(canonical, "read_shard_index", lambda *a, **k: None)  # as a single-file store reads
+    assert runner.main([*_argv(root), "--byte-budget-gib", "1e-9"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: this run would read") and "REFUSED" not in err
+    assert issubclass(budget.OverBudget, ValueError)

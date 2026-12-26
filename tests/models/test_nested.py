@@ -83,8 +83,9 @@ def test_a_searched_rung_carries_its_checked_block():
                 "search": {"method": "bayes", "seed": 0, "n_trials": 2,
                            "parameters": {"lr": {"distribution": "log_uniform_values", "min": 1e-4, "max": 1e-2}}}}),
      "array rungs with a bayes search under nested_cv"),
-    # A schedule following the tuning score cannot be replayed by nested_cv's final round (which outer round's is
-    # not decided): refused at loading, fixed or drawn by a search, before any outer round runs.
+    # A schedule following the tuning score is not replayed by nested_cv's final round (the median of the outer
+    # rounds' rates is the rule, not built): refused at loading, fixed or drawn by a search, before any outer round
+    # runs.
     (_raw(rung={"model": "mlp", "params": {"max_epochs": 1, "scheduler": "plateau"}, "channels": ["steps"]}),
      "learning-rate schedule follows each epoch's tuning score"),
     (_raw(rung={"model": "mlp", "params": {"max_epochs": 1}, "channels": ["steps"],

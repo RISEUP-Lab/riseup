@@ -68,6 +68,7 @@ __all__ = [
     "ONE_VS_REST_SEPARATOR",
     "Metric",
     "MetricError",
+    "check_named_once",
     "family_of",
     "get_metric",
     "metric_names",
@@ -264,6 +265,27 @@ def metric_names(task_kind: str) -> list[str]:
     names = sorted(name for name, kind in _REGISTRY if kind == task_kind)
     if task_kind == schema.MULTICLASS:
         names += sorted(f"{name}{ONE_VS_REST_SEPARATOR}<class>" for name in _ONE_VS_REST)
+    return names
+
+
+def check_named_once(metrics: t.Sequence[str]) -> list[str]:
+    """Refuse metrics naming one twice; return them as a list.
+
+    The one rule every reader of a list of metrics keeps: the experiment's
+    (``analysis.experiment.check_metrics``), a clustering's
+    (``analysis.clustering.evaluate``) and a selection score's
+    (``analysis.selection.scores``). A metric named twice is either computed
+    once and recorded as if asked once, or twice over the same rows: either
+    way the list asked for is not the one reported.
+
+    Raises
+    ------
+    SchemaError
+        A metric is named twice, the list given in the message.
+    """
+    names = list(metrics)
+    if len(set(names)) != len(names):
+        raise schema.SchemaError(f"a metric is named twice in {names}")
     return names
 
 

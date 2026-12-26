@@ -7,7 +7,7 @@ warning; the two feature stores are swept; label files and two splits are made; 
 regression and clustering; and three experiments, composed by the functions the Study design and Models tabs call,
 find what was planted, each model above its floor by a stated margin and each floor at chance (the specification's
 expectations for the default seed). Measured at this commit: ``logreg`` AUROC 0.747 against ``dummy_prior``'s
-0.500; ``ridge`` R² 0.328 against ``dummy_mean``'s -0.004; ``kmeans`` ARI against the subtype 0.687 against
+0.500; ``ridge`` R² 0.329 against ``dummy_mean``'s -0.004; ``kmeans`` ARI against the subtype 0.687 against
 ``dummy_cluster``'s 0.016.
 """
 
@@ -32,6 +32,13 @@ def test_check_tables_passes_with_no_warning(default_root):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "passes" in result.stdout
     assert not re.search(r"\[(fail|warn)", result.stdout, flags=re.IGNORECASE), result.stdout
+
+
+def test_the_users_files_go_to_a_copy_and_the_written_root_keeps_only_the_writers(default_root, prepared_root):
+    """So a test reading the written root sees what the demo writer wrote, whichever test ran first."""
+    made = {"features", "labels", "splits"}
+    assert prepared_root != default_root and made <= {p.name for p in prepared_root.iterdir()}
+    assert not made & {p.name for p in default_root.iterdir()}
 
 
 def test_the_feature_stores_label_files_and_splits_are_made(prepared_root):

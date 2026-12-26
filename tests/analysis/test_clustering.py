@@ -262,6 +262,38 @@ def test_a_representative_sample_holding_one_class_counts_the_metric_undefined()
         [1, 1, 1, 0, 0, 0, 0, 0], [1, 1, 1, 1, 0, 0, 0, 0]))
 
 
+def test_a_label_free_criterion_undefined_in_a_fold_is_counted_as_a_labelled_metric_is():
+    """A model-reported criterion undefined on a fold's keys (``None``: one cluster among them) is counted in
+    ``<metric>:n_folds_undefined`` over the people of every fold, and its values are then not reported, as a
+    labelled metric's are; a rung that reports no such criterion (the floor's empty mapping) gets no row."""
+    ids = [f"p{i}" for i in range(8)]
+    target = {p: ("case" if i < 4 else "control") for i, p in enumerate(ids)}
+    assignment = {p: i % 2 for i, p in enumerate(ids)}
+    everyone = {p: True for p in ids}
+    rows = []
+    for rung in ("km", "floor"):
+        for fold, people in ((0, ids[:2] + ids[4:6]), (1, ids[2:4] + ids[6:])):
+            keep = {p: assignment[p] for p in people}
+            rows.append(_scored(keep, target, everyone, rung=rung).assign(fold=fold))
+    rows = pd.concat(rows, ignore_index=True).astype(schema.scored_row_dtypes("classes"))
+
+    def read(km):
+        results, _ = clustering.evaluate(
+            rows, target_kind="classes", level="participant", representative="all", positive_class="case",
+            metrics=["ami", "silhouette"], bootstrap_n=0, seed=0, alpha=0.05, aggregation="key_value",
+            analysis_id=None, task_set="task_evaluate", marks=None,
+            reported={("km", 0): km[0], ("km", 1): km[1], ("floor", 0): {}, ("floor", 1): {}})
+        return results.loc[results["metric"].str.startswith("silhouette")].set_index(["rung", "metric", "fold"])
+
+    defined = read(({"silhouette": 0.4}, {"silhouette": 0.2}))
+    assert defined.loc[("km", "silhouette", "all"), "value"] == pytest.approx(0.3)
+    assert set(defined.index.get_level_values("rung")) == {"km"}
+    found = read(({"silhouette": 0.4}, {"silhouette": None}))
+    assert list(found.index) == [("km", "silhouette:n_folds_undefined", "all")]
+    row = found.iloc[0]
+    assert row["value"] == 1 and int(row["n_participants"]) == 4 + 4
+
+
 def test_a_clustering_control_is_read_where_ami_is_and_not_read_where_it_is_undefined():
     from riseup.experiments import pipeline
 
@@ -285,3 +317,16 @@ def test_a_clustering_control_is_read_where_ami_is_and_not_read_where_it_is_unde
     with pytest.raises(ValueError, match="have no 'ami'"):
         pipeline.read_controls(defined.assign(stratum="all").iloc[:2], {"c": {"rungs": draws, "originals": []}},
                                metric="ami", chance=0.0)
+
+
+def test_a_metric_named_twice_is_refused_never_collapsed():
+    """``metrics.report`` naming one metric twice is refused, as every evaluator refuses it
+    (``analysis.metrics.registry.check_named_once``), never read once without a word."""
+    ids = [f"p{i}" for i in range(8)]
+    rows = _scored({p: i % 2 for i, p in enumerate(ids)},
+                   {p: ("case" if i < 4 else "control") for i, p in enumerate(ids)}, {p: True for p in ids})
+    with pytest.raises(schema.SchemaError, match=r"a metric is named twice in \['ami', 'ari', 'ami'\]"):
+        clustering.evaluate(
+            rows, target_kind="classes", level="participant", representative="all", positive_class="case",
+            metrics=["ami", "ari", "ami"], bootstrap_n=0, seed=0, alpha=0.05, aggregation="key_value",
+            analysis_id=None, task_set="task_evaluate", marks=None)

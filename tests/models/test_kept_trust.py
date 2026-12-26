@@ -10,7 +10,10 @@ them only the names listed there, each with its reason. What it pins:
   holds (a nearest-neighbours index and its metric, an MLP's solver, a calibration method,
   a Gaussian process's multi-class rule), with two classes and with three;
 - the ``*CV`` estimators a generic rung refuses (they choose a setting by cross-validation inside
-  their own fit) are left out, and each is refused, so a newer scikit-learn's is too;
+  their own fit) are left out, and each is refused, so a newer scikit-learn's is too; so are the
+  estimators choosing on their own fit data by a criterion (``tabular.models.CHOICES_ON_FIT_DATA``),
+  each refused with its defaults, the one with an off switch kept with it, and every one of them
+  kept before the list loads as it was kept;
 - the same for the regressors: the registry's table
   regressors, and every scikit-learn regressor the generic ``sklearn_regressor`` rung builds
   (``all_estimators(type_filter="regressor")``), with the arguments that change what it holds
@@ -50,12 +53,20 @@ def _chooses_by_cv(name: str) -> bool:
     return name.endswith("CV") and name not in table_models.FOLDS_THAT_FIT
 
 
+def _chooses_in_sample(name: str) -> bool:
+    """An estimator a generic rung refuses with its defaults, since it chooses on its own fit data by a criterion
+    (``tabular.models.CHOICES_ON_FIT_DATA``; not one that chooses only when given an argument)."""
+    from riseup.models.tabular import models as table_models
+
+    return name in table_models.CHOICES_ON_FIT_DATA and table_models.CHOICES_ON_FIT_DATA[name][3] is None
+
+
 def _generic_rung_defaults() -> list[tuple[str, dict]]:
     from sklearn.utils import all_estimators
 
     out = []
     for name, cls in all_estimators(type_filter="classifier"):
-        if name in _NEEDS_AN_ESTIMATOR or _chooses_by_cv(name):
+        if name in _NEEDS_AN_ESTIMATOR or _chooses_by_cv(name) or _chooses_in_sample(name):
             continue
         out.append((f"sklearn.{cls.__module__.split('.')[1]}.{name}", {}))
     return out
@@ -103,7 +114,7 @@ def _generic_regressor_defaults() -> list[tuple[str, dict]]:
 
     skipped = _REGRESSOR_NEEDS_AN_ESTIMATOR | _SEVERAL_TARGETS | _ONE_COMPONENT
     return [(_sklearn_path(cls), {}) for name, cls in all_estimators(type_filter="regressor")
-            if name not in skipped and not _chooses_by_cv(name)]
+            if name not in skipped and not _chooses_by_cv(name) and not _chooses_in_sample(name)]
 
 
 #: Constructor arguments that change which types a fitted regressor holds.
@@ -121,6 +132,7 @@ _REGRESSOR_VARIANTS: list[tuple[str, dict]] = [
     ("sklearn.cross_decomposition.PLSCanonical", {"n_components": 1}),
     *[("sklearn.ensemble.HistGradientBoostingRegressor", {"loss": loss})
       for loss in ("absolute_error", "gamma", "poisson")],
+    ("sklearn.gaussian_process.GaussianProcessRegressor", {"optimizer": None}),
 ]
 
 _REGISTRY_REGRESSORS: list[tuple[str, dict]] = [
@@ -145,9 +157,11 @@ def _fitted(key: str, params: dict, n_classes: int):
     X, y = _data(n_classes)
     model = registry.MODELS.build(key, **params)
     kwargs = {"X_tune": X, "y_tune": y} if model.uses_tuning_fold else {}
+    # Three rows per invented person, as a fit's rows carry theirs (CalibratedClassifierCV's folds are grouped by it).
+    groups = np.repeat(np.arange(len(y) // 3 + 1), 3)[:len(y)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # convergence and the like, on 150 invented rows
-        model.fit(X, y, None, n_classes=n_classes, seed=0, **kwargs)
+        model.fit(X, y, None, n_classes=n_classes, seed=0, groups=groups, **kwargs)
     return model, X
 
 
@@ -227,12 +241,17 @@ def test_the_regressors_left_out_are_named_and_every_other_one_is_kept():
     scikit-learn adds is a case, never silently skipped."""
     from sklearn.utils import all_estimators
 
+    from riseup.models.tabular import models as table_models
+
     names = {name for name, _ in all_estimators(type_filter="regressor")}
     left_out = _REGRESSOR_NEEDS_AN_ESTIMATOR | _SEVERAL_TARGETS | _ONE_COMPONENT
     assert left_out | _ONE_COLUMN <= names
     kept = {p["estimator"].rsplit(".", 1)[-1] for k, p in _REGRESSOR_CASES if k == "sklearn_regressor"}
     refused = {name for name in names if _chooses_by_cv(name)} - _SEVERAL_TARGETS
-    assert names == kept | refused | (_REGRESSOR_NEEDS_AN_ESTIMATOR | _SEVERAL_TARGETS)
+    listed = {name for name in names if _chooses_in_sample(name)}
+    switchable = {name for name in listed if table_models.CHOICES_ON_FIT_DATA[name][1] is not None}
+    assert switchable <= kept and not (listed - switchable) & kept  # kept only with their choice off
+    assert names == kept | refused | (listed - switchable) | (_REGRESSOR_NEEDS_AN_ESTIMATOR | _SEVERAL_TARGETS)
 
 
 def _cv_estimators() -> list[tuple[str, str]]:
@@ -241,6 +260,57 @@ def _cv_estimators() -> list[tuple[str, str]]:
     left_out = _NEEDS_AN_ESTIMATOR | _REGRESSOR_NEEDS_AN_ESTIMATOR | _SEVERAL_TARGETS
     return [(kind, _sklearn_path(cls)) for kind in ("classifier", "regressor")
             for name, cls in all_estimators(type_filter=kind) if _chooses_by_cv(name) and name not in left_out]
+
+
+def _in_sample_estimators() -> list[tuple[str, str]]:
+    from sklearn.utils import all_estimators
+
+    return [(kind, _sklearn_path(cls)) for kind in ("classifier", "regressor")
+            for name, cls in all_estimators(type_filter=kind) if _chooses_in_sample(name)]
+
+
+@pytest.mark.parametrize(("kind", "estimator"), _in_sample_estimators(), ids=lambda v: v.rsplit(".", 1)[-1])
+def test_every_estimator_choosing_on_its_own_fit_data_is_refused_with_its_defaults(kind, estimator):
+    from riseup.models.tabular import models as table_models
+
+    build = table_models.sklearn_estimator if kind == "classifier" else table_models.sklearn_regressor_estimator
+    with pytest.raises(ValueError, match="chooses .* and only task_select chooses"):
+        build(estimator=estimator)
+
+
+@pytest.mark.parametrize("estimator", ["sklearn.linear_model.LassoLarsIC", "sklearn.linear_model.BayesianRidge",
+                                       "sklearn.linear_model.ARDRegression",
+                                       "sklearn.gaussian_process.GaussianProcessRegressor"],
+                         ids=lambda v: v.rsplit(".", 1)[-1])
+def test_a_model_kept_before_its_class_was_refused_still_loads_and_predicts_the_same(tmp_path, monkeypatch,
+                                                                                       estimator):
+    """A kept model is loaded as it was kept: its builder is rebuilt on load, past a refusal listed after it was kept,
+    so the list strands no model already kept."""
+    from riseup.models.tabular import models as table_models
+
+    with monkeypatch.context() as before:
+        before.setattr(table_models, "CHOICES_ON_FIT_DATA", {})
+        model, X = _fitted_regressor("sklearn_regressor", {"estimator": estimator})
+        assert artifacts.save_model(tmp_path / "model", model, key="sklearn_regressor") == "skops"
+    with pytest.raises(ValueError, match="only task_select chooses"):
+        table_models.sklearn_regressor_estimator(estimator=estimator)
+    loaded = artifacts.load_model(tmp_path / "model")
+    np.testing.assert_allclose(loaded.predict(X), model.predict(X), rtol=0, atol=1e-12)
+    with pytest.raises(ValueError, match="only task_select chooses"):  # the load lifted nothing for a new build
+        table_models.sklearn_regressor_estimator(estimator=estimator)
+
+
+def test_every_estimator_on_the_in_sample_list_is_one_scikit_learn_has():
+    """A name on ``CHOICES_ON_FIT_DATA`` that scikit-learn no longer has would refuse nothing: each is a classifier
+    or a regressor of the scikit-learn installed."""
+    from sklearn.utils import all_estimators
+
+    from riseup.models.tabular import models as table_models
+
+    names = {name for kind in ("classifier", "regressor") for name, _ in all_estimators(type_filter=kind)}
+    assert set(table_models.CHOICES_ON_FIT_DATA) <= names
+    with_defaults = [n for n, entry in table_models.CHOICES_ON_FIT_DATA.items() if entry[3] is None]
+    assert len(_in_sample_estimators()) == len(with_defaults)
 
 
 @pytest.mark.parametrize(("kind", "estimator"), _cv_estimators(), ids=lambda v: v.rsplit(".", 1)[-1])

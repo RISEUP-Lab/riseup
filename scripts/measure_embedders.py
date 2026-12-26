@@ -27,15 +27,18 @@ from riseup.models import openmp
 
 openmp.load_torch_first()
 
-from riseup.models.foundation import cache, catalogue, weights  # noqa: E402
+from riseup.models.foundation import base, cache, catalogue, weights  # noqa: E402
 
 #: Settings per embedder for the measurement.
 PARAMS = {
     "chronos2": {"pooling": "reg"},
+    "chronos3_small": {"pooling": "reg"},
+    "chronos3_tiny": {"pooling": "reg"},
     "moment_small": {"pooling": "mean"},
     "moment_base": {"pooling": "mean"},
     "moment_large": {"pooling": "mean"},
     "mantis_v2": {"pooling": "cls", "gap_fill": "linear"},
+    "timesfm_2p5": {"pooling": "last", "gap_fill": "linear"},
 }
 
 
@@ -70,18 +73,18 @@ def main(argv: list[str] | None = None) -> int:
     torch.set_num_threads(args.threads)
     values, mask = synthetic_windows(args.windows)
     print(f"{args.windows} windows of 7 x 24 x 2, batch {args.batch_size}, {args.threads} CPU threads")
-    print(f"{'embedder':<14}{'device':<8}{'d':>6}{'ms/window':>11}{'h per cohort':>14}{'table':>12}")
+    print(f"{'embedder':<16}{'device':<8}{'d':>6}{'ms/window':>11}{'h per cohort':>14}{'table':>12}")
     for key in args.embedders:
         if not weights.weights_available(key):
-            print(f"{key:<14}-- checkpoint not in the local cache; skipped")
+            print(f"{key:<16}-- checkpoint not in the local cache; skipped")
             continue
         for device in args.devices:
             embedder = catalogue.EMBEDDERS.build(key, n_channels=2, epochs_per_day=24, window_len=7,
                                                  **PARAMS[key])
             try:
                 embedder.load(device=device)
-            except RuntimeError as exc:
-                print(f"{key:<14}{device:<8}-- {exc}")
+            except (RuntimeError, base.EmbedderError) as exc:  # no such device; a model refusing one (MPS_PROBLEM)
+                print(f"{key:<16}{device:<8}-- {exc}")
                 continue
             embedder.embed(values[: args.batch_size], mask[: args.batch_size],
                            batch_size=args.batch_size, device=device)  # warm-up
@@ -90,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             per_window = (time.perf_counter() - started) / args.windows
             hours = per_window * args.n_windows / 3600
             size = cache.price(args.n_windows, embedder.d) / 1024**3
-            print(f"{key:<14}{device:<8}{embedder.d:>6}{per_window * 1e3:>11.2f}{hours:>14.2f}"
+            print(f"{key:<16}{device:<8}{embedder.d:>6}{per_window * 1e3:>11.2f}{hours:>14.2f}"
                   f"{size:>9.2f} GiB")
     return 0
 

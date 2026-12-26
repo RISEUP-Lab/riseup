@@ -35,10 +35,37 @@ draw. Where every stratum the statistic reads holds one cluster, every draw is
 the sample itself, and its percentile interval would have width zero, which
 reads as certainty. :func:`can_vary` says whether a draw can differ, and every
 interval drawn from these weights has NaN bounds where it cannot; the estimate
-is reported as it is (``docs/analysis/developer-guide/architecture.md`` §4.1).
+is reported as it is (``docs/developer/analysis/developer-guide/architecture.md`` §4.1).
 The draws themselves are left alone: constant draws are legitimate where a draw
 can vary (an AUROC of 1.0 on a large, perfectly separated fold), and NaN draws
 would be counted as undefined.
+
+**The mean over rounds.** A statistic read in several rounds, each on its own
+people (the outer folds of a cross-validation), is reported as the mean of the
+rounds' estimates, never as one estimate on the pooled rows, since each round's
+model is calibrated on its own. Its interval is :func:`mean_of_rounds`': the
+percentile interval of the per-draw means over rounds. The one definition,
+read by the experiments' tables and by a pooled explanation.
+
+That **people interval** holds each round's model fixed and treats the rounds
+as independent. In cross-validation they are not: each part is scored by one
+round and trains every other round's model, so the rounds' values move
+together, and the people interval is narrower than the spread of the procedure
+that made them. :func:`corrected_t_interval` is a second reading beside it, not
+a replacement: Nadeau and Bengio's corrected resampled t interval on the
+rounds' values, which estimates the uncertainty of the procedure's expected
+score, the variation across training runs included. It is wider, and noisy with
+K - 1 degrees of freedom. It is a function of the per-round values every record
+already holds, so it is computed whenever it is read and stored nowhere.
+
+**No corrected interval where the rounds agree exactly.** Where every round's value
+is one value (``models.schema.scores_tie`` between the smallest and the largest:
+equal, or one score stored as two floats), the rounds' sample variance is zero and
+the t interval has no spread to estimate: its bounds are NaN, as the people
+interval's are where no draw can differ (above), and for the same reason, since an
+interval of width zero reads as certainty. It is the t distribution's own limit:
+``scipy.stats.t`` takes a positive scale only, and gives NaN at a scale of 0. The
+trivial baseline's AUROC of 0.5 in every round is the common case.
 """
 
 from __future__ import annotations
@@ -48,11 +75,15 @@ import zlib
 
 import numpy as np
 
+from riseup.models import schema
+
 __all__ = [
     "can_vary",
     "cluster_strata",
     "cluster_weights",
+    "corrected_t_interval",
     "draw_seed",
+    "mean_of_rounds",
     "percentile_interval",
     "stratified_cluster_weights",
 ]
@@ -219,3 +250,87 @@ def percentile_interval(draws: np.ndarray, alpha: float) -> tuple[float, float]:
         return float("nan"), float("nan")
     low, high = np.quantile(finite, [alpha / 2.0, 1.0 - alpha / 2.0])
     return float(low), float(high)
+
+
+def mean_of_rounds(estimates: t.Sequence[float], draws: t.Sequence[np.ndarray], varies: t.Sequence[bool],
+                   alpha: float) -> tuple[float, float, float]:
+    """The mean over rounds of a statistic, and its people-resampling interval (module docstring).
+
+    Parameters
+    ----------
+    estimates : sequence of float
+        Each round's estimate.
+    draws : sequence of ndarray
+        Each round's bootstrap draws of the statistic, one 1-d array per round, all of one length (draw *b* of
+        every round is the same resampling step); length 0 where no draw was made.
+    varies : sequence of bool
+        Whether each round's draws can differ from its sample (:func:`can_vary`).
+    alpha : float
+        The interval's level: ``1 - alpha`` is covered.
+
+    Returns
+    -------
+    tuple of float
+        ``(estimate, low, high)``: the mean of the estimates; the percentile interval of the draws' means over
+        rounds, a draw where any round's value is not finite left out (:func:`percentile_interval`). The bounds
+        are NaN where no round can vary or no draw was made.
+    """
+    nan = float("nan")
+    estimate = float(np.array(list(estimates), dtype="float64").mean())
+    arrays = [np.asarray(d, dtype="float64") for d in draws]
+    if not arrays or not any(bool(v) for v in varies) or any(a.size == 0 for a in arrays):
+        return estimate, nan, nan
+    low, high = percentile_interval(np.mean(np.vstack(arrays), axis=0), alpha)
+    return estimate, low, high
+
+
+def corrected_t_interval(values: t.Sequence[float], alpha: float) -> tuple[float, float]:
+    """Nadeau and Bengio's corrected resampled t interval for the mean of K cross-validation rounds' values: a
+    standard correction for the overlap between the rounds' training sets (Bouckaert and Frank's K-fold form), not an
+    exact interval.
+
+    The interval is ``x̄ ± t(1 - alpha/2, K - 1) · sqrt((1/K + 1/(K - 1)) · s²)``, where ``x̄`` is the rounds' mean
+    and ``s²`` their sample variance (``ddof=1``). Nadeau and Bengio's correction adds ``n_test/n_train`` to the
+    ``1/K`` of the plain t interval, for the correlation between rounds whose training sets overlap; in K-fold
+    cross-validation every round tests on one part and trains on the other ``K - 1``, so ``n_test/n_train`` is
+    ``1/(K - 1)`` (Bouckaert and Frank's K-fold form). The quantile is ``scipy.stats.t``'s.
+
+    It estimates the uncertainty of the **procedure's** expected score: what the same fitting and choosing would
+    give on new data of this size, the variation across training runs included. The people interval
+    (:func:`mean_of_rounds`) holds each round's model fixed and leaves that variation out, so this interval is
+    usually wider; but it rests on K values (K - 1 degrees of freedom), so it is itself noisy, and where the rounds
+    happen to agree it can come out narrower than the people interval. It is a symmetric t interval, not
+    range-respecting: for a bounded metric a bound can pass the metric's range (an AUROC's high bound above 1), and
+    it is not clipped. It is a second reading beside the people interval, not a replacement for it.
+
+    Parameters
+    ----------
+    values : sequence of float
+        One value per round: each round's metric, or each round's importance.
+    alpha : float
+        The interval's level: ``1 - alpha`` is covered.
+
+    Returns
+    -------
+    tuple of float
+        ``(low, high)``; ``(nan, nan)`` where there are fewer than two values, any value is not finite, or every
+        value is one value (``models.schema.scores_tie`` between the smallest and the largest), whose sample variance
+        is zero (module docstring: an interval of width zero reads as certainty).
+
+    References
+    ----------
+    Nadeau, C. and Bengio, Y. (2003). Inference for the generalization error. *Machine Learning*, 52, 239-281.
+
+    Bouckaert, R. R. and Frank, E. (2004). Evaluating the replicability of significance tests for comparing
+    learning algorithms. *Advances in Knowledge Discovery and Data Mining (PAKDD 2004)*, 3-12.
+    """
+    from scipy import stats
+
+    nan = float("nan")
+    x = np.asarray(list(values), dtype="float64")
+    k = x.size
+    if k < 2 or not np.isfinite(x).all() or bool(schema.scores_tie(float(x.min()), float(x.max()))):
+        return nan, nan
+    centre = float(x.mean())
+    half = float(stats.t.ppf(1.0 - alpha / 2.0, k - 1) * np.sqrt((1.0 / k + 1.0 / (k - 1)) * x.var(ddof=1)))
+    return centre - half, centre + half

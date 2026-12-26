@@ -2,9 +2,11 @@
 
 Mantis is a small (4.2 M parameter) transformer pre-trained, contrastively, to
 give time series vectors that a classifier can separate -- the use a probe
-makes of it. It reads **one channel at a time**, a series of exactly **512**
-values cut into 32 tokens, and **takes no mask**: every value it sees is
-treated as real.
+makes of it. It reads **one channel at a time**, cut into 32 tokens, and
+**takes no mask**: every value it sees is treated as real. The library takes a
+series of any length that is a multiple of 32 (the mantis-tsfm 1.1.0 README);
+the model was pre-trained on series of **512** values, and RISE UP resamples
+every window to 512, as that README advises (below).
 
 How a window is fed (``base.py`` for the shared part)
 -----------------------------------------------------
@@ -125,6 +127,8 @@ class MantisV2Embedder(base.Embedder):
     CHANNELS_TOGETHER = False
     #: The model takes no mask: gaps are filled first (``gap_fill``, module docstring).
     TAKES_MASK = False
+    #: :func:`fill_linear` holds the first observed value flat back to the window's start and the last to its end.
+    GAP_EDGES = "held"
     #: Not only rescaled: its convolution branches read each series standardised by its own mean and spread
     #: (mantis-tsfm 1.1.0, ``mantis/architecture/version2.py:53-55``, ``ts_scaler``), but every patch's raw mean and
     #: raw spread are tokens too, through a multi-scale encoder (``version2.py:59-67``), so the level and units a

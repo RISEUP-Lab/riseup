@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import types
 
+import pandas as pd
 import pytest
 
 from riseup.analysis import leaderboard
@@ -25,7 +26,9 @@ SCORES = {"median0": 0.3, "median1": 0.5, "median2": 0.4, "population": 0.6}
 
 def _plan(raw: dict):
     spec = ex.load_experiment(raw)
-    return types.SimpleNamespace(spec=spec, novelty=types.SimpleNamespace(selection_label="task_fit+task_select"))
+    counts = pd.DataFrame({"task_set": ["task_fit", "task_select"], "n_people": [3, 2]})
+    return types.SimpleNamespace(spec=spec, novelty=types.SimpleNamespace(
+        selection_label="task_fit+task_select", selection_subsets=("task_fit", "task_select"), counts=counts))
 
 
 def _raw(**changes) -> dict:
@@ -61,10 +64,14 @@ def test_each_detector_chooses_among_its_own_rungs_and_the_overall_choice_stays_
     # The overall choice: every competing rung, by the same rule as pipeline.overall_choice's (one definition).
     overall = novelty.overall_choice(plan, None, scores=_scores())
     assert overall["chosen"] == "population" and overall["among"] == list(SCORES)
-    assert overall == leaderboard.overall_choice(
-        _scores(), rungs=pipeline.choice_rungs(plan.spec), target={"name": "improvement_over_chance",
-                                                                   "level": "episode", "greater_is_better": True},
+    rungs = pipeline.choice_rungs(plan.spec)
+    made = leaderboard.overall_choice(
+        _scores(), rungs=rungs, target={"name": "improvement_over_chance", "level": "episode",
+                                        "greater_is_better": True},
         protocol="single_split", seed=0, draw=search.choose, selection_data="task_fit+task_select")
+    # The choice as the one rule makes it, each number then under its own name (the trial's score kept beside).
+    assert {k: overall[k] for k in ("chosen", "among", "tied")} == {k: made[k] for k in ("chosen", "among", "tied")}
+    assert overall == novelty.name_scores(made, _scores(), rungs) and overall["trial_score"] == made["trial_score"]
 
 
 def test_leaderboard_b_marks_each_rungs_place_in_its_detectors_choice():

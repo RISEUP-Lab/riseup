@@ -52,26 +52,74 @@ def test_every_cell_holds_a_quarter():
     assert set(people["group"]) == set(cohort.GROUPS) and set(people[cohort.SUBTYPE_COLUMN]) == set(cohort.SUBTYPES)
 
 
+def _before_the_age_slope(cell: pd.DataFrame) -> np.ndarray:
+    """A cell's ``steps_base`` with the age slope undone, sorted."""
+    slope = 1.0 - cohort.STEPS_AGE_SLOPE * np.maximum(0.0, (cell["age"].to_numpy() - 40) / 10.0)
+    return np.sort(cell["steps_base"].to_numpy() / slope)
+
+
 def test_traits_take_the_same_values_in_every_cell():
-    """Stratified: a realised group difference in a latent baseline is exactly zero."""
+    """Stratified: a realised group difference in a latent baseline is exactly zero, and in ``steps_base`` before
+    its age slope."""
     people = _people(40)
     cells = dict(tuple(people.groupby(["group", cohort.SUBTYPE_COLUMN])))
     reference = next(iter(cells.values()))
-    for name in [*cohort.TRAITS, "age"]:
+    for name in cohort.TRAITS:
         if name == "steps_base":
             continue
         for cell in cells.values():
             assert np.array_equal(np.sort(cell[name].to_numpy()), np.sort(reference[name].to_numpy())), name
-    for subtype in cohort.SUBTYPES:  # steps_base: the same within a subtype, whatever the group
-        control = np.sort(cells[("control", subtype)]["steps_base"].to_numpy())
-        case = np.sort(cells[("case", subtype)]["steps_base"].to_numpy())
-        assert np.array_equal(control, case)
+    for subtype in cohort.SUBTYPES:  # steps_base: the same within a subtype, whatever the group, before the slope
+        control = _before_the_age_slope(cells[("control", subtype)])
+        case = _before_the_age_slope(cells[("case", subtype)])
+        np.testing.assert_allclose(control, case, rtol=1e-5)
     for group in cohort.GROUPS:  # the subtype is a fixed ratio between the two levels
-        low = np.sort(cells[(group, cohort.SUBTYPES[0])]["steps_base"].to_numpy())
-        high = np.sort(cells[(group, cohort.SUBTYPES[1])]["steps_base"].to_numpy())
+        low = _before_the_age_slope(cells[(group, cohort.SUBTYPES[0])])
+        high = _before_the_age_slope(cells[(group, cohort.SUBTYPES[1])])
         shifts = [cohort.SUBTYPE_SHIFTS[level]["steps_base"] for level in cohort.SUBTYPES]
         shift = shifts[1] - shifts[0]
         np.testing.assert_allclose(high / low, np.exp(shift), rtol=1e-5)
+
+
+@pytest.mark.parametrize("n", [4, 8, 20, 52])
+def test_every_person_has_an_age_of_their_own_while_the_cohort_allows(n):
+    people = _people(n)
+    assert people["age"].is_unique
+    assert sorted(people["age"]) == sorted(cohort.ages(n))
+
+
+@pytest.mark.parametrize("n", [56, 80, 120])
+def test_a_larger_cohort_takes_every_whole_age(n):
+    ages = _people(n)["age"]
+    assert set(ages) == set(range(cohort.AGE_MIN, cohort.AGE_MIN + cohort.AGE_SPAN + 1))
+
+
+@pytest.mark.parametrize("n", [4, 8, 12, 20, 60, 80, 120])
+def test_ages_are_dealt_one_to_each_cell_from_each_block_of_four(n):
+    """Each block of four consecutive ages gives one to each cell, the controls its outer two and the cases its inner
+    two, so the groups' mean ages are exactly equal."""
+    people = _people(n)
+    blocks = cohort.ages(n).reshape(n // 4, 4)
+    cells = [(group, subtype) for group in cohort.GROUPS for subtype in cohort.SUBTYPES]
+    for c, (group, subtype) in enumerate(cells):
+        mine = people.loc[(people["group"] == group) & (people[cohort.SUBTYPE_COLUMN] == subtype), "age"]
+        dealt = [blocks[k, cohort.AGE_DEAL[k % 2][c]] for k in range(n // 4)]
+        assert sorted(mine) == sorted(dealt), (group, subtype)
+    for deal in cohort.AGE_DEAL:
+        assert sorted(deal[:2]) == [0, 3] and sorted(deal[2:]) == [1, 2]  # controls outer, cases inner
+    mean_age = people.groupby("group")["age"].mean()
+    assert mean_age["control"] == mean_age["case"]
+
+
+@pytest.mark.parametrize("n, bound", [(4, 0.078), (8, 0.024), (20, 0.0035), (60, 0.0015), (80, 0.0005),
+                                      (120, 0.0005)])
+def test_the_groups_steps_base_differs_only_by_the_age_slope(n, bound):
+    """Within a subtype, the groups' mean ``steps_base`` differs through the age slope alone, by no more than the
+    module docstring says (seed 0)."""
+    people = _people(n)
+    for subtype in cohort.SUBTYPES:
+        mine = people[people[cohort.SUBTYPE_COLUMN] == subtype].groupby("group")["steps_base"].mean()
+        assert abs(mine["case"] / mine["control"] - 1) <= bound, subtype
 
 
 def test_the_subtype_shifts_steps_alone():

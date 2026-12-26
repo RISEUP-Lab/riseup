@@ -4,7 +4,8 @@
   (``models.io.runs``), the kept model's ``model/``, ``kept.json`` and pointer (``models.kept``), the spec folder
   (``experiments.specs``), an application's and an explanation's folders; each one named exists.
 - The files holding rows about individual people are those whose contract has ``participant_id``: the trainings'
-  predictions, an application's scored rows, an explanation's attributions; the record only where it lists the
+  predictions, an application's scored rows, an explanation's attributions and effects (its ICE lines are one
+  unit's each), never its importance; the record only where it lists the
   people holding more than one label. The record's score tables hold none.
 - The trainings counted are what planning counts (``plan_summary``'s ``n_fits``), under hold-out with a grid search,
   nested cross-validation with an inner hold-out and with a permutation control's draws, and with inner
@@ -13,6 +14,7 @@
 - Each model's tables are found in its trainings' folders: a final training's pooled selection scores, no
   predictions of its own.
 - An application or explanation whose record names no kept model matches none of the experiment's.
+- An unfinished explanation's pieces each list their attributions among the files about people.
 - The kept model's training is said by its role, with the people it was trained on: under nested
   cross-validation the final training, on everyone in the folds.
 - A bucket root's paths are its own (gs://), built with no I/O by :func:`places.launch_places`.
@@ -164,6 +166,7 @@ def test_rows_about_individual_people_are_the_files_whose_contract_has_participa
         runs.SELECT_PREDICTIONS_NAME: True, runs.PREDICTIONS_NAME: True}
     assert not any(f.per_person for f in found.record_files)  # nobody holds two labels here: the record lists nobody
     assert places.per_person(schema.SCORED_ROW_COLUMNS) and places.per_person(explain_tables.ATTRIBUTION_COLUMNS)
+    assert places.per_person(explain_tables.EFFECT_COLUMNS)
     for columns in (schema.EXPERIMENT_RESULT_COLUMNS, schema.PAIRED_COLUMNS, schema.BALANCE_COLUMNS,
                     schema.EXPERIMENT_TRIALS_COLUMNS, explain_tables.IMPORTANCE_COLUMNS):
         assert not places.per_person(columns)
@@ -241,3 +244,54 @@ def test_a_bucket_roots_places_are_its_own_paths_read_through_its_filesystem(mad
         k.n_people for k in local.kept]
     assert files_view.results_table(found)["folder or file"].tolist() == files_view.results_table(local)[
         "folder or file"].tolist()
+
+
+def test_an_explanations_files_are_its_three_tables_and_two_of_them_are_about_people(made):
+    """An explanation of a kept model lists its attributions and effects (rows about one unit each) and its
+    importance (rows over everyone), each in the explanation's folder."""
+    import types
+
+    from riseup.experiments import readers
+
+    analysis_id = made.ids["hold_out_searched"]
+    kept_id = readers.kept_records(made.root, analysis_id)["logreg"]["kept_id"]
+    run = types.SimpleNamespace(run_id="explain-0123456789abcdef", kept_id=kept_id)  # what places reads of a run
+    [explained] = places.experiment_places(made.root, analysis_id, explanations=[run]).explanations
+    folder = runs.run_dir(made.root, run.run_id)
+    assert {f.name: (f.path, f.per_person) for f in explained.files} == {
+        runs.ATTRIBUTIONS_NAME: (paths.join(folder, runs.ATTRIBUTIONS_NAME), True),
+        runs.EFFECTS_NAME: (paths.join(folder, runs.EFFECTS_NAME), True),
+        runs.IMPORTANCE_NAME: (paths.join(folder, runs.IMPORTANCE_NAME), False)}
+
+
+def test_an_unfinished_explanations_pieces_are_listed_with_the_files_about_people(made):
+    """An unfinished explanation keeps each round's attributions in its pieces (``pieces/<round>/``) until it
+    completes: each piece's ``attributions.parquet`` there, finished or not, is listed as rows about people, said
+    with the attributions' own words; a piece without one adds nothing."""
+    import shutil
+    import types
+
+    from riseup.experiments import readers
+
+    analysis_id = made.ids["hold_out_searched"]
+    kept_id = readers.kept_records(made.root, analysis_id)["logreg"]["kept_id"]
+    run = types.SimpleNamespace(run_id="explain-00000000000000f1", kept_id=kept_id)
+    folder = runs.run_dir(made.root, run.run_id)
+    try:
+        for label in ("0", "1"):
+            runs.explain_piece_dir(made.root, run.run_id, label).mkdir(parents=True)
+            (runs.explain_piece_dir(made.root, run.run_id, label) / runs.ATTRIBUTIONS_NAME).write_bytes(b"rows")
+        runs.explain_piece_dir(made.root, run.run_id, "2").mkdir(parents=True)  # died before its rows
+        found = places.experiment_places(made.root, analysis_id, explanations=[run])
+        [explained] = found.explanations
+        pieces = {f.name: (f.path, f.per_person, f.exists) for f in explained.files if f.name.startswith("pieces/")}
+        assert pieces == {f"pieces/{label}/{runs.ATTRIBUTIONS_NAME}": (
+            runs.explain_piece_dir(made.root, run.run_id, label) / runs.ATTRIBUTIONS_NAME, True, True)
+            for label in ("0", "1")}
+        table = files_view.results_table(found)
+        [cell] = table.loc[table["place"] == "An explanation", "rows about individual people"]
+        words = files_view.PER_PERSON_ROWS[runs.ATTRIBUTIONS_NAME]
+        assert (f"`{runs.ATTRIBUTIONS_NAME}`, `pieces/0/{runs.ATTRIBUTIONS_NAME}` and "
+                f"`pieces/1/{runs.ATTRIBUTIONS_NAME}`, {words}") in cell
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)

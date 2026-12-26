@@ -39,6 +39,7 @@ from riseup.experiments import specs
 from riseup.run import _entry
 from riseup.viz.views import foundation as foundation_view
 from riseup.viz.views import machine as machine_view
+from riseup.viz.views import model as model_view
 from riseup.viz.views import models_view
 from riseup.viz.views import results as results_view
 from tests.dashboard import _journey as j
@@ -107,7 +108,7 @@ def test_planning_a_temporary_copy_of_the_specs_gives_the_plan_of_the_saved_spec
     assert folder.parent == pathlib.Path(tempfile.gettempdir()) and folder.name.startswith("riseup-plan-")
     try:
         models_launch.write_plan_copy(folder, task, experiment)
-        copy_path = pathlib.Path(models_launch.plan_argv(str(root), folder)[-1])
+        copy_path = pathlib.Path(models_launch.plan_argv(str(root), folder)[3])  # the spec's path, before the options
         assert "description" not in json.loads(copy_path.read_text(encoding="utf-8"))
         saved = _summary(root, specs.spec_path(root, specs.EXPERIMENTS, name))
         copied = _summary(root, copy_path)
@@ -128,12 +129,13 @@ def test_the_runners_dry_run_reports_the_same_plan_for_the_copy_and_the_saved_sp
     folder = models_launch.plan_folder(str(root), task, experiment)
     try:
         models_launch.write_plan_copy(folder, task, experiment)
-        copied = jobs.run_now("experiment", [*models_launch.plan_argv(str(root), folder), "--dry-run"], timeout=300)
+        copied = jobs.run_now("experiment", [*models_launch.plan_argv(str(root), folder, task, experiment), "--dry-run"],
+                              timeout=300)
     finally:
         __import__("shutil").rmtree(folder, ignore_errors=True)
     saved = jobs.run_now("experiment", ["--data-root", str(root), "--experiment",
-                                        str(specs.spec_path(root, specs.EXPERIMENTS, "saved_runner")), "--dry-run"],
-                         timeout=300)
+                                        str(specs.spec_path(root, specs.EXPERIMENTS, "saved_runner")),
+                                        *models_view.launch_flags(task, experiment), "--dry-run"], timeout=300)
     assert copied.exit_code == saved.exit_code == 0, copied.errors + saved.errors
     drop = ("command", "embed_command", "started_utc", "finished_utc", "elapsed_s")
     plain = lambda outcome: {k: v for k, v in outcome.items() if k not in drop}  # noqa: E731
@@ -142,7 +144,7 @@ def test_the_runners_dry_run_reports_the_same_plan_for_the_copy_and_the_saved_sp
     assert copied.outcome["states"] == saved.outcome["states"]
     assert copied.outcome["n_fit_runs"] == saved.outcome["n_fit_runs"]
     # What it printed differs only where it prints the spec's path.
-    copy_path, saved_path = models_launch.plan_argv(str(root), folder)[-1], str(
+    copy_path, saved_path = models_launch.plan_argv(str(root), folder)[3], str(
         specs.spec_path(root, specs.EXPERIMENTS, "saved_runner"))
     assert copied.output.replace(copy_path, "<spec>") == saved.output.replace(saved_path, "<spec>")
 
@@ -210,6 +212,17 @@ def _button(app, root, name: str):
 
 _lines = j.checklist
 
+#: What a classification under Hold-out is planned and launched with: each round's model kept, the weights budget.
+_FLAGS = models_view.launch_flags({}, {"protocol": "single_split"})
+
+
+def test_where_the_explain_tab_is_shown_each_rounds_model_is_kept_and_said_with_the_plan(
+        tmp_path, dry_runs, monkeypatch):
+    monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, "1")
+    app = _composed(j.labelled_root(tmp_path))
+    assert _lines(app, models_view.CHECK_NOTE) == [models_view.KEEPS_SCORING_WORDS, models_view.NO_TRIAL_WORDS]
+    assert "--keep-scoring-models" in dry_runs[-1]
+
 
 def _plan_folders() -> set[str]:
     """The plan folders in this test's own temporary folder (``_home``), so nothing planned elsewhere is counted."""
@@ -231,10 +244,12 @@ def test_the_checks_run_by_themselves_and_two_buttons_remain(tmp_path, dry_runs,
     assert passed[2] == ("Launching compares 2 models in one round on the training, model-selection and evaluation "
                          "sets: 4 trainings in all (a model is trained once for each setting it tries, and again "
                          "with the one chosen).")
+    # No round's trained model is kept: that is for the Explain tab, which the app does not show unless asked.
     assert _lines(app, models_view.CHECK_NOTE) == [models_view.NO_TRIAL_WORDS]
+    assert "--keep-scoring-models" not in dry_runs[-1]
     assert not _lines(app, models_view.CHECK_WAITING) and not _lines(app, models_view.CHECK_REFUSED)
     # Planned once, from a temporary folder outside the dataset that is gone; nothing written into the dataset.
-    assert dry_runs[-1][-1] == "--dry-run"
+    assert dry_runs[-1][-1] == "--dry-run" and dry_runs[-1][4:-1] == _FLAGS  # planned as it will be launched
     planned_from = pathlib.Path(dry_runs[-1][3])
     assert planned_from.parents[2].name.startswith("riseup-plan-") and str(root) not in str(planned_from)
     assert planned_from.parents[2].parent == pathlib.Path(tempfile.gettempdir())
@@ -268,7 +283,7 @@ def test_the_checks_run_by_themselves_and_two_buttons_remain(tmp_path, dry_runs,
     assert not _button(app, root, "launch").disabled
     _button(app, root, "launch").click().run()
     assert launched == [("experiment", ["--data-root", str(root), "--experiment",
-                                        str(specs.spec_path(root, specs.EXPERIMENTS, "first"))])]
+                                        str(specs.spec_path(root, specs.EXPERIMENTS, "first")), *_FLAGS])]
     assert len(dry_runs) == n
 
 
@@ -278,7 +293,7 @@ def test_launch_saves_first_and_a_changed_experiment_is_planned_again(tmp_path, 
     j.by_key(app.text_input, j.models_key("name", root)).input("straight").run()
     _button(j.ok(app), root, "launch").click().run()
     assert launched == [("experiment", ["--data-root", str(root), "--experiment",
-                                        str(specs.spec_path(root, specs.EXPERIMENTS, "straight"))])]
+                                        str(specs.spec_path(root, specs.EXPERIMENTS, "straight")), *_FLAGS])]
     experiment, _ = specs.read_experiment(root, "straight")
     n = len(dry_runs)
     assert set(experiment["rungs"]) == {"dummy_prior"}
@@ -402,7 +417,7 @@ def test_before_the_experiment_composes_the_checklist_says_what_is_waiting_and_n
 def test_a_refused_plan_stops_launch_keeps_the_runners_words_and_can_be_read_again(tmp_path,
                                                                                    monkeypatch, launched):
     root = j.labelled_root(tmp_path)
-    refused = jobs.Finished(exit_code=1, output="store root : x\n", outcome=None,
+    refused = jobs.Finished(exit_code=1, output="dataset folder : x\n", outcome=None,
                             errors="Warning: something small\n\nREFUSED: the dataset says no\n")
     real = jobs.run_now
     calls: list[list[str]] = []

@@ -160,6 +160,7 @@ from riseup.analysis.metrics.regression import DEFAULT_N_BOOTSTRAP
 from riseup.models import schema
 
 __all__ = [
+    "ALPHA",
     "COUNT_METRICS",
     "MATCHED_CONCORDANCE",
     "N_FOLDS_ONE_CLASS",
@@ -177,10 +178,19 @@ __all__ = [
     "STRATUM_ALL",
     "STRATUM_REPRESENTATIVE",
     "UNMARKED",
+    "check_asked",
+    "check_metrics",
     "evaluate",
     "is_count_row",
+    "prevalence_rows",
+    "prevalence_stratum",
     "undefined_metric",
 ]
+
+#: Every interval an experiment reports is the central ``1 - ALPHA`` of its people-resampling draws: the default of
+#: :func:`evaluate` and of ``analysis.clustering``'s readings, and what a later cluster comparison reads at
+#: (``experiments.cluster_comparisons``), so the comparison's intervals are the experiment's own.
+ALPHA: float = 0.05
 
 #: The representative subsample's stratum name.
 STRATUM_REPRESENTATIVE: str = "representative"
@@ -285,7 +295,7 @@ def evaluate(
     seed: int = 0,
     aggregation: str = "mean_probability",
     thresholds: pd.DataFrame | None = None,
-    alpha: float = 0.05,
+    alpha: float = ALPHA,
     analysis_id: str | None = None,
     progress: bool = True,
     not_applicable: t.Mapping[str, t.Collection[str]] | None = None,
@@ -357,7 +367,7 @@ def evaluate(
         The runner's side table (``models.schema.THRESHOLD_COLUMNS``) for the
         ``tuned`` and ``train_prevalence`` policies.
     alpha : float
-        The interval is the central ``1 - alpha``.
+        The interval is the central ``1 - alpha``; :data:`ALPHA` by default.
     analysis_id : str, optional
         Stamped on every row; :data:`PENDING_ANALYSIS_ID` until
         ``io.results.write_experiment`` stamps the real one.
@@ -445,16 +455,10 @@ def evaluate(
         raise schema.SchemaError("no scored rows to evaluate")
     everyone = _representative_form(representative)
     classes = selection.task_classes(rows, task_kind, positive_class)
-    aggregator = aggregate_mod.get_aggregator(aggregation, task_kind)
+    aggregate_mod.get_aggregator(aggregation, task_kind)
     rungs = list(dict.fromkeys(rows["rung"].tolist()))
-    resolved = _resolve_metrics(rows, metrics, task_kind)
+    resolved = _resolve_metrics(rows, metrics, task_kind, threshold_policy=threshold_policy, aggregation=aggregation)
     policy = thresholds_mod.parse_policy(threshold_policy)
-    uses_threshold = aggregator.needs_threshold or any(
-        m.needs_threshold for m in resolved.values())
-    if uses_threshold and policy is None:
-        raise schema.SchemaError(
-            "a threshold metric or a majority vote was asked for with no threshold_policy; state "
-            f"one of {list(thresholds_mod.POLICIES)}")
     if task_kind == schema.MULTICLASS and policy is not None:
         raise schema.SchemaError(
             "a multiclass decision is the most probable class; a threshold policy does not apply")
@@ -529,7 +533,7 @@ def evaluate(
         for name, mask in strata:
             # The prevalence-dependent metrics' one stratum: the representative subsample,
             # or, when everyone is representative ("all"), everyone.
-            include_prev = reading == "unmatched" and name == (STRATUM_ALL if everyone else STRATUM_REPRESENTATIVE)
+            include_prev = reading == "unmatched" and name == prevalence_stratum(representative)
             chosen = {n: m for n, m in resolved.items() if include_prev or not m.prevalence_dependent}
             closed = {r for r in rungs if name in excluded.get(r, ())}
             applicable = [r for r in rungs if r not in closed]
@@ -574,6 +578,46 @@ class _Context:
     target_kind: str
 
 
+def prevalence_stratum(representative: t.Any) -> str | None:
+    """The one stratum a reading that depends on how common each class is may be made on (module docstring, *The
+    strata*): ``representative`` where the task names a representative subsample by a split column, ``all`` where
+    everyone scored is one (``"all"``), ``None`` where the task names none (a study that chose how many people to
+    recruit in each class, whose share of each class is its own choice). The prevalence-dependent metrics are
+    reported on it alone (:func:`evaluate`), and so is any other such reading (:func:`prevalence_rows`)."""
+    if representative is None:
+        return None
+    return STRATUM_ALL if _representative_form(representative) else STRATUM_REPRESENTATIVE
+
+
+def prevalence_rows(rows: pd.DataFrame, representative: t.Any) -> pd.DataFrame | None:
+    """The scored rows of :func:`prevalence_stratum`: the people a reading that depends on how common each class is
+    may be made on, such as a calibration curve (``analysis.curves.calibration_curve``), which compares predicted
+    probabilities with the share of a class among the people read, as the Brier score does.
+
+    Parameters
+    ----------
+    rows : pandas.DataFrame
+        Scored rows of the unmatched reading (``models.schema.scored_row_columns``, as
+        ``experiments.readers.scored_rows`` rebuilds them), their ``representative`` flag included.
+    representative : None, object or "all"
+        The task spec's ``representative`` form, as :func:`evaluate` takes it.
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        Every row under ``"all"``; the rows flagged ``representative`` under the column form, as the
+        ``representative`` stratum holds them; ``None`` where the task names no representative sample, or where no
+        row is in it.
+    """
+    stratum = prevalence_stratum(representative)
+    if stratum is None:
+        return None
+    if stratum == STRATUM_ALL:
+        return rows
+    mine = rows.loc[rows["representative"].to_numpy(dtype=bool)]
+    return mine if len(mine) else None
+
+
 def _column_form(representative: t.Any) -> bool:
     """Whether the task names a representative subsample by a split column: the one form with its own stratum."""
     return representative is not None and not _representative_form(representative)
@@ -589,18 +633,87 @@ def _representative_form(representative: t.Any) -> bool:
     return False
 
 
-def _resolve_metrics(rows: pd.DataFrame, metrics: t.Sequence[str], task_kind: str) -> dict:
+def check_asked(metrics: t.Sequence[str]) -> list[str]:
+    """Refuse a list of metrics to report that names none, or names one twice; return it as a list.
+
+    The rules every experiment's ``metrics.report`` keeps, whatever its kind: with no metric there is nothing to
+    report (and nothing to print a result by), and a metric named twice is either computed once and recorded as if
+    asked once, or twice over the same rows (``analysis.metrics.registry.check_named_once``, the piece a clustering's
+    evaluator and a selection score keep too). :func:`check_metrics` applies them first;
+    ``riseup.experiments.check_scoring`` applies them to every spec when it is loaded, a clustering's and a novelty
+    experiment's included, whose other rules are their own.
+
+    Raises
+    ------
+    SchemaError
+        No metric, or a metric named twice, the list given in the message.
+    """
     names = list(metrics)
     if not names:
         raise schema.SchemaError("no metric asked for")
-    if len(set(names)) != len(names):
-        raise schema.SchemaError(f"a metric is named twice in {names}")
+    return registry.check_named_once(names)
+
+
+def check_metrics(metrics: t.Sequence[str], task_kind: str, *, threshold_policy: t.Any, aggregation: str,
+                  no_policy_because: str | None = None) -> None:
+    """Refuse the metrics asked for where no scored row could make them right: the rules on names and policy.
+
+    - At least one metric, none named twice (:func:`check_asked`).
+    - :data:`MATCHED_CONCORDANCE` is never asked for: it is reported in every matched reading.
+    - ``accuracy`` never without ``balanced_accuracy`` beside it: on unbalanced classes accuracy rewards
+      predicting the larger class, and the balanced figure shows it.
+    - A metric computed at a threshold (``Metric.needs_threshold``: recall, F1, ...) or an aggregation
+      deciding by one (a majority vote) needs a ``threshold_policy``, which says where the cut-off comes
+      from; without one the decision would be a hidden default.
+
+    :func:`evaluate` applies them before it scores, and ``riseup.experiments.check_scoring`` before
+    anything is fitted (``--dry-run`` included), so a spec breaking one never fits a round to be refused.
+
+    Parameters
+    ----------
+    metrics : sequence of str
+        The metrics to report, as the experiment's ``metrics.report`` names them.
+    task_kind : str
+        ``models.schema.TASK_KINDS``; each metric must apply to it (the registry's refusal).
+    threshold_policy : mapping or None
+        The experiment's threshold policy, as written (``analysis.thresholds.parse_policy``).
+    aggregation : str
+        The units' aggregation to a scoring key (``analysis.aggregate.AGGREGATORS``).
+    no_policy_because : str, optional
+        Why no threshold policy can be stated where these metrics are reported (an ``apply`` experiment's
+        models each decide by their own kept rule): a metric needing a threshold is then refused with this
+        reason, rather than asked for a policy.
+
+    Raises
+    ------
+    SchemaError
+        The rule broken, naming the metrics (``MetricError``, its subclass, for a metric the registry
+        refuses).
+    """
+    names = check_asked(metrics)
     if MATCHED_CONCORDANCE in names:
         raise schema.SchemaError(
             f"{MATCHED_CONCORDANCE!r} is reported in every matched reading; it is not asked for")
     if "accuracy" in names and "balanced_accuracy" not in names:
         raise schema.SchemaError(
             "accuracy is never reported without balanced_accuracy beside it; name both")
+    needs = [name for name in names if registry.get_metric(name, task_kind).needs_threshold]
+    if aggregate_mod.get_aggregator(aggregation, task_kind).needs_threshold:
+        needs.append(f"aggregation {aggregation!r}")
+    if not needs or thresholds_mod.parse_policy(threshold_policy) is not None:
+        return
+    if no_policy_because is not None:
+        raise schema.SchemaError(f"{needs} decide(s) at a threshold, and no threshold policy applies here: "
+                                 f"{no_policy_because}")
+    raise schema.SchemaError(
+        f"a threshold metric or a majority vote was asked for with no threshold_policy ({needs}); state "
+        f"one of {list(thresholds_mod.POLICIES)}")
+
+
+def _resolve_metrics(rows: pd.DataFrame, metrics: t.Sequence[str], task_kind: str, *, threshold_policy: t.Any,
+                     aggregation: str) -> dict:
+    check_metrics(metrics, task_kind, threshold_policy=threshold_policy, aggregation=aggregation)
+    names = list(metrics)
     out = {}
     for name in names:
         for kind in rows["output_kind"].unique():
@@ -886,18 +999,15 @@ def _draws_for(metric_name: str, cell: _Cell, rung: str, reading: str, stratum: 
 def _summarise(per_fold: dict, ctx: _Context) -> dict:
     """Per-fold (estimate, interval) and the mean over folds with its interval, from ``(estimate, draws, varies)``
     per fold: a fold whose draws cannot vary has NaN bounds, and the mean has them only where no fold can vary
-    (``bootstrap.can_vary``)."""
+    (``bootstrap.can_vary``). The mean and its interval are ``bootstrap.mean_of_rounds``'."""
     nan = float("nan")
     out = {}
     for fold, (estimate, draws, varies) in per_fold.items():
         out[str(fold)] = (estimate, *(bootstrap.percentile_interval(draws, ctx.alpha) if varies else (nan, nan)))
-    estimates = np.array([e for e, _, _ in per_fold.values()])
-    if ctx.bootstrap_n and any(varies for _, _, varies in per_fold.values()):
-        mean_draws = np.mean(np.vstack([d for _, d, _ in per_fold.values()]), axis=0)
-        low, high = bootstrap.percentile_interval(mean_draws, ctx.alpha)
-    else:
-        low = high = nan
-    out[schema.FOLD_ALL] = (float(estimates.mean()), low, high)
+    folds = list(per_fold.values())
+    out[schema.FOLD_ALL] = bootstrap.mean_of_rounds(
+        [e for e, _, _ in folds], [d if ctx.bootstrap_n else np.empty(0) for _, d, _ in folds],
+        [v for _, _, v in folds], ctx.alpha)
     return out
 
 
@@ -1219,7 +1329,8 @@ def _evaluate_values(rows: pd.DataFrame, *, level: str, representative: t.Any, m
         raise schema.SchemaError(f"a value task has the unmatched reading only; rows of {stray} were given")
     everyone = _representative_form(representative)
     aggregate_mod.get_aggregator(aggregation, schema.REGRESSION)
-    resolved = _resolve_metrics(rows, metrics, schema.REGRESSION)
+    # A value task takes no threshold policy (evaluate refuses one).
+    resolved = _resolve_metrics(rows, metrics, schema.REGRESSION, threshold_policy=None, aggregation=aggregation)
     rungs = list(dict.fromkeys(rows["rung"].tolist()))
     unknown = sorted(set(unpaired) - set(rungs))
     if unknown:

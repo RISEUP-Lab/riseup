@@ -60,9 +60,11 @@ class Chronos2Embedder(base.Embedder):
     TAKES_MASK = True
     #: Each series is standardised by its own NaN-aware mean and spread (then arcsinh) before it is read:
     #: ``Chronos2Pipeline.embed`` -> ``model.encode`` -> ``self.instance_norm(context)``
-    #: (chronos-forecasting 2.3.2, ``chronos/chronos2/model.py:408``; ``InstanceNorm``,
-    #: ``chronos/chronos_bolt.py:95``).
+    #: (chronos-forecasting 3.0.0, ``chronos/chronos2/model.py:398``; ``InstanceNorm``,
+    #: ``chronos/chronos_bolt.py:72``; at 2.3.2 the same code at ``model.py:408`` and ``chronos_bolt.py:95``).
     RESCALES_INPUT = True
+    #: Each series by the mean and spread of its observed slots, over the whole window.
+    RESCALES_BY = "series"
     #: Nothing fitted on people before it reads a window; any measure.
     FITTED_INPUT = None
     READS = None

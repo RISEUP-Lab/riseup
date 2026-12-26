@@ -28,14 +28,19 @@ from riseup.demo import episodic
 from riseup.demo import longitudinal
 from riseup.demo import sessions
 
-#: ``longitudinal.build(0, n_participants=8, n_days=56)``'s digest (:func:`longitudinal_digest`).
-LONGITUDINAL_DIGEST: str = "a440f97b0b3471d701d4e12a6cc25e4d75a6aa5d4dd4f5e84b5f89e281e27e3f"
+#: ``longitudinal.build(0, n_participants=8, n_days=56)``'s digest (:func:`longitudinal_digest`). Last re-pinned
+#: because every person now has an age of their own (``cohort.ages``, dealt by ``cohort.AGE_DEAL``) where every
+#: age was shared by four: the ages moved, and with them ``steps_base`` above 40 and what follows from it. An early
+#: dropout's record now ends at their second visit, where a 56-day build ends anyway, so that moved nothing here.
+LONGITUDINAL_DIGEST: str = "b1ddc9f15a0722eb4160287790c72b430760a890bd1757b4ce6084380e7620de"
 
-#: ``sessions.build(0, n_participants=4, session_hours=7)``'s digest (:func:`sessions_digest`).
-SESSIONS_DIGEST: str = "b38830a4108f2c4215c0e0309db35390f421af6cb9bff7a96345896a2741b94b"
+#: ``sessions.build(0, n_participants=4, session_hours=7)``'s digest (:func:`sessions_digest`). Last re-pinned
+#: because every person now has an age of their own (as the longitudinal digest's).
+SESSIONS_DIGEST: str = "d6298337672f6360d3767427f71516cf157e3de1085098ae9360d821263ba4e8"
 
-#: ``episodic.build(0, n_participants=4)``'s digest (:func:`episodic_digest`).
-EPISODIC_DIGEST: str = "7256beb0994a80e365876d972e37f37b9b68b4e451ede61a2168bd00748c860d"
+#: ``episodic.build(0, n_participants=4)``'s digest (:func:`episodic_digest`). Last re-pinned because every person
+#: now has an age of their own (as the longitudinal digest's).
+EPISODIC_DIGEST: str = "68bba0d8264717178c5e70558899f1bcf99d2053d8eec92c1f98800901675436"
 
 
 def _csv(frame) -> bytes:

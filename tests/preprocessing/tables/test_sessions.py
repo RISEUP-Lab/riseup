@@ -47,7 +47,7 @@ def test_the_gate_holds_its_columns_identifiers_and_key():
     schema.assert_canonical_sessions(MAPPED.iloc[:0])
     with pytest.raises(schema.SchemaError, match="must be unique"):
         schema.assert_canonical_sessions(pd.concat([MAPPED, MAPPED.iloc[:1]], ignore_index=True))
-    with pytest.raises(schema.SchemaError, match="'session_id' must be populated"):
+    with pytest.raises(schema.SchemaError, match="'session_id' is missing on"):
         schema.assert_canonical_sessions(MAPPED.assign(session_id=pd.array([None, "x", "y"], dtype="string")))
     with pytest.raises(schema.SchemaError, match="participants_session_id"):
         schema.assert_canonical_sessions(MAPPED.assign(participants_session_id=pd.array(["V 1", "V1", "V2"],

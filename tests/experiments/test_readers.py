@@ -102,3 +102,30 @@ def test_a_root_changed_since_is_refused_rather_than_drawn(tmp_path):
         k: v for k, v in (read.entry or {}).items() if k != "label_source_version"}, overwrite=True)
     with pytest.raises(readers.RecordMoved, match="other units"):
         readers.scored_rows(root, analysis_id)
+
+
+def test_a_recorded_experiment_is_read_as_recorded_after_a_refusal_lists_its_estimator(tmp_path, monkeypatch):
+    """A refusal listed after an experiment was recorded (``tabular.models.CHOICES_ON_FIT_DATA``) strands none of
+    its rows: they are rebuilt as recorded (the Results tab's per-model views read them). Running it again, a
+    rescore included, loads the spec outside that reading and is refused, with the reason."""
+    from riseup.experiments import pipeline
+    from riseup.models.tabular import models as table_models
+
+    root = cr.write_choice_root(tmp_path / "root")
+    generic = {"model": "sklearn", "params": {"estimator": "sklearn.linear_model.LogisticRegression"},
+               "sources": ["calendar"]}
+    path = cr.spec(tmp_path, "single_split", None, rungs={"generic": generic})
+    analysis_id = experiments.run(root, path, progress=False).scored["analysis_id"]
+    before = readers.scored_rows(root, analysis_id)
+    monkeypatch.setitem(table_models.CHOICES_ON_FIT_DATA, "LogisticRegression",
+                        ("a setting on the data it is fitted on", None, "name another estimator", None))
+    pd.testing.assert_frame_equal(readers.scored_rows(root, analysis_id), before)
+    with pytest.raises(pipeline.SpecRefused, match="only task_select chooses"):
+        experiments.run(root, path, progress=False, rescore=True)
+
+
+def test_a_novelty_record_has_no_vote_cut():
+    """A novelty experiment's spec holds no unit aggregation: no cut-off is read for it."""
+    import types
+
+    assert readers._vote_cut(types.SimpleNamespace(unit_aggregation=None, metrics={"threshold_policy": None})) is None

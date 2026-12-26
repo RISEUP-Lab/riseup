@@ -17,6 +17,13 @@ writes them and draws the splits a study freezes, so every layer above it --
 - ``other_events.py`` -- the other-events table (recorded events outside the
   condition studied, each with its window), its gate, its one writer and its reader;
   ``labels/<labelling>__other_events.parquet``, never a labelling.
+- ``control_care.py`` -- the table of the controls' care (what is known of each
+  matched control before the start they are matched to), its gate, its one writer and its
+  reader; ``splits/<name>_control_care.parquet``, beside the matched sets it describes.
+- ``control_windows.py`` -- the table of the controls' windows (dated stretches of the matched
+  controls' lives that an analysis reads apart), its gate, its one writer and its reader;
+  ``splits/<name>_control_windows.parquet``, beside the matched sets too. What the two tables
+  share is in ``_split_tables.py``.
 - ``split_files.py`` -- freeze and read a split file and its freeze record
   (``split_files.freeze_split``, the one writer of a split;
   ``split_files.read_frozen_split``), its task sets

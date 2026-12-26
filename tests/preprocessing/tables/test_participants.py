@@ -98,6 +98,15 @@ def test_discovery_failures_are_reported_as_issues_not_raised(tmp_path):
     assert "participants" in issues[0]
 
 
+def test_a_folder_that_does_not_exist_is_told_so_in_words(tmp_path):
+    """Not Python's "[Errno 2] No such file or directory", from the listing that looks for a file of another
+    extension."""
+    missing = tmp_path / "no-such-folder"
+    assert pt.validate_participants_file(missing) == [f"no such dataset folder: {missing}"]
+    with pytest.raises(FileNotFoundError, match="^no such dataset folder: "):
+        pt.read_participants(missing)
+
+
 # --- reading -----------------------------------------------------------------
 
 
@@ -107,6 +116,200 @@ def test_text_formats_get_their_timestamp_type_restored(tmp_path):
     _write(tmp_path, _frame(), "csv")
     frame = pt.read_participants(tmp_path)
     assert pd.api.types.is_datetime64_any_dtype(frame["timestamp"])
+
+
+def _dated(root, values, fmt="csv", column="timestamp"):
+    """A participants file of one participant whose ``column`` holds ``values`` as written."""
+    sep = {"csv": ",", "tsv": "\t"}[fmt]
+    (root / f"participants.{fmt}").write_text(
+        f"participant_id{sep}{column}\n" + "".join(f"sub-001{sep}{v}\n" for v in values), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_text_file_reads_its_dates_as_iso_8601(tmp_path, fmt):
+    """ISO 8601's basic form is a date, not a number of nanoseconds after 1970; dates and dates with a time of
+    day may share a column."""
+    _dated(tmp_path, ["20250218", "2025-02-19", "2025-02-20 09:30:00", "2025-02-21T09:30:00"], fmt)
+    frame = pt.read_participants(tmp_path)
+    assert str(frame["timestamp"].dtype) == "datetime64[ns]"
+    assert frame["timestamp"].tolist() == [pd.Timestamp(day) for day in (
+        "2025-02-18", "2025-02-19", "2025-02-20 09:30", "2025-02-21 09:30")]
+    assert pt.validate_participants_file(tmp_path) == []
+
+
+def test_a_date_in_another_form_is_left_as_text_and_named_by_its_row(tmp_path):
+    _dated(tmp_path, ["2025-02-18", "03/04/2025", "13/02/2025"])
+    frame = pt.read_participants(tmp_path)
+    assert frame["timestamp"].tolist() == ["2025-02-18", "03/04/2025", "13/02/2025"]
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert ("'timestamp' holds a value that is not a calendar date in ISO 8601 without a time zone on 2 row(s): "
+            "row 2 ('03/04/2025'), row 3 ('13/02/2025'), counting the first row of values as row 1.") in issue
+    assert issue.endswith("Write each date in full, as 2025-02-18 or 20250218, or with a time of day as "
+                          "2025-02-18 09:30 or 2025-02-18T09:30:00, with no time zone.")
+
+
+def test_a_time_zone_is_left_as_text_as_before_and_named_by_its_row(tmp_path):
+    """No time zone was read before (the column was left as text); none is now, and its rows are named."""
+    _dated(tmp_path, ["2025-02-18T09:30:00", "2025-02-19T09:30:00+01:00", "2025-02-20T09:30:00Z"])
+    assert pt.read_participants(tmp_path)["timestamp"].dtype == object
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert "on 2 row(s): row 2 ('2025-02-19T09:30:00+01:00'), row 3 ('2025-02-20T09:30:00Z')," in issue
+
+
+def test_rows_beyond_the_first_few_are_counted_in_every_date_column(tmp_path):
+    rows = pd.DataFrame({"participant_id": ["sub-001"] * 7, "label_start": [f"0{d}/03/2025" for d in range(1, 8)],
+                         "label_end": [f"2025-03-0{d}" for d in range(1, 8)], "label_state": ["episode"] * 7})
+    rows.to_csv(tmp_path / "participants.csv", index=False, lineterminator="\n")
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert "'label_start' holds a value that is not a calendar date in ISO 8601 without a time zone on 7 row(s)" in issue
+    assert "row 5 ('05/03/2025'), and 2 more," in issue and "'label_end'" not in issue
+
+
+#: Every form a date column of a tsv or csv is read from, with the date it is read as.
+_READ_FORMS = [
+    ("2025-02-18", "2025-02-18"),
+    ("20250218", "2025-02-18"),
+    ("2025-02-18 09:30", "2025-02-18 09:30"),
+    ("2025-02-18T09:30", "2025-02-18 09:30"),
+    ("2025-02-18 09:30:15", "2025-02-18 09:30:15"),
+    ("2025-02-18T09:30:15.250", "2025-02-18 09:30:15.250"),
+]
+
+#: Forms pandas' own ISO 8601 reader would take, or misread, and the participants file does not.
+_UNREAD_FORMS = [
+    "2025",  # a year alone: pandas reads 1 January
+    "2025-02",  # a year and month: pandas reads the 1st
+    "2025/02/18",  # not ISO 8601's separator
+    "2025.02.18",
+    "2025-2-18",  # unpadded
+    "2025-02-18T09",  # an hour alone
+    "2025-02-18T0930",  # a basic time after an extended date
+    "20250218T09:30",  # a time after a basic date: ISO 8601 does not mix the two forms
+    "20250218T093000",
+    "2025-02-18T09:30:00Z",  # a time zone
+    "2025-02-18T09:30:00+01:00",
+    "2025-W08-2",  # a week date
+    "2025-049",  # an ordinal date
+    " 2025-02-18",  # a space pandas would read past
+    "03/04/2025",
+]
+
+
+@pytest.mark.parametrize("column", ["timestamp", "label_start", "label_end"])
+@pytest.mark.parametrize(("written", "read"), _READ_FORMS)
+def test_each_form_of_a_full_iso_date_is_read_in_every_date_column(tmp_path, written, read, column):
+    _dated(tmp_path, [written], column=column)
+    frame = pt.read_participants(tmp_path)
+    assert str(frame[column].dtype) == "datetime64[ns]"
+    assert frame[column].tolist() == [pd.Timestamp(read)]
+    assert not pt._unread_dates(frame)
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+@pytest.mark.parametrize("column", ["timestamp", "label_start", "label_end"])
+@pytest.mark.parametrize("written", _UNREAD_FORMS)
+def test_a_date_not_written_in_full_in_iso_8601_is_left_as_text_and_named(tmp_path, written, column, fmt):
+    """Beside a date that reads, so the column is left as text because of this value alone."""
+    _dated(tmp_path, ["2025-02-17", written], fmt, column=column)
+    frame = pt.read_participants(tmp_path)
+    assert frame[column].tolist() == ["2025-02-17", written]
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert (f"{column!r} holds a value that is not a calendar date in ISO 8601 without a time zone on 1 row(s): "
+            f"row 2 ({written!r}), counting the first row of values as row 1.") in issue
+
+
+def test_a_label_date_is_not_offered_a_time_of_day_the_gate_refuses(tmp_path):
+    """A label date is a whole day: the advice offers a time of day only where ``timestamp`` is at fault."""
+    rows = pd.DataFrame({"participant_id": ["sub-001", "sub-001"], "label_state": ["episode", "episode"],
+                         "label_start": ["2025/02/18", "2025-03-01"], "label_end": ["2025-02-20", "2025-03-05"]})
+    rows.to_csv(tmp_path / "participants.csv", index=False, lineterminator="\n")
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert issue.endswith("counting the first row of values as row 1. Write each date in full, as 2025-02-18 or "
+                          "20250218, with no time of day.")
+    rows["timestamp"] = ["2025-02-18", "18/02/2025"]
+    rows.to_csv(tmp_path / "participants.csv", index=False, lineterminator="\n")
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert issue.endswith("Write each date in full, as 2025-02-18 or 20250218, or, in 'timestamp' only, with a time "
+                          "of day as 2025-02-18 09:30 or 2025-02-18T09:30:00, with no time zone.")
+
+
+@pytest.mark.parametrize(("values", "read"), [
+    (pd.Series(["2025-02-18", "20250219", None], dtype=object), ["2025-02-18", "2025-02-19", None]),
+    (pd.Series(["2025-02-18", pd.NA], dtype="string"), ["2025-02-18", None]),
+    (pd.Series(pd.to_datetime(["2025-02-18"]).date, dtype=object), ["2025-02-18"]),  # date32, as pandas reads it
+    (pd.Series(pd.to_datetime(["2025-02-18"]).astype("datetime64[us]")), ["2025-02-18"]),
+    (pd.Series([None, None], dtype=object), [None, None]),
+    (pd.Series([float("nan")]), [None]),
+    (pd.Series(pd.to_datetime(["2025-02-18", None]).date, dtype="date32[pyarrow]"), ["2025-02-18", None]),
+    (pd.Series(pd.to_datetime(["2025-02-18"])).astype("timestamp[us][pyarrow]"), ["2025-02-18"]),
+])
+def test_the_one_date_rule_reads_iso_text_and_date_types(values, read):
+    dates = pt.dates_as_written(values)
+    assert pd.api.types.is_datetime64_dtype(dates.dtype)
+    assert dates.tolist() == [pd.NaT if r is None else pd.Timestamp(r) for r in read]
+
+
+@pytest.mark.parametrize("values", [
+    pd.Series([20250218, 20250219]),  # an integer: never a date, as pandas would read nanoseconds
+    pd.Series([20250218.0, None]),
+    pd.Series(["2025-02-18", 20250219], dtype=object),
+    pd.Series([True]),
+    pd.Series(["2025-02-18", "03/04/2025"]),
+    pd.Series(pd.to_datetime(["2025-02-18"]).tz_localize("UTC")),
+    pd.Series(pd.to_datetime(["2025-02-18"])).astype("timestamp[us, tz=UTC][pyarrow]"),
+    pd.Series([" 2025-02-18"]),  # a space, which pandas would read past
+    pd.Series([["2025-02-18"], None], dtype=object),  # a value that cannot be a key, named rather than raised
+])
+def test_the_one_date_rule_reads_no_number_text_in_another_form_or_time_zone(values):
+    assert pt.dates_as_written(values) is None
+    words = pt.unread_dates_named(values, "date")
+    assert words is not None and words.startswith("'date' holds a value that is not a calendar date in ISO 8601")
+    assert "row 1 ('2025-02-18')" not in words
+
+
+def test_the_dates_of_a_parquet_file_are_its_own(tmp_path):
+    """A parquet file stores dates as dates: none is read from text, so the form of text has nothing to say."""
+    frame = pd.DataFrame({"participant_id": ["sub-001", "sub-001"],
+                          "timestamp": pd.to_datetime(["2025-01-01", "2025-02-01"])})
+    frame.to_parquet(tmp_path / "participants.parquet", index=False)
+    read = pt.read_participants(tmp_path)
+    assert read["timestamp"].tolist() == frame["timestamp"].tolist()
+    assert pt.validate_participants_file(tmp_path) == []
+
+
+@pytest.mark.parametrize("given", ["the file itself", "a path through it"])
+def test_a_file_given_as_the_dataset_folder_is_answered_not_raised(tmp_path, given):
+    """Every problem the validator knows is returned; the reader still raises, since it has no list to return."""
+    (tmp_path / "participants.csv").write_text("participant_id\nsub-001\n", encoding="utf-8", newline="\n")
+    root = tmp_path / "participants.csv"
+    if given == "a path through it":
+        root = root / "inside"
+    [issue] = pt.validate_participants_file(root)
+    assert issue == (f"{root} is not a folder: give the dataset folder that holds the participants file, "
+                     "not a file")
+    with pytest.raises(NotADirectoryError):
+        pt.read_participants(root)
+
+
+def test_a_missing_participant_id_is_reported_before_a_date(tmp_path):
+    (tmp_path / "participants.csv").write_text("person,timestamp\nsub-001,03/04/2025\n", encoding="utf-8", newline="\n")
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert "missing required column" in issue
+
+
+def test_an_empty_timestamp_leaves_the_column_one_of_dates(tmp_path):
+    """The reader's part: an empty cell is a missing date, not text. What the gate says of it is the gate's."""
+    _dated(tmp_path, ["2025-02-18", ""])
+    frame = pt.read_participants(tmp_path)
+    assert str(frame["timestamp"].dtype) == "datetime64[ns]" and frame["timestamp"].isna().tolist() == [False, True]
+
+
+def test_a_parquet_file_keeps_its_own_types_and_the_type_check(tmp_path):
+    pd.DataFrame({"participant_id": ["sub-001"], "timestamp": ["03/04/2025"]}).to_parquet(
+        tmp_path / "participants.parquet", index=False)
+    assert pt.read_participants(tmp_path)["timestamp"].tolist() == ["03/04/2025"]
+    [issue] = pt.validate_participants_file(tmp_path)
+    assert "timestamp: expected 'datetime64[ns]'" in issue
 
 
 def test_study_columns_are_read_through_untouched(tmp_path):
@@ -595,7 +798,7 @@ def test_an_unparseable_label_date_is_reported_rather_than_raised(tmp_path):
     frame["label_start"] = ["not-a-date"]
     _write(tmp_path, frame, "csv")
     issues = pt.validate_participants_file(tmp_path)
-    assert any("label_start" in i and "datetime64[ns]" in i for i in issues)
+    assert any("'label_start'" in i and "row 1 ('not-a-date')" in i for i in issues)
 
 
 def test_the_restored_columns_are_derived_from_the_schema(tmp_path):
@@ -730,7 +933,7 @@ def test_a_value_outside_levels_is_named_with_its_rows_and_people():
     frame = _people(sex=pd.array(["male", "female", "other"], dtype="string"))
     dictionary = {"sex": {"Levels": {"male": "Male", "female": "Female"}}}
     (problem,) = pt.column_problems(frame, "sex", dictionary=dictionary)
-    assert "['other']" in problem and "1 row(s) of 1 participant(s)" in problem
+    assert "'other'" in problem and "1 row(s) of 1 participant(s)" in problem
     with pytest.raises(pt.ParticipantColumnError, match="that its Levels do not list"):
         pt.participant_column(frame, "sex", dictionary=dictionary)
 
@@ -741,7 +944,7 @@ def test_numeric_columns_are_held_to_their_format_and_range():
     problems = pt.check_dictionary(frame, dictionary)
     assert any("Format 'integer'" in p and "fractional" in p for p in problems)
     assert any("beyond its Minimum 1900" in p for p in problems)
-    assert any("'score' is numeric and holds value(s) that are not numbers" in p and "['x']" in p for p in problems)
+    assert any("'score' is numeric and holds value(s) that are not numbers" in p and "'x'" in p for p in problems)
     # A bound on a column read as text is a problem of the entry, not ignored.
     frame = _people(word=pd.array(["a", "b", "c"], dtype="string"))
     (problem,) = pt.column_problems(frame, "word", dictionary={"word": {"Maximum": 3}})
@@ -753,18 +956,95 @@ def test_boolean_and_date_formats_are_checked():
                     seen=pd.array(["2024-01-02", "not a day", None], dtype="string"))
     dictionary = {"flag": {"Format": "boolean"}, "seen": {"Format": "date"}}
     problems = pt.check_dictionary(frame, dictionary)
-    assert any("['maybe']" in p and "true/false/1/0" in p for p in problems)
-    assert any("'seen'" in p and "not dates" in p for p in problems)
+    assert any("'maybe'" in p and "true/false/1/0" in p for p in problems)
+    assert any("'seen' has Format 'date'" in p and "not a calendar date in ISO 8601" in p and "row 2 ('not a day')" in p
+               for p in problems)
     column = pt.participant_column(_people(flag=pd.array(["true", "0", None], dtype="string")), "flag",
                                    dictionary={"flag": {"Format": "boolean"}})
     assert column.values.tolist() == [True, False, pd.NA]
+
+
+def test_a_datetime_format_column_refuses_a_date_that_names_no_day_with_its_rows_named():
+    """``2024`` is not 1 January, nor ``2024-02`` the 1st of February, under ``Format`` ``datetime`` either: refused
+    as a ``date`` column refuses them, each row named, and a consumer (``participant_column``) refuses the column."""
+    frame = _people(seen=pd.array(["2024-01-31", "2024", "2024-02"], dtype="string"))
+    dictionary = {"seen": {"Format": "datetime"}}
+    assert pt.column_problems(frame, "seen", dictionary=dictionary) == [
+        "participants column 'seen' has Format 'datetime' and holds a value that is not a full calendar date, with "
+        "or without a time of day on 2 row(s): row 2 ('2024'), row 3 ('2024-02'), counting the first row of values "
+        "as row 1. Write each date in full, as 2025-02-18, with its time of day where it has one, as "
+        "2025-02-18T09:30: a year alone, or a year and a month, is not read as its first day (a column of years is a "
+        "number: give it Format 'integer')"]
+    with pytest.raises(pt.ParticipantColumnError, match=r"row 2 \('2024'\), row 3 \('2024-02'\)"):
+        pt.participant_column(frame, "seen", dictionary=dictionary)
+
+
+#: Every form of a date that names no day pandas' ISO 8601 reader takes as its first day (checked by reading each).
+PARTIAL_DATES = ["2025", "2025-02", "2025-2", "2025/02", "2025/2", "2025.02", "2025.2", " 2025", " 2025-02",
+                 "2025 02", "2025 2", "2025 12", "2025\\02"]
+
+#: Forms of a full date a ``datetime`` column read before the rule and still reads, with the day each names.
+FULL_DATES = {
+    "2025-01-31": "2025-01-31", "2025-01-31T09:30": "2025-01-31 09:30", "2025-01-31 09:30:00": "2025-01-31 09:30",
+    "20240201T09:30": "2024-02-01 09:30", "20250218": "2025-02-18", "20250218T093000": "2025-02-18 09:30",
+    "2025-02-18T09": "2025-02-18 09:00", "2025-02-18T09:30:15.250": "2025-02-18 09:30:15.250",
+    "2025/02/18": "2025-02-18", "2025.02.18": "2025-02-18", "2025-2-8": "2025-02-08", "2025-02-18 9:30": "2025-02-18 09:30",
+}
+
+
+@pytest.mark.parametrize("written", PARTIAL_DATES)
+def test_every_date_naming_no_day_that_pandas_reads_is_refused_under_datetime_and_date(written):
+    assert not pd.isna(pt._as_dates(pd.Series([written], dtype="string")).iloc[0])  # pandas reads it as a first day
+    frame = _people(seen=pd.array(["2024-01-31", written, None], dtype="string"))
+    for fmt in ("datetime", "date"):
+        (problem,) = pt.column_problems(frame, "seen", dictionary={"seen": {"Format": fmt}})
+        assert f"on 1 row(s): row 2 ({written!r})" in problem, fmt
+    assert pt._ISO_DATE_TEXT.fullmatch(written) is None and pt._PARTIAL_DATE_TEXT.fullmatch(written)
+
+
+def test_a_datetime_format_column_reads_every_full_date_it_read_before():
+    """The time of day stays optional, and every form of a full date pandas' ISO 8601 reader takes is read."""
+    frame = pd.DataFrame({"participant_id": pd.array([f"p{i}" for i in range(len(FULL_DATES))], dtype="string"),
+                          "seen": pd.array(list(FULL_DATES), dtype="string")})
+    dictionary = {"seen": {"Format": "datetime"}}
+    assert pt.column_problems(frame, "seen", dictionary=dictionary) == []
+    assert pt.participant_column(frame, "seen", dictionary=dictionary).values.tolist() == [
+        pd.Timestamp(day) for day in FULL_DATES.values()]
+    zoned = _people(seen=pd.array(["2025-02-18T09:30:00+01:00"] * 3, dtype="string"))
+    assert pt.column_problems(zoned, "seen", dictionary=dictionary) == []
+    typed = _people(seen=pd.to_datetime(["2025-01-01 00:00", "2025-02-01 09:30", None]))  # a date type: no text to judge
+    assert pt.column_problems(typed, "seen", dictionary=dictionary) == []
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_datetime_format_column_of_a_text_file_names_the_rows_of_a_partial_date(tmp_path, fmt):
+    written = ["2025-02-17 09:30", "2025", "2025-02-18", "2025-02"]
+    _text_root(tmp_path, fmt, ["participant_id", "seen"], [[f"sub-00{i}", v] for i, v in enumerate(written)],
+               {"seen": {"Description": "when", "Format": "datetime"}})
+    problems = pt.validate_participants_dictionary(tmp_path)
+    assert len(problems) == 1 and "row 2 ('2025'), row 4 ('2025-02')" in problems[0] and "Format 'datetime'" in problems[0]
+
+
+def test_the_dictionary_check_names_formats_and_levels_in_words_not_python_lists():
+    """``known:`` names the formats, and ``Levels list`` the keys, separated by commas; a value is quoted."""
+    (problem,) = pt.entry_problems("seen", {"Format": "year"})
+    assert problem.startswith("participants.json['seen'].Format 'year' is not a BIDS format; known: bids_uri, boolean, "
+                              "dataset_relative, date, datetime, ")
+    frame = _people(sex=pd.array(["m", "x", "y"], dtype="string"))
+    (problem,) = pt.column_problems(frame, "sex", dictionary={"sex": {"Levels": {"m": "male", "f": "female"}}})
+    assert problem == ("participants column 'sex' holds value(s) 'x', 'y' that its Levels do not list, on 2 row(s) "
+                       "of 2 participant(s); Levels list 'f', 'm'")
+    assert "[" not in problem
+    (problem,) = pt.entry_problems("sex", {"Levels": {"m": "male", "f": {"TermURL": "u"}, "x": 3}})
+    assert problem == ("participants.json['sex'].Levels gives no description (a text, or an object with a "
+                       "Description) for 'f', 'x'")
 
 
 def test_a_malformed_entry_and_an_entry_naming_no_column_are_reported():
     frame = _people(sex=pd.array(["m", "m", "f"], dtype="string"))
     dictionary = {"sex": {"Levels": ["m", "f"]}, "gone": {"Description": "dropped"}, "x": "text"}
     problems = pt.check_dictionary(frame, dictionary)
-    assert any("describes 2 column(s) the participants file does not have" in p and "'gone'" in p for p in problems)
+    assert "participants.json describes 2 column(s) the participants file does not have: gone, x" in problems
     assert any("Levels must map each value" in p for p in problems)
     assert pt.entry_problems("x", "text") == [
         "participants.json['x'] must be an object (Description, Levels, Units, ...), got str"]
@@ -798,7 +1078,7 @@ def test_the_dictionary_is_read_from_the_root_and_checked_against_the_file(tmp_p
     _write(tmp_path, _frame(n=2, timestamp=False, sex=pd.array(["1", "3"], dtype="string")))
     (tmp_path / "participants.json").write_text(json.dumps({"sex": {"Levels": {"0": "Male", "1": "Female"}}}), encoding="utf-8", newline="\n")
     (problem,) = pt.validate_participants_dictionary(tmp_path)
-    assert "['3']" in problem
+    assert "'3'" in problem
     (tmp_path / "participants.json").write_text("{not json", encoding="utf-8", newline="\n")
     (problem,) = pt.validate_participants_dictionary(tmp_path)
     assert "not valid JSON" in problem
@@ -925,9 +1205,9 @@ def test_a_token_other_readers_take_for_missing_is_reported_with_the_rule(tmp_pa
     problems = pt.validate_participants_dictionary(tmp_path)
     status = [p for p in problems if "'status'" in p]
     score = [p for p in problems if "'score'" in p]
-    assert len(status) == 1 and "['NA']" in status[0] and "1 row(s) of 1 participant(s)" in status[0]
+    assert len(status) == 1 and "'NA'" in status[0] and "1 row(s) of 1 participant(s)" in status[0]
     assert pt.MISSING_RULE in status[0]
-    assert len(score) == 1 and "['NA', 'None']" in score[0] and "2 row(s) of 2 participant(s)" in score[0]
+    assert len(score) == 1 and "'NA', 'None'" in score[0] and "2 row(s) of 2 participant(s)" in score[0]
     assert pt.MISSING_RULE in score[0]
 
 
@@ -951,7 +1231,7 @@ def test_a_text_file_code_is_never_silently_respelled(tmp_path, fmt):
     _text_root(tmp_path, fmt, ["participant_id", "code"], [["a", "01"], ["b", "2.5"], ["c", "1"]],
                {"code": {"Levels": {"1": "one", "2": "two"}}})
     problems = pt.validate_participants_dictionary(tmp_path)
-    assert any("['01']" in p and "Levels do not list" in p for p in problems)
+    assert any("'01'" in p and "Levels do not list" in p for p in problems)
     assert any("fractional" in p and "'2.5'" in p for p in problems)
 
 
@@ -964,7 +1244,7 @@ def test_the_words_true_and_false_match_a_levels_key_whatever_their_case(tmp_pat
                 "answer": {"Levels": {"yes": "Yes", "no": "No"}}})
     problems = pt.validate_participants_dictionary(tmp_path)
     # Nothing else is matched loosely: "Yes" is not the key "yes".
-    assert problems and all("'answer'" in p for p in problems) and "['Yes']" in problems[0]
+    assert problems and all("'answer'" in p for p in problems) and "'Yes'" in problems[0]
     frame, read = pt.read_participants(tmp_path), pt.read_dictionary(tmp_path)
     assert pt.participant_column(frame, "flag", dictionary=read).values.tolist() == [
         "true", "false", "true"]
@@ -979,7 +1259,7 @@ def test_a_true_or_false_two_keys_could_take_is_matched_to_neither():
     """Keys "true" and "True" both listed: "TRUE" names neither, so it is reported, never guessed."""
     frame = _people(flag=pd.array(["true", "True", "TRUE"], dtype="string"))
     (problem,) = pt.column_problems(frame, "flag", dictionary={"flag": {"Levels": {"true": "a", "True": "b"}}})
-    assert "['TRUE']" in problem and "Levels do not list" in problem
+    assert "'TRUE'" in problem and "Levels do not list" in problem
 
 
 def test_the_tokens_reported_with_the_rule_are_pandas_own_less_the_two_that_mean_missing():
@@ -1029,8 +1309,8 @@ def test_a_number_that_is_not_finite_is_reported_never_raised():
     frame = _people(status=[1.0, float("inf"), 2.0], score=[1.0, float("-inf"), 3.0])
     dictionary = {"status": {"Levels": {"1": "one", "2": "two"}}, "score": {"Units": "points"}}
     problems = pt.check_dictionary(frame, dictionary)
-    assert any("'status'" in p and "not finite" in p and "['inf']" in p for p in problems)
-    assert any("'score'" in p and "not finite" in p and "['-inf']" in p for p in problems)
+    assert any("'status'" in p and "not finite" in p and "'inf'" in p for p in problems)
+    assert any("'score'" in p and "not finite" in p and "'-inf'" in p for p in problems)
     with pytest.raises(pt.ParticipantColumnError, match="not finite"):
         pt.participant_column(frame, "status", dictionary=dictionary)
 
@@ -1053,7 +1333,7 @@ def test_a_token_in_an_undescribed_numbers_column_of_a_text_file_is_reported(tmp
                [["a", "31", "x", "lives alone"], ["a", "NA", "y", "NA"], ["b", "40.5", "x", "with family"]],
                dictionary)
     (problem,) = pt.validate_text_file_tokens(tmp_path)
-    assert "'age'" in problem and "['NA']" in problem and "1 row(s) of 1 participant(s)" in problem
+    assert "'age'" in problem and "'NA'" in problem and "1 row(s) of 1 participant(s)" in problem
     assert pt.MISSING_RULE in problem and "Units" in problem
     # the undescribed text column holding NA beside words is text, and not reported
     assert "'note'" not in problem
@@ -1066,4 +1346,97 @@ def test_a_parquet_file_and_a_described_column_are_left_to_their_own_checks(tmp_
     (tmp_path / "participants.parquet").unlink()
     _text_root(tmp_path, "tsv", ["participant_id", "age"], [["a", "31"], ["b", "NA"]], {"age": {"Units": "years"}})
     assert pt.validate_text_file_tokens(tmp_path) == []  # column_problems reports it
-    assert any("'age'" in p and "['NA']" in p for p in pt.validate_participants_dictionary(tmp_path))
+    assert any("'age'" in p and "'NA'" in p for p in pt.validate_participants_dictionary(tmp_path))
+
+
+# --- a column participants.json gives Format date, read by the rule of the three date columns ---------------
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_date_format_column_of_a_text_file_is_read_by_the_rule_of_the_date_columns(tmp_path, fmt):
+    """``2025`` is not 1 January, nor ``2025-2-8`` the 8th of February: each is refused with its row named, in the
+    words of ``timestamp``'s refusal, and the frame keeps them as written."""
+    written = ["2025-02-17", "2025", "2025-02", "2025/02/18", "2025.02.18", "2025-2-8"]
+    _text_root(tmp_path, fmt, ["participant_id", "visit_date"], [[f"sub-00{i}", v] for i, v in enumerate(written)],
+               {"visit_date": {"Description": "the visit", "Format": "date"}})
+    frame = pt.read_participants(tmp_path)
+    assert frame["visit_date"].tolist() == written
+    [problem] = pt.check_dictionary(frame, pt.read_dictionary(tmp_path))
+    assert problem == (
+        "participants column 'visit_date' has Format 'date' and holds a value that is not a calendar date in ISO 8601 "
+        "without a time zone on 5 row(s): row 2 ('2025'), row 3 ('2025-02'), row 4 ('2025/02/18'), "
+        "row 5 ('2025.02.18'), row 6 ('2025-2-8'), counting the first row of values as row 1. Write each date in "
+        "full, as 2025-02-18 or 20250218")
+    with pytest.raises(pt.ParticipantColumnError, match=r"row 2 \('2025'\)"):
+        pt.participant_column(frame, "visit_date", dictionary=pt.read_dictionary(tmp_path))
+
+
+def test_a_date_format_column_of_years_alone_is_read_as_text_and_refused_not_as_numbers(tmp_path):
+    _text_root(tmp_path, "csv", ["participant_id", "wave"], [["sub-001", "2025"], ["sub-002", "2026"]],
+               {"wave": {"Format": "date"}})
+    frame = pt.read_participants(tmp_path)
+    assert frame["wave"].tolist() == ["2025", "2026"]
+    [problem] = pt.check_dictionary(frame, pt.read_dictionary(tmp_path))
+    assert "on 2 row(s): row 1 ('2025'), row 2 ('2026'), counting the first row of values as row 1" in problem
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_conforming_date_format_column_of_a_text_file_reads_as_before(tmp_path, fmt):
+    _text_root(tmp_path, fmt, ["participant_id", "visit_date"],
+               [["sub-001", "2025-02-17"], ["sub-002", "20250218"], ["sub-003", "n/a"]],
+               {"visit_date": {"Format": "date"}})
+    frame = pt.read_participants(tmp_path)
+    dictionary = pt.read_dictionary(tmp_path)
+    assert pt.check_dictionary(frame, dictionary) == []
+    read = pt.participant_column(frame, "visit_date", dictionary=dictionary)
+    assert read.kind == pt.DATETIME
+    assert read.values.tolist()[:2] == [pd.Timestamp("2025-02-17"), pd.Timestamp("2025-02-18")]
+    assert pd.isna(read.values.iloc[2])
+
+
+def test_a_date_format_column_a_parquet_file_stores_as_text_is_held_to_the_same_rule(tmp_path):
+    """Its dates are not typed, so they are read from what is written, as a tsv or csv's are; a parquet file has no
+    header line, and the rows are counted from the first row of values."""
+    written = ["2025-02-17", "2025", "2025/02/18", "2025-02-18T09:30:00Z"]
+    pd.DataFrame({"participant_id": [f"sub-00{i}" for i in range(len(written))], "visit_date": written}).to_parquet(
+        tmp_path / "participants.parquet", index=False)
+    (tmp_path / "participants.json").write_text(json.dumps({"visit_date": {"Format": "date"}}), encoding="utf-8",
+                                                newline="\n")
+    frame = pt.read_participants(tmp_path)
+    assert frame["visit_date"].tolist() == written
+    [problem] = pt.check_dictionary(frame, pt.read_dictionary(tmp_path))
+    assert ("on 3 row(s): row 2 ('2025'), row 3 ('2025/02/18'), row 4 ('2025-02-18T09:30:00Z'), counting the first "
+            "row of values as row 1.") in problem
+    assert "header" not in problem
+    with pytest.raises(pt.ParticipantColumnError, match="not a calendar date in ISO 8601"):
+        pt.participant_column(frame, "visit_date", dictionary=pt.read_dictionary(tmp_path))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "tsv"])
+def test_a_row_of_a_text_file_has_one_number_in_every_message_about_its_dates(tmp_path, fmt):
+    """The second row of values is row 2 whether ``timestamp`` or a column given ``Format`` ``date`` is at fault, and
+    each message says how the rows are counted."""
+    _text_root(tmp_path, fmt, ["participant_id", "timestamp", "visit_date"],
+               [["sub-001", "2025-02-18", "2025-02-18"], ["sub-002", "03/04/2025", "2025/02/18"]],
+               {"visit_date": {"Format": "date"}})
+    [timestamp] = pt.validate_participants_file(tmp_path)
+    assert "on 1 row(s): row 2 ('03/04/2025'), counting the first row of values as row 1." in timestamp
+    _text_root(tmp_path, fmt, ["participant_id", "timestamp", "visit_date"],
+               [["sub-001", "2025-02-18", "2025-02-18"], ["sub-002", "2025-03-04", "2025/02/18"]])
+    [visit] = pt.check_dictionary(pt.read_participants(tmp_path), pt.read_dictionary(tmp_path))
+    assert "on 1 row(s): row 2 ('2025/02/18'), counting the first row of values as row 1." in visit
+
+
+@pytest.mark.parametrize("stored", ["datetime64", "date32"])
+def test_a_date_format_column_a_parquet_file_types_is_unchanged(tmp_path, stored):
+    days = pd.to_datetime(["2025-02-17", "2025-02-18", None])
+    values = days if stored == "datetime64" else pd.Series(days).dt.date.astype(object).where(days.notna(), None)
+    pd.DataFrame({"participant_id": ["sub-001", "sub-002", "sub-003"], "visit_date": values}).to_parquet(
+        tmp_path / "participants.parquet", index=False)
+    (tmp_path / "participants.json").write_text(json.dumps({"visit_date": {"Format": "date"}}), encoding="utf-8",
+                                                newline="\n")
+    frame = pt.read_participants(tmp_path)
+    dictionary = pt.read_dictionary(tmp_path)
+    assert pt.check_dictionary(frame, dictionary) == []
+    read = pt.participant_column(frame, "visit_date", dictionary=dictionary)
+    assert read.values.tolist()[:2] == [pd.Timestamp("2025-02-17"), pd.Timestamp("2025-02-18")]

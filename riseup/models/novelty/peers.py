@@ -20,7 +20,12 @@ label. This module is the one reader of them, for both consumers:
   population comparator's quantile cells. A value equal to a cut point goes to the upper band; tied cut points leave a
   band empty, which the consumers count.
   Defined in ``riseup.preprocessing.tables.bands`` (the matching of a study's controls bands people by the same rule)
-  and re-exported here.
+  and re-exported here;
+- :func:`split_cut_points` and :func:`cuts_in_force`: where a banded column's cut points come from. By default the
+  bands are the quantiles of the values of the people read. A spec's ``"cuts": "split"`` (:data:`CUTS_FROM_SPLIT`)
+  takes the cut points the split's freeze record holds in place of them
+  (``outcomes.split_files.recorded_cut_points``), so that the peers are banded as the study banded people when it drew
+  the split: matched its controls, say. A record that does not hold them is refused, never replaced by a cut made here.
 
 It names no cohort and no column: which sets, which columns and how many bands come from the experiment spec.
 Nothing here writes.
@@ -44,25 +49,33 @@ from tqdm.auto import tqdm
 
 from riseup.preprocessing import schema
 from riseup.preprocessing.io import canonical, paths, processes
+from riseup.preprocessing.outcomes import split_files
 from riseup.preprocessing.outcomes import splits as split_rules
 from riseup.preprocessing.tables.bands import band_of, cut_points
 from riseup.preprocessing.windowing import stream
 from riseup.preprocessing.windowing.features import day as day_features
 
 __all__ = [
+    "CUTS_FROM_PEERS",
+    "CUTS_FROM_SPLIT",
     "PEER_SETS",
     "READ_TABLES",
     "REFUSED_COLUMNS",
     "PeerDays",
     "PeerPlan",
     "band_of",
+    "check_cuts",
     "check_sets",
     "covariates",
     "covariates_fingerprint",
     "cut_points",
+    "cuts_from",
+    "cuts_in_force",
+    "hashed_cut_points",
     "plan",
     "price",
     "read",
+    "split_cut_points",
 ]
 
 #: The split's sets a state task never scores (``outcomes.splits.PRETRAIN_SETS`` but ``pretrain_held_out``): whom a
@@ -76,6 +89,11 @@ READ_TABLES: tuple[str, ...] = ("epochs", "intervals")
 #: The participants columns :func:`covariates` refuses, by name: the label span and state (``schema``), so no label of
 #: a peer is read through the back door of a covariate, and the value a session-mode label file carries.
 REFUSED_COLUMNS: tuple[str, ...] = (*schema.LABEL_SPAN_COLUMNS, schema.LABEL_STATE_COLUMN, schema.LABEL_VALUE_COLUMN)
+
+#: Where a banded column's cut points come from (:func:`cuts_from`): the quantiles of the values of the people read,
+#: which a spec asks for by saying nothing, or the split's freeze record, by ``"cuts": "split"``.
+CUTS_FROM_PEERS: str = "peers"
+CUTS_FROM_SPLIT: str = "split"
 
 _PID = schema.PARTICIPANT_ID_COLUMN
 
@@ -141,7 +159,6 @@ def plan(root: paths.StorePath, *, split: str, sets: t.Any, epoch_length_s: int,
         ``sets`` not :func:`check_sets`'s form, or ``seed`` given without ``sample_shards`` or the reverse.
     """
     from riseup.models.novelty import common_mode
-    from riseup.preprocessing.outcomes import split_files
 
     chosen = tuple(check_sets(sets))
     if (sample_shards is None) != (seed is None):
@@ -431,3 +448,85 @@ def covariates_fingerprint(root: paths.StorePath, columns: t.Sequence[str], *, f
 
     frame = participants_table.read_participants(root, filesystem=filesystem)
     return participants_table.columns_fingerprint(frame, [_PID, *columns], {"columns": list(columns)})
+
+
+def check_cuts(value: t.Any, *, field: str) -> str:
+    """A banded column's optional ``cuts``, checked: :data:`CUTS_FROM_SPLIT` is its one value, since a spec that wants
+    the peers' own quantiles leaves the key out. The one rule for the common-mode term's strata and the population
+    comparator's ``quantiles`` cells; ``field`` names the field in the error.
+
+    Raises
+    ------
+    ValueError
+        Any other value.
+    """
+    if value != CUTS_FROM_SPLIT:
+        raise ValueError(f"{field} is {CUTS_FROM_SPLIT!r} (the cut points the split's freeze record holds), or left "
+                         f"out for the peers' own quantiles, got {value!r}")
+    return CUTS_FROM_SPLIT
+
+
+def cuts_from(banded: t.Mapping[str, t.Any]) -> str:
+    """Where the cut points of a banded column (``{"column": ..., "groups": ..., "cuts"?: "split"}``) come from:
+    :data:`CUTS_FROM_SPLIT` or :data:`CUTS_FROM_PEERS`."""
+    return CUTS_FROM_SPLIT if banded.get("cuts") == CUTS_FROM_SPLIT else CUTS_FROM_PEERS
+
+
+def split_cut_points(root: paths.StorePath, *, split: str, banded: t.Iterable[t.Mapping[str, t.Any]],
+                     filesystem=None) -> dict[str, list[float]] | None:
+    """The cut points the split's freeze record holds for each column of ``banded`` that asks for them
+    (:func:`cuts_from`), by column; ``None``, reading nothing, where none does.
+
+    Raises
+    ------
+    ValueError
+        The split has no freeze record, its provenance holds no such cut points, or their number is not the bands
+        asked for (``split_files.read_frozen_split``, ``split_files.recorded_cut_points``).
+    """
+    asked = [b for b in banded if cuts_from(b) == CUTS_FROM_SPLIT]
+    if not asked:
+        return None
+    frozen = split_files.read_frozen_split(root, split, filesystem=filesystem)
+    return {b["column"]: list(split_files.recorded_cut_points(frozen, b["column"], groups=int(b["groups"])))
+            for b in asked}
+
+
+def hashed_cut_points(banded: t.Iterable[t.Mapping[str, t.Any]],
+                      cut_points_of_split: t.Mapping[str, t.Sequence[float]] | None) -> dict[str, t.Any]:
+    """What a term's or a comparator's identity holds of the split's cut points: ``{"split_cut_points": {<column>:
+    [...]}}``, the values themselves, since a split's id hashes who is in which set and nothing of its provenance; an
+    empty mapping where no column asks for them, so an identity without them is the one it was.
+
+    Raises
+    ------
+    ValueError
+        Cut points missing for a column that asks for them, or given for one that does not: the id would not say what
+        banded the people, or would hash what nothing reads.
+    """
+    asked = {b["column"] for b in banded if cuts_from(b) == CUTS_FROM_SPLIT}
+    given = dict(cut_points_of_split or {})
+    if asked != set(given):
+        raise ValueError(f"the identity hashes the split's cut points of the columns banded by them, {sorted(asked)}, "
+                         f"and was given those of {sorted(given)}")
+    return {"split_cut_points": {c: [float(v) for v in given[c]] for c in sorted(given)}} if given else {}
+
+
+def cuts_in_force(banded: t.Mapping[str, t.Any], values: np.ndarray,
+                  cut_points_of_split: t.Mapping[str, t.Sequence[float]] | None) -> np.ndarray:
+    """The cut points a banded column's people are banded at: the split's (:func:`split_cut_points`) where ``banded``
+    asks for them, else the quantiles of ``values``, the people's own (:func:`cut_points`). The one place the two part.
+
+    Raises
+    ------
+    ValueError
+        The split's cut points asked for and not given (they are never replaced by the values' own), or no value to
+        band.
+    """
+    column, groups = banded["column"], int(banded["groups"])
+    if cuts_from(banded) == CUTS_FROM_PEERS:
+        return cut_points(values, groups)
+    if column not in (cut_points_of_split or {}):
+        raise ValueError(f"{column!r} is banded at the split's cut points, and they were not given")
+    if np.isnan(np.asarray(values, dtype="float64")).all():
+        raise ValueError(f"no value of {column!r} to band: every value is missing")
+    return np.asarray(cut_points_of_split[column], dtype="float64")

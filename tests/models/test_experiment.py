@@ -76,10 +76,94 @@ def test_rungs_runs_a_subset_and_records_only_it():
     ({"rungs": {"h": {"model": "causal_transformer", "sources": ["calendar"]}}}, "not a supervised model"),
     ({"rungs": {"h": {"model": "hgb", "sources": ["weather"]}}}, "unknown source"),
     ({"rungs": {"bad name": {"model": "dummy_random"}}}, "rung name"),
+    # metrics holds its two keys and no other, its report a list of names.
+    ({"metrics": {"report": ["auroc"], "threshold_policy": None, "bootstrap": 5}},
+     r"unknown key\(s\) \['bootstrap'\] in metrics; metrics holds \['report', 'threshold_policy'\]"),
+    ({"metrics": {"report": ["auroc"], "treshold_policy": {"policy": "fixed", "value": 0.3}}},
+     r"unknown key\(s\) \['treshold_policy'\]"),
+    ({"metrics": {"report": "auroc", "threshold_policy": None}}, "metrics.report is a list of metric names"),
+    ({"metrics": {"report": ["auroc", 3], "threshold_policy": None}}, "metrics.report is a list of metric names"),
+    # bootstrap's resamples and seed are whole numbers, never negative, checked when the spec is read.
+    ({"bootstrap": {"n": "200", "seed": 0}}, r"bootstrap.n must be a whole number >= 0"),
+    ({"bootstrap": {"n": 200.5, "seed": 0}}, r"bootstrap.n must be a whole number >= 0"),
+    ({"bootstrap": {"n": -1, "seed": 0}}, r"bootstrap.n must be a whole number >= 0"),
+    ({"bootstrap": {"n": True, "seed": 0}}, r"bootstrap.n must be a whole number >= 0"),
+    ({"bootstrap": {"n": None, "seed": 0}}, r"bootstrap.n must be a whole number >= 0"),
+    ({"bootstrap": {"n": 200, "seed": False}}, r"bootstrap.seed must be a whole number >= 0"),
+    ({"bootstrap": {"n": 200, "seed": 1.5}}, r"bootstrap.seed must be a whole number >= 0"),
+    ({"bootstrap": {"n": 200, "seed": "0"}}, r"bootstrap.seed must be a whole number >= 0"),
+    ({"bootstrap": {"n": 200, "seed": -3}}, r"bootstrap.seed must be a whole number >= 0"),
 ])
 def test_a_spec_that_cannot_run_as_written_is_refused_naming_the_field(change, message):
     with pytest.raises(ex.ExperimentError, match=message):
         ex.load_experiment(_raw(**change))
+
+
+_SVC, _LOGREG = "sklearn.svm.SVC", "sklearn.linear_model.LogisticRegression"
+
+
+@pytest.mark.parametrize("model", ex.GENERIC_MODELS)
+@pytest.mark.parametrize("rung", [
+    {},
+    {"params": {"estimator_params": {"C": 1.0}}},
+    {"search": {"method": "grid", "seed": 0, "parameters": {"scale": {"values": [True, False]}}}},
+    {"search": {"method": "grid", "seed": 0, "parameters": {"estimator": {"values": [_SVC, _LOGREG]}}}},
+    {"search": {"method": "grid", "seed": 0, "one_of": [{"estimator": {"value": _SVC}},
+                                                        {"estimator": {"value": _LOGREG}}]}},
+], ids=["plain", "arguments-only", "search-without-it", "searched", "one-of"])
+def test_a_scikit_learn_rung_that_names_no_estimator_is_refused_when_the_spec_is_loaded(model, rung):
+    """What the rung outputs is asked of the estimator its params name, so each names one, whatever its search draws.
+    Read by ``ex._rungs`` for both generic models: the regressor's task kind is not this spec's."""
+    from riseup import experiments
+
+    kind = "regression" if model == "sklearn_regressor" else "binary"
+    body = {"r": {"model": model, "sources": ["calendar"], **rung}}
+    with pytest.raises(ex.ExperimentError, match=f"rung 'r': model '{model}' names its scikit-learn estimator in params"):
+        ex._rungs(body, 0, task_kind=kind)
+    if model == "sklearn":
+        with pytest.raises(experiments.SpecRefused, match="give each a rung of its own"):
+            experiments.load(_raw(rungs=body))
+
+
+def test_a_scikit_learn_rung_that_names_its_estimator_loads_and_never_searches_it():
+    from riseup import experiments
+
+    rung = {"model": "sklearn", "sources": ["calendar"], "params": {"estimator": _SVC}}
+    searched = {**rung, "search": {"method": "grid", "seed": 0,
+                                   "parameters": {"estimator_params.C": {"values": [1.0, 2.0]}}}}
+    assert [r.name for r in experiments.load(_raw(rungs={"a": rung, "b": searched})).rungs] == ["a", "b"]
+    both = {**rung, "search": {"method": "grid", "seed": 0, "parameters": {"estimator": {"values": [_SVC, _LOGREG]}}}}
+    with pytest.raises(ex.ExperimentError, match="search names estimator, which the rung's params also fix"):
+        ex.load_experiment(_raw(rungs={"r": both}))
+
+
+def test_no_resample_is_a_bootstrap_with_no_interval_and_a_spec_within_the_rules_records_what_it_did():
+    """``bootstrap.n`` 0 is admitted (the scores, with no interval); ``metrics`` written with its two keys, or with
+    its report alone, records the two keys as before, so a spec the new checks admit keeps its id (the one it had
+    before the checks)."""
+    assert ex.load_experiment(_raw(bootstrap={"n": 0, "seed": 0})).raw["bootstrap"] == {"n": 0, "seed": 0}
+    both = ex.load_experiment(_raw())
+    alone = ex.load_experiment(_raw(metrics={"report": ["auroc"]}))
+    assert both.raw["metrics"] == alone.raw["metrics"] == {"report": ["auroc"], "threshold_policy": None}
+    assert _analysis_id(both) == _analysis_id(alone) == "ex-b478253ddc91622f"
+    assert ex.METRICS_FIELDS == ("report", "threshold_policy")
+
+
+@pytest.mark.parametrize("change, message", [
+    # Every experiment reports at least one metric, and none twice: refused when the spec is loaded.
+    ({"metrics": {"report": [], "threshold_policy": None}}, "no metric asked for"),
+    ({"metrics": {"report": ["auroc", "auroc"], "threshold_policy": None}}, "a metric is named twice"),
+    # The level a round's selection score reads at, one of analysis.selection.LEVELS.
+    ({"selection": {"metric": "auroc", "level": "persons"}},
+     r"selection.level must be one of \['unit', 'person', 'participant'\], got 'persons'"),
+    ({"selection": {"metric": "auroc", "level": "episode"}}, r"selection.level must be one of"),
+])
+def test_a_spec_the_scoring_would_refuse_is_refused_when_it_is_loaded(change, message):
+    """Refused by ``riseup.experiments.load``, which every runner and ``--dry-run`` call, never after the rounds."""
+    from riseup import experiments
+
+    with pytest.raises(experiments.SpecRefused, match=message):
+        experiments.load(_raw(**change))
 
 
 def test_a_required_field_has_no_default():
@@ -343,10 +427,19 @@ def test_an_embeddings_source_is_checked_against_its_run_at_planning(tmp_path):
         ex._check_embeddings(tmp_path, source, hourly_week, run_id=run_id, filesystem=None)
 
 
+#: A build that never recorded itself as finished, by its id: on the root an open build record, in a run's spec its
+#: ``unfinished_build_id``.
+UNFINISHED = "unfinished:"
+
+
 @pytest.mark.parametrize("made_from, root_build, refused", [
-    ("a" * 32, "b" * 32, True), ("a" * 32, "a" * 32, False), (None, "b" * 32, False), ("a" * 32, None, False)])
+    ("a" * 32, "b" * 32, True), ("a" * 32, "a" * 32, False), (None, "b" * 32, False), ("a" * 32, None, False),
+    # A build that never recorded itself as finished is a build, on either side.
+    ("a" * 32, UNFINISHED + "b" * 32, True), (UNFINISHED + "a" * 32, "b" * 32, True),
+    (UNFINISHED + "a" * 32, UNFINISHED + "a" * 32, False), (UNFINISHED + "a" * 32, "a" * 32, False)])
 def test_an_embeddings_run_from_another_build_is_refused_at_planning(tmp_path, made_from, root_build, refused):
-    """As a feature set is (``tabular.check_store``): either build unknown is accepted (``canonical.is_other_build``)."""
+    """As a feature set is (``tabular.check_store``): either build unknown is accepted (``canonical.is_other_build``),
+    and either build may be one that never recorded itself as finished."""
     from riseup.models.data import tabular
     from riseup.models.tasks import spec as task_spec
     from riseup.preprocessing.io import canonical
@@ -356,16 +449,25 @@ def test_an_embeddings_run_from_another_build_is_refused_at_planning(tmp_path, m
     hourly_week = task_spec.UnitSpec(epoch_length_s=3600, length=7, step_size=7, max_gap_days=1, anchor="calendar")
     directory = tmp_path / "runs" / run_id
     directory.mkdir(parents=True)
+    read = {}
+    if made_from is not None:
+        read = ({"unfinished_build_id": made_from.removeprefix(UNFINISHED)} if made_from.startswith(UNFINISHED)
+                else {"canonical_build_id": made_from})
+        made_from = made_from.removeprefix(UNFINISHED)
     manifest = {"status": "complete", "output_kind": "embedding", "n_parts": 0,
-                "spec": {"model": {"key": "moment_small"}, "data": {"epoch_length_s": 3600, "window_len": 7},
-                         **({} if made_from is None else {"canonical_build_id": made_from})}}
+                "spec": {"model": {"key": "moment_small"}, "data": {"epoch_length_s": 3600, "window_len": 7}, **read}}
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+    complete = True
     if root_build is not None:
+        complete = not root_build.startswith(UNFINISHED)
+        root_build = root_build.removeprefix(UNFINISHED)
         canonical.build_record_path(tmp_path).parent.mkdir(parents=True)
-        canonical.build_record_path(tmp_path).write_text(json.dumps({"build_id": root_build, "complete": True}),
+        canonical.build_record_path(tmp_path).write_text(json.dumps({"build_id": root_build, "complete": complete}),
                                                          encoding="utf-8", newline="\n")
     if refused:
-        with pytest.raises(ex.ExperimentError, match=f"build {made_from}.*rebuilt \\(build {root_build}\\)"):
+        since = ("the tables have since been rebuilt" if complete
+                 else "another build of the tables has been started since")
+        with pytest.raises(ex.ExperimentError, match=f"build {made_from}.*{since} \\(build {root_build}\\)"):
             ex._check_embeddings(tmp_path, source, hourly_week, run_id=run_id, filesystem=None)
     else:
         ex._check_embeddings(tmp_path, source, hourly_week, run_id=run_id, filesystem=None)

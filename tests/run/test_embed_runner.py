@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import pathlib
 
 import pytest
@@ -91,6 +92,23 @@ def test_the_dry_run_prices_and_reads_no_epoch_and_loads_no_weights(root, tmp_pa
     assert reported["run_id"].startswith("predict-")
 
 
+def test_the_plan_names_each_step_the_adapter_takes_before_the_model(root, tmp_path, monkeypatch, capsys):
+    """What the run's spec records about how a series is fed (``resampled_to``, ``shift``) the plan says in words: a
+    resampling model's length on the ``embedder`` line (MantisV2), and a ``shift`` line where the adapter subtracts a
+    value from each series first (TimesFM 2.5); neither for a model that takes no such step."""
+    assert _main(root, _spec(tmp_path), "--dry-run") == 0
+    plain = capsys.readouterr().out
+    assert f"  embedder       : {_fake.KEY} {{'pooling': 'summary'}}\n" in plain and "  shift " not in plain
+    monkeypatch.setattr(_fake.FakeEmbedder, "RESAMPLES_TO", 64)
+    monkeypatch.setattr(_fake.FakeEmbedder, "RESAMPLE_METHOD", "linear_half_pixel")
+    monkeypatch.setattr(_fake.FakeEmbedder, "SHIFTS_BY", "first_observed")
+    assert _main(root, _spec(tmp_path), "--dry-run") == 0
+    stepped = capsys.readouterr().out
+    assert (f"  embedder       : {_fake.KEY} {{'pooling': 'summary'}}, each series resampled to 64\n"
+            "  shift          : each measure's first recorded value in the window is subtracted before the model\n"
+            "  channels       : ") in stepped
+
+
 def test_a_dry_run_says_what_a_run_would_be_refused_for_and_still_plans(root, tmp_path, monkeypatch, capsys):
     def absent(key, **_):
         raise weights.WeightsUnavailable("not in the local cache")
@@ -102,6 +120,42 @@ def test_a_dry_run_says_what_a_run_would_be_refused_for_and_still_plans(root, tm
     refused = capsys.readouterr().err
     assert "--download-weights" in refused and "are not on this machine" in refused
     assert _predict_runs(root) == []
+
+
+def test_the_completion_line_gives_both_reasons_a_window_gets_no_vector(root, tmp_path, monkeypatch, capsys):
+    """A window gets no vector for a channel never recorded, or, under MOMENT and PAT, for no block of a channel
+    recorded whole: the line counts them under both reasons."""
+    from riseup.models.foundation import cache
+
+    def computed(plan, **_):
+        return {"status": "complete", "n_windows": 10, "n_embedded": 7, "n_not_embeddable": 3,
+                "run_dir": f"runs/{plan.run_id}"}
+
+    monkeypatch.setattr(cache, "compute", computed)
+    assert _main(root, _spec(tmp_path)) == 0
+    printed = capsys.readouterr().out
+    assert ("complete: 7 of 10 windows embedded; 3 given no vector and counted: a channel never recorded in the "
+            "window, or, for a model that reads blocks of values (MOMENT, PAT), no block of a channel recorded whole"
+            in printed)
+
+
+def test_weights_not_cached_are_refused_naming_the_commands_option_and_one_unit(root, tmp_path, monkeypatch,
+                                                                                capsys):
+    """The command names its own option, never the Python call the function's message names, and gives the size
+    once, in the unit of every other size it prints."""
+    def not_cached(key, **_):
+        raise weights.WeightsNotCached(f"the {key!r} checkpoint (test/fake at 000000000000, 0.0 MiB) is not in the "
+                                       f"local cache. Download it with riseup.models.foundation.weights.download("
+                                       f"{key!r}), or pass download=True.")
+
+    monkeypatch.setattr(weights, "resolve", not_cached)
+    assert _main(root, _spec(tmp_path), "--dry-run") == 0
+    printed = capsys.readouterr().out
+    line = next(text for text in printed.splitlines() if text.startswith("would be refused : set fake:"))
+    assert line.endswith(f"set fake: {_fake.KEY}'s weights (0.0 MiB, on Hugging Face as test/fake at 000000000000) "
+                         "are not on this machine. Pass --download-weights to fetch them, or --weights-dir with a "
+                         "copy made by hand.")
+    assert "weights.download" not in line and "download=True" not in line and " MB" not in line
 
 
 def test_a_repository_this_account_cannot_read_fails_the_set_in_plain_words(root, tmp_path, monkeypatch, capsys):
@@ -351,3 +405,165 @@ def test_a_set_the_computer_ran_out_of_memory_for_is_said_plainly_and_recorded(r
     assert _main(root, _spec(tmp_path), outcome=outcome, monkeypatch=monkeypatch) == 1
     assert "FAILED: set fake: the arrays would hold 9 GiB" in capsys.readouterr().err
     assert _entry.OUT_OF_MEMORY_KEY not in json.loads(outcome.read_text(encoding="utf-8"))
+
+
+def test_the_experiments_plan_gives_a_window_with_no_vector_the_same_reasons():
+    """``riseup.run.experiment`` prints the plan's count of windows given no vector with the words this runner's
+    completion line uses (``models.foundation.base.NOT_EMBEDDABLE_WORDS``), never its own single reason."""
+    import inspect
+
+    from riseup.run import experiment
+
+    source = inspect.getsource(experiment._print_plan)
+    assert "base.NOT_EMBEDDABLE_WORDS" in source and "(a channel never" not in source
+
+
+def test_one_registration_covers_every_run_of_the_command_and_none_starts_under_a_held_marker(root, tmp_path,
+                                                                                              monkeypatch, capsys):
+    """Between two rounds of a fitted set nothing would be read, and a short writer (a label file, a split) could
+    start there: the run registers once, for every set and round it computes, under ``runs/``. While a run holds the
+    dataset's marker it refuses before computing anything (exit 4)."""
+    from riseup.models.foundation import cache
+    from riseup.preprocessing.io import run_marker
+
+    _fake.register_fitted(monkeypatch)
+    fitted = {**copy.deepcopy(SET), "embedder": _fake.FITTED_KEY}
+    rungs = {"probe": {"model": "logreg", "params": {"C": 1.0}, "sources": ["embeddings:fitted"]},
+             "floor": {"model": "dummy_prior", "sources": []}}
+    spec = kr.spec(tmp_path, "nested_cv", "holdout", rungs=rungs, embedding_sets={"fitted": fitted})
+    with run_marker.hold(root, command="python -m riseup.run.labels --overwrite"):
+        assert _main(root, spec) == _entry.EXIT_RUN_IN_PROGRESS
+    assert "REFUSING TO START: Another run is writing this dataset" in capsys.readouterr().err
+    assert not (root / "runs").exists() or not list((root / "runs").iterdir())
+
+    seen = []
+    compute = cache.compute
+
+    def watched(plan, **kwargs):
+        seen.append([(path, record["run_directory"], record["reads"]) for path, record in run_marker.read_readers(root)])
+        return compute(plan, **kwargs)
+
+    monkeypatch.setattr(cache, "compute", watched)
+    assert _main(root, spec) == 0
+    assert len(seen) > 1 and all(registered == seen[0] for registered in seen)
+    ((_, directory, reads),) = seen[0]
+    assert directory == str(root / "runs") and reads["tables"] is True
+    assert not (root / run_marker.READING).exists()
+
+
+#: An experiment's command line, as a registration names it.
+_EXPERIMENT = "python -m riseup.run.experiment --data-root root --experiment experiment.json"
+
+
+def test_overwriting_a_complete_set_is_refused_while_an_experiment_reads_it(root, tmp_path, capsys):
+    """``--overwrite`` would clear a run an experiment is reading: it refuses before touching it (exit 4), naming the
+    run and the experiment, and the run is left as it was."""
+    from riseup.preprocessing.io import run_marker
+
+    spec = _spec(tmp_path)
+    assert _main(root, spec) == 0
+    (run_dir,) = _predict_runs(root)
+    before = sorted((p.relative_to(run_dir), p.stat().st_size) for p in run_dir.rglob("*") if p.is_file())
+    capsys.readouterr()
+    reads = run_marker.parts(tables=True, embeddings=[run_dir.name])
+    with run_marker.reading(root, command=_EXPERIMENT, run_directory=root / "runs", reads=reads):
+        assert _main(root, spec, "--overwrite") == _entry.EXIT_RUN_IN_PROGRESS
+    err = capsys.readouterr().err
+    assert "REFUSING TO START: A model run is reading" in err and f"embedding run '{run_dir.name}'" in err
+    assert _EXPERIMENT in err
+    assert sorted((p.relative_to(run_dir), p.stat().st_size) for p in run_dir.rglob("*") if p.is_file()) == before
+    assert runs.read_manifest(run_dir)["status"] == "complete"
+    assert run_marker.read_marker(root) is None and not (root / run_marker.READING).exists()
+
+
+def test_while_a_complete_set_is_replaced_no_experiment_starts_reading_it_and_no_other_command_writes(
+        root, tmp_path, monkeypatch):
+    """The dataset's marker is held for the run, saying it writes that set: an experiment reading the set refuses, one
+    reading another set starts, and every other writer refuses, as under any held marker."""
+    from riseup.models.foundation import cache
+    from riseup.preprocessing.io import run_marker
+
+    spec = _spec(tmp_path)
+    assert _main(root, spec) == 0
+    (run_dir,) = _predict_runs(root)
+    seen = []
+    compute = cache.compute
+
+    def watched(plan, **kwargs):
+        seen.append((run_marker.read_marker(root) or {}).get("writes"))
+        with pytest.raises(run_marker.RunInProgress, match=f"embedding run '{plan.run_id}', which this run reads"):
+            with run_marker.reading(root, command=_EXPERIMENT,
+                                    reads=run_marker.parts(tables=True, embeddings=[plan.run_id])):
+                pytest.fail("an experiment started reading a set being replaced")
+        with run_marker.reading(root, command=_EXPERIMENT,
+                                reads=run_marker.parts(tables=True, embeddings=["predict-0123456789abcdef"])):
+            pass  # another set: read beside it
+        with pytest.raises(run_marker.RunInProgress):
+            with run_marker.hold(root, command="python -m riseup.run.labels", writes=run_marker.parts(labels=["x"])):
+                pytest.fail("a label file was written while the folder's marker was held")
+        return compute(plan, **kwargs)
+
+    monkeypatch.setattr(cache, "compute", watched)
+    assert _main(root, spec, "--overwrite") == 0
+    assert seen == [run_marker.parts(embeddings=[run_dir.name])]
+    assert run_marker.read_marker(root) is None and not (root / run_marker.READING).exists()
+    assert runs.read_manifest(run_dir)["status"] == "complete"
+
+
+def test_a_set_not_yet_computed_holds_no_marker_on_the_folder(root, tmp_path, monkeypatch):
+    """No experiment reads an unfinished set, so computing or resuming one leaves the folder to other writers."""
+    from riseup.models.foundation import cache
+    from riseup.preprocessing.io import run_marker
+
+    seen = []
+    compute = cache.compute
+
+    def watched(plan, **kwargs):
+        seen.append(run_marker.read_marker(root))
+        return compute(plan, **kwargs)
+
+    monkeypatch.setattr(cache, "compute", watched)
+    assert _main(root, _spec(tmp_path)) == 0
+    assert seen == [None]
+    seen.clear()
+    (run_dir,) = _predict_runs(root)
+    manifest = runs.read_manifest(run_dir)
+    runs.write_manifest(run_dir, {**manifest, "status": "running"})  # left unfinished: --overwrite starts it again
+    assert _main(root, _spec(tmp_path), "--overwrite") == 0
+    assert seen == [None]
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="a folder's write permission is not enforced here")
+def test_overwriting_a_complete_set_on_a_folder_it_cannot_mark_is_refused_in_one_line(root, tmp_path, capsys):
+    """``runs/`` can be written but the folder cannot be marked as being written: replacing the set could not keep
+    an experiment off it, so it is refused in one line, no traceback, and the run is left as it was."""
+    spec = _spec(tmp_path)
+    assert _main(root, spec) == 0
+    (run_dir,) = _predict_runs(root)
+    before = sorted((p.relative_to(run_dir), p.stat().st_size) for p in run_dir.rglob("*") if p.is_file())
+    capsys.readouterr()
+    root.chmod(0o555)
+    try:
+        code = _main(root, spec, "--overwrite")
+    finally:
+        root.chmod(0o755)
+    err = capsys.readouterr().err
+    assert code == 1 and "Traceback" not in err
+    assert (f"REFUSED: --overwrite cannot replace a complete set here: the dataset folder {root} cannot be marked as "
+            "being written (Permission denied)") in err
+    assert sorted((p.relative_to(run_dir), p.stat().st_size) for p in run_dir.rglob("*") if p.is_file()) == before
+
+
+def test_mps_for_a_model_that_cannot_run_there_is_refused_before_anything_is_written(root, tmp_path, monkeypatch,
+                                                                                     capsys):
+    """``MPS_PROBLEM``: ``--device mps`` is said by the dry run and refused before a run directory is made, in the
+    one wording ``Embedder.load`` uses."""
+    monkeypatch.setattr(_fake.FakeEmbedder, "MPS_PROBLEM", "a step computes in float64")
+    said = base.mps_problem(_fake.KEY, "a step computes in float64")
+    spec = _spec(tmp_path)
+    assert _main(root, spec, "--dry-run", "--device", "mps") == 0
+    assert f"would be refused : set fake: {said}" in capsys.readouterr().out
+    assert _main(root, spec, "--device", "mps") == 1
+    assert f"REFUSED: set fake: {said}" in capsys.readouterr().err
+    assert _predict_runs(root) == []

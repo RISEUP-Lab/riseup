@@ -20,7 +20,9 @@ On the kept-models fixture root (``tests.experiments._unscorable``, which writes
 - **The floor** (the trivial baseline under a silhouette choice) is fitted and scored
   under every protocol and never competes; under ``inner: "cv"`` it does not stop the run.
 - **A fit that fails** (more clusters than keys) is a model with no model in its round, searched or not.
-- **A classification rung** whose every setting diverges on ``task_select`` is left out the same way.
+- **A classification rung** whose every setting diverges on ``task_select`` is left out the same way, and so is a
+  network (a classifier or a regressor) stopping early on a selection metric it cannot be scored by on its tuning
+  fold.
 - Rerunning and rescoring an experiment with a failed model move no id and refit nothing.
 """
 
@@ -276,6 +278,56 @@ def test_a_classification_rung_whose_every_setting_diverges_is_left_out(tmp_path
     again = _record(flipped, other)
     assert again["runs"]["logreg"][0]["reason"] == entry["reason"]
     assert again["overall_choice"]["per_round"] == record["overall_choice"]["per_round"]
+
+
+def test_a_network_stopping_early_on_a_metric_it_cannot_be_scored_by_is_left_out(tmp_path, monkeypatch):
+    """A network whose every prediction is NaN cannot be scored on its tuning fold by the selection metric: its fit
+    fails as a trial, so it has no model in the round, with the reason, and the round chooses among the others."""
+    pytest.importorskip("torch")
+    from riseup.models.supervised import base as supervised
+
+    root = kr.write_root(tmp_path / "root")
+    kr.build_features(root)
+    monkeypatch.setattr(supervised.SupervisedArrayModel, "_scores",
+                        lambda self, outputs: np.full((outputs.shape[0], 2), np.nan))
+    rungs = {"mlp": {"model": "mlp", "params": kr.MLP, "channels": ["steps"]},
+             "prior": {"model": "dummy_prior", "sources": []}}
+    assert kr.run_experiment(root, kr.spec(tmp_path / "specs", rungs=rungs)) == 0
+    (analysis_id,) = kr.analysis_ids(root)
+    record = _record(root, analysis_id)
+    (entry,) = record["runs"]["mlp"]
+    assert entry["state"] == "failed" and entry["failed_at"] == "selection"
+    assert fit.NOT_SCORED_ON_SELECTION.format(reason="") in entry["reason"]
+    assert record["overall_choice"]["chosen"] == "prior"
+    assert "mlp" not in set(_results(root, analysis_id)["rung"])
+
+
+def test_a_network_regressor_it_cannot_score_is_left_out_too(tmp_path, monkeypatch):
+    """A value task: a network regressor whose every prediction is NaN cannot be scored on its tuning fold by MAE
+    (no rows to score), in its per-epoch report or by its chooser: it has no model in the round, with the reason,
+    and the floor is chosen."""
+    pytest.importorskip("torch")
+    from riseup.models.supervised import base as supervised
+    from tests.experiments import _analyse_roots as ar
+
+    root = kr.write_root(tmp_path / "root")
+    ar.write_value_labels(root, "age")
+    monkeypatch.setattr(supervised.SupervisedArrayRegressor, "_scores",
+                        lambda self, outputs: np.full(outputs.shape[0], np.nan))
+    task = {"task": "trait_supervised", "target_kind": "value", "labelling": "age", "labelling_mode": "session",
+            "level": "session", "unit": dict(kr.TASK["unit"]), "split": kr.SPLIT, "representative": "all"}
+    rungs = {"network": {"model": "mlp_regressor", "params": kr.MLP, "channels": ["steps"]},
+             "floor": {"model": "dummy_mean", "sources": []}}
+    path = kr.spec(tmp_path / "specs", rungs=rungs, task=task, metrics=("mae", "calibration_slope"),
+                   selection={"metric": "mae", "level": "participant"},
+                   level_aggregation={"units": "mean_value", "blocks": "mean"})
+    assert kr.run_experiment(root, path) == 0
+    (analysis_id,) = kr.analysis_ids(root)
+    record = _record(root, analysis_id)
+    (entry,) = record["runs"]["network"]
+    assert entry["state"] == "failed" and entry["failed_at"] == "selection"
+    assert fit.NOT_SCORED_ON_SELECTION.format(reason="no rows to score") in entry["reason"]
+    assert record["overall_choice"]["chosen"] == "floor"
 
 
 # --- a replicated rung ---------------------------------------------------------------------------------------------

@@ -122,9 +122,18 @@ def test_a_default_the_pydantic_model_states_is_the_builders(key):
     default in the Pydantic model would be a second rule."""
     if _spec(key).input_kind == "array" or not _spec(key).needs_labels:
         pytest.importorskip("torch")
+    from riseup.models import domains
+
     builder = _builder_defaults(key)
-    for name, field in _spec(key).params_model.model_fields.items():
+    model = _spec(key).params_model
+    by_count = domains.count_defaults(model, {})
+    for name, field in model.model_fields.items():
         if name not in builder or field.is_required():
+            continue
+        if name in by_count:
+            # A default that depends on a count: the builder leaves it to the domain's declaration (``None``), and
+            # ``fit.resolve_params`` records the value the builder then takes.
+            assert builder[name] is None, (key, name)
             continue
         assert field.get_default(call_default_factory=True) == builder[name], (key, name)
 
@@ -140,6 +149,10 @@ def test_every_builder_default_lies_inside_its_declared_domain(key):
     if _spec(key).input_kind == "array":
         pytest.importorskip("torch")
     defaults = _builder_defaults(key)
+    # A default that depends on a count takes the value the builder takes at the other defaults.
+    by_count = domains.count_defaults(_spec(key).params_model, {})
+    given = {name: value for name, value in defaults.items() if name not in by_count}
+    defaults = {**defaults, **domains.count_defaults(_spec(key).params_model, given)}
     rules = domains.reads(_spec(key).params_model)
     defaults = {name: value for name, value in defaults.items()
                 if name not in rules or defaults[rules[name][0]] in rules[name][1]}
@@ -200,3 +213,101 @@ def test_a_bound_stated_as_scikit_learns_is_scikit_learns_own():
                 f"{model.__name__}.{name}: stated [{found.group(1)}, inf), scikit-learn's is {interval}")
             stated += 1
     assert stated >= 14
+
+
+# --- a setting read only above a count: an LSTM's dropout ----------------------------------------
+
+#: The networks whose dropout torch's nn.LSTM applies between stacked layers only.
+LSTM_KEYS = ("lstm", "lstm_regressor")
+
+
+def _lstm_search(parameters: dict) -> object:
+    ranged = any("distribution" in entry for entry in parameters.values())
+    method = {"method": "random", "n_trials": 4} if ranged else {"method": "grid"}
+    return search.load_search({**method, "seed": 0, "parameters": parameters})
+
+
+@pytest.mark.parametrize("key", LSTM_KEYS)
+def test_an_lstms_dropout_is_read_above_one_layer_and_defaults_to_zero_there_and_to_its_old_value_above(key):
+    """``nn.LSTM`` applies dropout to every stacked layer's output but the last: the domain declares the rule
+    (``read_above``) and a default that depends on the layers, 0 with one, so a default spec carries no setting it
+    ignores, and 0.1 above, so a stacked LSTM fits as it did. ``fit.resolve_params`` records it and the builder takes
+    it, for every count."""
+    pytest.importorskip("torch")
+    from riseup.models import domains, fit
+
+    model = _spec(key).params_model
+    assert domains.reads_above(model) == {"dropout": ("n_layers", 1)}
+    assert model.model_fields["dropout"].default == 0.0 and model.model_fields["n_layers"].default == 1
+    assert "read_above" in model.model_json_schema()["properties"]["dropout"]
+    budget = {name: 1 for name in fit.ARRAY_FIT_SETTINGS}
+    for layers, expected in ((None, 0.0), (1, 0.0), (2, 0.1), (3, 0.1)):
+        given = {} if layers is None else {"n_layers": layers}
+        assert domains.count_defaults(model, given) == {"dropout": expected}, layers
+        assert fit.resolve_params(key, {**budget, **given})["dropout"] == expected, layers
+        built = registry.MODELS.build(key, n_channels=1, epochs_per_day=24, window_len=24, **given)
+        assert built.dropout == expected, layers
+    # A count outside its domain takes the field's own default here; the domain check refuses it, naming the count.
+    assert domains.count_defaults(model, {"n_layers": None}) == {"dropout": 0.0}
+    assert domains.count_defaults(model, {"n_layers": [2]}) == {"dropout": 0.0}
+    # A dropout given is kept, and returned by no default.
+    assert domains.count_defaults(model, {"n_layers": 2, "dropout": 0.0}) == {}
+    assert fit.resolve_params(key, {**budget, "n_layers": 2, "dropout": 0.0})["dropout"] == 0.0
+
+
+@pytest.mark.parametrize("key", LSTM_KEYS)
+@pytest.mark.parametrize("params", [{"dropout": 0.1}, {"dropout": 0.3, "n_layers": 1}])
+def test_a_fixed_dropout_one_layer_would_ignore_is_refused(key, params):
+    """In a rung's params and by the domain's own validator, with the reason and what would be read."""
+    from riseup.models import domains
+
+    words = "dropout is read only when n_layers is above 1, and n_layers is 1 here"
+    with pytest.raises(ValueError, match=words):
+        search.check_domains(None, model=key, params={"max_epochs": 2, **params})
+    with pytest.raises(ValueError, match=words):
+        getattr(domains, _spec(key).params_model.__name__)(max_epochs=2, **params)
+
+
+@pytest.mark.parametrize("key", LSTM_KEYS)
+@pytest.mark.parametrize("params", [{"dropout": 0.0}, {"dropout": 0.3, "n_layers": 2}, {"n_layers": 3}])
+def test_a_dropout_its_layers_read_or_at_zero_passes(key, params):
+    from riseup.models import domains
+
+    assert search.check_domains(None, model=key, params={"max_epochs": 2, **params}) is None
+    getattr(domains, _spec(key).params_model.__name__)(max_epochs=2, **params)
+
+
+@pytest.mark.parametrize("key", LSTM_KEYS)
+@pytest.mark.parametrize("parameters, params", [
+    ({"dropout": {"values": [0.0, 0.3]}}, {}),
+    ({"dropout": {"distribution": "uniform", "min": 0.0, "max": 0.5}}, {"n_layers": 1}),
+    ({"dropout": {"value": 0.2}}, {}),
+    ({"dropout": {"values": [0.1, 0.3]}, "n_layers": {"value": 1}}, {}),
+], ids=["list-default-layers", "range-one-layer-fixed", "constant", "layers-held-in-the-search"])
+def test_a_search_varying_dropout_with_one_layer_is_refused(key, parameters, params):
+    with pytest.raises(ValueError, match="dropout is read only when n_layers is above 1"):
+        search.check_domains(_lstm_search(parameters), model=key, params={"max_epochs": 2, **params})
+
+
+@pytest.mark.parametrize("key", LSTM_KEYS)
+@pytest.mark.parametrize("parameters, params", [
+    ({"dropout": {"values": [0.0, 0.3]}, "n_layers": {"values": [1, 2]}}, {}),
+    ({"dropout": {"distribution": "uniform", "min": 0.0, "max": 0.5},
+      "n_layers": {"distribution": "int_uniform", "min": 1, "max": 3}}, {}),
+    ({"dropout": {"values": [0.1, 0.3]}}, {"n_layers": 2}),
+    ({"lr": {"values": [1e-3, 1e-2]}}, {}),
+], ids=["both-drawn", "both-ranges", "layers-fixed-above-one", "dropout-not-searched"])
+def test_a_search_whose_trials_can_read_dropout_passes(key, parameters, params):
+    """A search drawing ``n_layers`` and ``dropout`` together passes, though some of its trials hold one layer:
+    its trials above one layer read the dropout."""
+    assert search.check_domains(_lstm_search(parameters), model=key, params={"max_epochs": 2, **params}) is None
+
+
+def test_the_sequence_lstms_dropout_is_read_by_its_trunk_at_any_depth():
+    """``seq_lstm`` keeps its dropout at one LSTM layer across units: the per-unit trunk reads it."""
+    from riseup.models import domains
+
+    assert domains.reads_above(_spec("seq_lstm").params_model) == {}
+    assert _spec("seq_lstm").params_model.model_fields["dropout"].default == 0.1
+    assert search.check_domains(None, model="seq_lstm", params={"max_epochs": 2, "dropout": 0.3,
+                                                                "seq_layers": 1}) is None

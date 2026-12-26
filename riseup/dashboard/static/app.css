@@ -346,13 +346,17 @@ body {
    on a short page and below it on a long one; and in the instant between the
    click and the first line, while the open panel holds nothing at all, the
    colophon is hidden. It is never hidden on a page with anything on it, and
-   where these selectors stop matching it simply shows, as it did before. */
+   where these selectors stop matching it simply shows, as it did before.
+   Only the open top-level panel counts: every other panel is empty, since only
+   the open tab is drawn, so a panel marked closed (React Aria's `inert` and
+   `data-inert`, or `hidden`, or `aria-hidden`) never hides the colophon, and
+   neither does a panel of a strip of tabs inside a page. */
 .stTabs [data-testid="stTabPanel"][role="tabpanel"]:not(.stTabs .stTabs [data-testid="stTabPanel"]) {
   min-height: calc(100vh - 24rem);
 }
 
 [data-testid="stMain"]:has(
-    .stTabs [data-testid="stTabPanel"][role="tabpanel"] > [data-testid="stVerticalBlock"]:empty
+    .stTabs [data-testid="stTabPanel"][role="tabpanel"]:not([inert]):not([data-inert]):not([hidden]):not([aria-hidden="true"]):not(.stTabs .stTabs [data-testid="stTabPanel"]) > [data-testid="stVerticalBlock"]:empty
   )
   .riseup-footer {
   visibility: hidden;

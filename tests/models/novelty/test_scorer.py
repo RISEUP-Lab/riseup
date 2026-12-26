@@ -2,7 +2,8 @@
 
 A fixture person: every hour worn, so every noon-to-noon window but the first (12 hours) is a noon valid day, a
 night each night, steps and heart rate drawn from a seeded generator, so the burn-in, the online property, the
-freeze, the resume and the reset can be read off the scores exactly.
+dormancy after a record and the restarts can be read off the scores exactly. The states against the labels', and
+what a detector keeps at a restart, are in ``test_detector_states.py``.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ def _config(window="expanding", gate="vote", members=(("median_forecaster", "med
                                lag_days=kw.pop("lag_days", 56 if window == "lagged" else None), gate=gate,
                                q_update=0.9 if gate == "vote" else None, domains=DOMAINS,
                                direction=(("steps_total", "low"),), min_history_days=kw.pop("min_history_days", 56),
-                               reset_after_days=kw.pop("reset_after_days", 28))
+                               reset_after_days=kw.pop("reset_after_days", 15))
 
 
 def _score(person, config, known=(), over=()):
@@ -148,8 +149,9 @@ def test_a_scorer_reads_only_the_features_named_and_refuses_one_it_does_not_hold
 
 
 def test_from_a_known_event_nothing_joins_until_the_resume_then_a_fresh_burn_in():
-    """Frozen from the known to the day before the over (scored, joined 0); the window dated with the
-    over resets, and no score comes until a fresh burn-in of 56 valid days ends."""
+    """Dormant from the known to the day before the over (joined 0; the detector was ready, so each window still holds
+    a score, stored for diagnostics and read by no alarm policy); the window dated with the over restarts the
+    detector afresh, and no score comes until a new burn-in of 56 valid days ends."""
     scores, _ = _score(_person(260), _config(), known=["2022-04-01"], over=["2022-05-01"])
     wide = _wide(scores)
     frozen = wide.loc["2022-04-01":"2022-04-30"]
@@ -175,17 +177,19 @@ def test_a_known_inside_a_burn_in_freezes_it_and_scores_nothing():
     assert wide.index[wide["daily.m1"].notna()].min() == pd.Timestamp("2022-04-07")
 
 
-def test_twenty_eight_days_without_a_scored_window_reset_and_twenty_seven_do_not():
-    """A gap of 28 calendar days with no eligible window resets the detector (a fresh burn-in);
-    27 are bridged, the reference carried over."""
-    # No data on days 120-146: the windows dated 120 to 147 hold at most 12 hours each, so 28 days with no scored
-    # window between the one dated 119 and the one dated 148. One day fewer of no data: 27.
-    reset = _wide(_score(_person(260, skip=(120, 147)), _config())[0])
-    bridged = _wide(_score(_person(260, skip=(120, 146)), _config())[0])
-    after_reset = reset.loc[START + pd.Timedelta(148, "D"):]
-    assert after_reset.index[0] == START + pd.Timedelta(148, "D") and (after_reset["burn_in"].iloc[:5] == 1).all()
-    after_bridge = bridged.loc[START + pd.Timedelta(147, "D"):]
-    assert after_bridge.index[0] == START + pd.Timedelta(147, "D")
+def test_fifteen_days_without_a_valid_window_start_a_new_burn_in_and_fourteen_do_not():
+    """A silence: 15 calendar days in a row with no eligible window (``reset_after_days`` 15) start a new burn-in of
+    56 valid days, none of them scored; 14 are bridged, the detector ready on the next window."""
+    # No data on days 120-133: the windows dated 120 to 134 hold at most 12 hours each, so 15 days with no valid
+    # window between the one dated 119 and the one dated 135. One day fewer of no data: 14.
+    silent = _wide(_score(_person(260, skip=(120, 134)), _config())[0])
+    bridged = _wide(_score(_person(260, skip=(120, 133)), _config())[0])
+    after_silence = silent.loc[START + pd.Timedelta(135, "D"):]
+    assert after_silence.index[0] == START + pd.Timedelta(135, "D")
+    assert (after_silence["burn_in"].iloc[:56] == 1).all() and after_silence["burn_in"].iloc[56] == 0
+    assert after_silence["daily.m1"].iloc[:56].isna().all() and (after_silence["joined"].iloc[:56] == 1).all()
+    after_bridge = bridged.loc[START + pd.Timedelta(134, "D"):]
+    assert after_bridge.index[0] == START + pd.Timedelta(134, "D")
     assert (after_bridge["burn_in"] == 0).all() and after_bridge["daily.m1"].iloc[:5].notna().all()
 
 
@@ -273,7 +277,7 @@ def test_the_config_refuses_what_it_cannot_run():
 
 def _patchy(n_days: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
     """A person whose noon windows are each fully worn or worn 8 hours (not valid), drawn at random, with no run of
-    windows without a valid one long enough to be a silence (neither the labels nor the scorer restart). The unworn
+    windows without a valid one long enough to be a silence (neither the labels nor the scorer restart: at most 13). The unworn
     hours straddle midnight, so a noon window and a calendar day disagree."""
     rng = np.random.default_rng(seed)
     epochs, nights = _person(n_days, seed=seed)
@@ -292,10 +296,12 @@ def _patchy(n_days: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def test_the_round_marks_say_how_the_burn_in_was_counted_and_an_unmarked_round_is_refused():
-    """A round records the scorer's burn-in count; a round without it, or under another, is refused on reuse."""
+    """A round records the scorer's burn-in count and restart rule; a round without them, or under another, is refused
+    on reuse."""
     from riseup.models.novelty import rounds
 
-    assert rounds.ROUND_MARKS == {"burn_in_days": "noon_valid", "burn_in_lag_days": scorer.BURN_IN_LAG_DAYS}
+    assert rounds.ROUND_MARKS == {"burn_in_days": "noon_valid", "burn_in_lag_days": scorer.BURN_IN_LAG_DAYS,
+                                  "restart_rule": scorer.RESTART_RULE}
     rounds.check_reused({"state": "complete", **rounds.ROUND_MARKS}, "round-x")
     # A round scored under the count up to D - 2 is refused, as is one without marks or on calendar days.
     for manifest in ({"state": "complete"}, {**rounds.ROUND_MARKS, "burn_in_lag_days": 2},
@@ -308,4 +314,4 @@ def test_the_round_marks_say_how_the_burn_in_was_counted_and_an_unmarked_round_i
     assert scorer.burn_in_marks_differ({**scorer.BURN_IN_MARKS, "burn_in_lag_days": 2}) == \
         "records {'burn_in_lag_days': 2}"
     assert scorer.burn_in_marks_differ({"burn_in_lag_days": 2}) == \
-        "records {'burn_in_lag_days': 2} and none of ['burn_in_days']"
+        "records {'burn_in_lag_days': 2} and none of ['burn_in_days', 'restart_rule']"

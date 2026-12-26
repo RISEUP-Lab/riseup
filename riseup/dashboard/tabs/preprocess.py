@@ -124,17 +124,19 @@ def _render_tables() -> None:
         "every device, which the rest of the app reads. A build runs on its own, so you can "
         "close this page while it works."
     )
-    methods = docs.markdown_link(pp.METHODS_PAGE, "Methods")
-    reporting = docs.markdown_link(pp.REPORTING_PAGE, "the reporting template")
+    methods = docs.markdown_link(pp.METHODS_PAGE, "Which methods do the work")
+    reporting = docs.markdown_link(pp.REPORTING_PAGE, "the accelerometer's")
     if methods and reporting:
         st.caption(
-            f"How each signal is processed, step by step, with the packages and references: {methods}. "
-            f"Writing a paper: {reporting}."
+            f"Each step's method, with its library and reference: {methods}. Writing a paper: each signal's page "
+            f"ends with a paragraph to adapt for your methods section, {reporting} for one."
         )
     summary = pp.store_summary(root, filesystem=filesystem)
     live, status, ours = _is_live(root, filesystem)
+    nobody = _built_nobody(root, summary)
+    rerun = pp.stopped_next(root, summary.last_build, filesystem=filesystem)
 
-    _render_summary(root, filesystem, summary, live, status, ours)
+    rewrite = _render_summary(root, filesystem, summary, live, status, ours, nobody=nobody, rerun=rerun)
     if live:
         _render_live(root, filesystem, status, ours)
         return
@@ -144,16 +146,19 @@ def _render_tables() -> None:
 
     st.subheader("① Where the data comes from")
     pathway, cache_root, report = _render_pathway(root, filesystem)
+    if rewrite is not None and pathway is not None:
+        rewrite(pathway.key)
     if pathway is None or (report is not None and not report.ok):
         _render_previous_runs(root, only=pp.TABLES_RUNNERS)
         return
     if pathway.key == pp.OWN_TABLES:
         _render_own_tables(root, filesystem)
     elif pathway.key == "eplus":
-        _render_eplus(root, filesystem, summary)
+        _render_eplus(root, filesystem, summary, report, nobody=nobody, rerun=rerun)
     else:
         step = pathway.steps[0]
-        _render_build_step(root, filesystem, step, summary, cache_root=cache_root)
+        _render_build_step(root, filesystem, step, summary, cache_root=cache_root, report=report, nobody=nobody,
+                           rerun=rerun)
     _render_previous_runs(root, only=pp.TABLES_RUNNERS)
 
 
@@ -161,11 +166,18 @@ def _render_tables() -> None:
 
 
 def _render_summary(root: str, filesystem, summary: pp.StoreSummary, live: bool, status: run_status.Status,
-                    ours: jobs.RunRecord | None) -> None:
+                    ours: jobs.RunRecord | None, *, nobody: bool = False,
+                    rerun: pp.StoppedNext | None = None) -> t.Callable[[str | None], None] | None:
     """What the dataset has now. ``live``, ``status`` and ``ours`` are :func:`_is_live`'s, the one reading of
-    whether a run is writing the dataset that the rest of the page reads too."""
+    whether a run is writing the dataset that the rest of the page reads too; ``nobody`` is :func:`_built_nobody`'s,
+    ``rerun`` what a stopped build's own command would do (``pp.stopped_next``).
+
+    Returns what writes a stopped build's warning again for the pathway chosen below it (``pp.last_build_words``'
+    ``pathway``), or ``None`` where there is none: its next step depends on that pathway, which is chosen after the
+    summary is drawn, so the warning keeps its place and is written first with the build pathways' words."""
     st.subheader("What this dataset has now")
     last = summary.last_build
+    rewrite = None
     if not summary.tables:
         st.markdown("**Tables** none yet.")
     else:
@@ -176,11 +188,17 @@ def _render_summary(root: str, filesystem, summary: pp.StoreSummary, live: bool,
         # Never "Built": the record says this build did not finish, whatever the tables read as.
         stopped = last.state == canonical.BUILD_STOPPED and not live
         members = dataset_view.store_membership(root, filesystem) if stopped else None
-        words = pp.last_build_words(summary, members, live=live)
         if not stopped:
-            st.info(words, icon="⏳")
+            st.info(pp.last_build_words(summary, members, live=live, nobody=nobody, rerun=rerun), icon="⏳")
         else:
-            st.warning(words, icon="⚠️")
+            slot = st.empty()
+
+            def write(pathway: str | None) -> None:
+                slot.warning(pp.last_build_words(summary, members, live=live, nobody=nobody, rerun=rerun,
+                                                 pathway=pathway), icon="⚠️")
+
+            write(None)
+            rewrite = write
     elif summary.tables:
         if summary.build is None:
             st.markdown("**Built** build unknown: these tables predate build records.")
@@ -197,46 +215,64 @@ def _render_summary(root: str, filesystem, summary: pp.StoreSummary, live: bool,
     st.markdown(_running_line(live, status, ours))
     for problem in summary.problems:
         st.warning(problem)
+    return rewrite
 
 
 #: The "Running" line when no run is writing the dataset.
 NOTHING_RUNNING = "**No build running**"
 
 
+def _writing_and_reading(status: run_status.Status, ours: jobs.RunRecord | None) -> tuple[int, int]:
+    """How many runs write the dataset and how many model runs read it: the run this app started, and every other run
+    the marker, the registrations or the process scan find (a model run is found by its registration)."""
+    def reads(pid) -> bool:
+        return any(r.source == "reader" and r.pid == pid for r in status.runs)
+
+    others = [r for r in status.runs if r.blocks_launch and (ours is None or r.pid != ours.pid)]
+    reading = sum(r.source == "reader" for r in others) + (ours is not None and reads(ours.pid))
+    return len(others) + (ours is not None) - reading, reading
+
+
 def _running_line(live: bool, status: run_status.Status, ours: jobs.RunRecord | None) -> str:
     """The "Running" line, from the same reading as the live pane below it (:func:`_render_live`): the run this app
-    started, and every other run the marker or the process scan finds writing the dataset."""
+    started, and every other run the marker, the registrations or the process scan find on the dataset."""
     if not live:
         return NOTHING_RUNNING
-    others = [r for r in status.runs if r.blocks_launch and (ours is None or r.pid != ours.pid)]
-    return f"**Running** {plural(len(others) + (ours is not None), 'run')} writing this dataset (see below)"
+    writing, reading = _writing_and_reading(status, ours)
+    said = ([f"{plural(writing, 'run')} writing this dataset"] if writing else []) + (
+        [f"{plural(reading, 'model run')} reading " + ("it" if writing else "this dataset")] if reading else [])
+    return f"**Running** {' and '.join(said) or plural(0, 'run')} (see below)"
 
 
 def _render_settings_used(build: t.Mapping[str, t.Any]) -> None:
     rows = pp.settings_used(build)
+    resumed = pp.resumed_words(build)
     with st.expander("Settings used"):
         _render_build_identity(build)
         if rows is None:
             st.markdown(pp.SETTINGS_NOT_RECORDED)
-            return
-        reporting = docs.markdown_link(pp.REPORTING_PAGE, "the reporting template")
-        st.caption("Every setting these tables were built with, defaults included, for your methods"
-                   + (f"; {reporting} has paragraphs to adapt" if reporting else "")
-                   + ". The settings fingerprint identifies this exact configuration and software: "
-                   "tables with the same fingerprint were built the same way.")
-        st.table({"Setting": [label for label, _ in rows], "Value": [value for _, value in rows]})
-        software = pp.software_words(build)
-        if software:
-            st.markdown(f"**Software** {software}")
-        if build.get("commit"):
-            st.markdown(f"**Code** commit `{build['commit']}`")
+        else:
+            reporting = docs.markdown_link(pp.REPORTING_PAGE, "the accelerometer page")
+            st.caption("Every setting these tables were built with, defaults included, for your methods"
+                       + (f"; {reporting} ends with a paragraph to adapt, as each signal's page does"
+                          if reporting else "")
+                       + ". The settings fingerprint identifies this exact configuration and software: "
+                       "tables with the same fingerprint were built the same way.")
+            st.table({"Setting": [label for label, _ in rows], "Value": [value for _, value in rows]})
+            software = pp.software_words(build)
+            if software:
+                st.markdown(f"**Software** {software}")
+            if build.get("commit"):
+                st.markdown(f"**Code** commit `{build['commit']}`")
+        if resumed:
+            st.markdown(resumed)
 
 
 def _render_build_identity(build: t.Mapping[str, t.Any]) -> None:
     """The build id and the settings fingerprint, kept out of the "Built" line and here for a methods section."""
     parts = []
     if build.get("build_id"):
-        parts.append(f"**Build** `{str(build['build_id'])[:12]}`")
+        parts.append(f"**Build** `{pp.short_build_id(build['build_id'])}`")
     if build.get("fingerprint"):
         parts.append(f"**Settings fingerprint** `{build['fingerprint']}`")
     if parts:
@@ -254,8 +290,7 @@ def _render_coverage(root: str, filesystem) -> None:
                 "need that to find the days each participant was recorded. One step adds it "
                 "from the tables themselves, without redoing anything.")
     argv = pp.coverage_argv(root)
-    parser = _parser(step.runner)
-    _render_command(step.runner, argv, parser, ())
+    refused = _render_command(step.runner, argv, ())
     cost = cache.coverage_cost(root, filesystem)
     if cost.n_bytes is not None:
         st.markdown(f"Reads **{size_words(cost.n_bytes, about=True)}** of your tables.")
@@ -273,9 +308,9 @@ def _render_coverage(root: str, filesystem) -> None:
             st.code(pp.command_text(step.runner, [*argv, "--force-full-read"]), language="bash",
                     wrap_lines=True)
         return
-    if st.button(step.button, type="primary", key=f"{_KEY}.go.{step.runner}"):
+    if st.button(step.button, type="primary", disabled=bool(refused), key=f"{_KEY}.go.{step.runner}"):
         done = pp.coverage_progress(root, filesystem=filesystem)
-        _launch(root, step.runner, argv, parser, done_at_start=0 if done is None else done.n_done)
+        _launch(root, step.runner, argv, done_at_start=0 if done is None else done.n_done)
 
 
 # --- ① the pathway ------------------------------------------------------------------
@@ -390,11 +425,20 @@ def _render_build_step(
     summary: pp.StoreSummary,
     *,
     cache_root: str | None = None,
+    report: ComplianceReport | None = None,
+    nobody: bool = False,
+    rerun: pp.StoppedNext | None = None,
 ) -> None:
+    """② to ④ for one build step. ``report`` is step ①'s folder check: where it says the folder gives no short name
+    (``pp.asks_for_source``), the rows' source is one of the settings that need the reader's decision. ``nobody`` is
+    :func:`_built_nobody`'s: the form then builds again, starting over (``pp.ACTION_BUILD_AGAIN``). ``rerun`` is what
+    a stopped build's own command would do (``pp.stopped_next``), which decides the action (``pp.action_for``)."""
     action = pp.action_for(summary.state, live=False, build_button=step.button,
-                           stopped=summary.last_build.state == canonical.BUILD_STOPPED)
+                           stopped=summary.last_build.state == canonical.BUILD_STOPPED, nobody=nobody, rerun=rerun)
     parser = _parser(step.runner)
     settings = pp.settings_for(step.runner, parser)
+    if pp.asks_for_source(report):
+        settings = pp.with_source_asked(settings)
 
     if action.reuses_settings:
         _render_resume(root, step, action, summary)
@@ -418,19 +462,19 @@ def _render_build_step(
     else:
         workers = 1
     with command_area:
-        _render_command(step.runner, argv, parser, missing)
+        refused = _render_command(step.runner, argv, missing)
     if step.runner in be.UNITS:
         st.markdown(be.estimate_words(estimate, step.runner, workers=workers,
                                       seconds=_scheduled(root, step.runner, values, workers)))
-    if missing:
+    if missing or refused:
         st.button(action.button, disabled=True, key=f"{_KEY}.go.{step.runner}")
-        st.caption("Choose the settings marked **needs your decision** first.")
+        st.caption("Choose the settings marked **needs your decision** first." if missing else REFUSED_NEXT_STEP)
         return
     if action.kind == pp.ACTION_REBUILD:
-        _render_rebuild(root, step, argv, parser, summary)
+        _render_rebuild(root, step, argv, summary)
         return
     if st.button(action.button, type="primary", key=f"{_KEY}.go.{step.runner}"):
-        _launch(root, step.runner, argv, parser, done_at_start=0)
+        _launch(root, step.runner, argv, done_at_start=0)
 
 
 def _estimate(root: str, runner: str, values: t.Mapping[str, t.Any]) -> be.BuildEstimate | None:
@@ -502,6 +546,8 @@ def _render_settings(root: str, runner: str, settings: t.Sequence[pp.Setting]) -
     if required:
         st.markdown("**Needs your decision**: there is no default, because each of these "
                     "changes what the tables contain.")
+        if any(s.dest == pp.SOURCE_SETTING for s in required):
+            st.caption(pp.SOURCE_ASKED_WORDS)
         for setting in required:
             values[setting.dest] = _widget(root, runner, setting, values)
     if common:
@@ -522,7 +568,7 @@ def _render_settings(root: str, runner: str, settings: t.Sequence[pp.Setting]) -
         for name, members in pp.sections(settings):
             with st.expander(name):
                 page = pp.SECTION_DOCS.get(name)
-                link = docs.markdown_link(page, name + " in the methods") if page else None
+                link = docs.markdown_link(page, name + " in the documentation") if page else None
                 if link:
                     st.caption(f"How this step works: {link}")
                 sensor = pp.SECTION_SENSOR.get(name)
@@ -697,22 +743,29 @@ def _add_pasted(key: str, choices: pp.ParticipantChoices) -> None:
 RECORDED_WITH_TABLES: str = "with the tables, under **Settings used** once they are built"
 
 
-def _render_command(runner: str, argv: list[str], parser, missing: t.Sequence[str], *,
-                    recorded: str = RECORDED_WITH_TABLES) -> None:
+def _render_command(runner: str, argv: list[str], missing: t.Sequence[str], *,
+                    recorded: str = RECORDED_WITH_TABLES) -> str | None:
     """The command, exactly as it will run; ``recorded`` says where its settings are shown once it has run, in the
-    words of the pane that shows them."""
+    words of the pane that shows them. Returns what the runner refuses in it before reading anything
+    (``pane.invalid``), said under it, so the caller's button waits for the setting it names."""
     pane.command_box(pp.command_text(runner, argv),
                      caption="This is exactly what RISE UP will run: the common settings, and each other setting "
                              f"you changed; the rest are RISE UP's defaults. Every setting used is recorded "
                              f"{recorded}. You can copy the command, or run it yourself in a terminal.")
-    if not missing:
-        problem = pane.invalid(parser, argv)
-        if problem:
-            st.error(pp.refused_command_words(problem))
+    if missing:
+        return None
+    problem = pane.invalid(runner, argv)
+    if problem:
+        st.error(pp.refused_command_words(problem))
+    return problem
 
 
-def _launch(root: str, runner: str, argv: list[str], parser, *, done_at_start: int) -> None:
-    problem = pane.invalid(parser, argv)
+#: Under a button that waits because the command above it would be refused.
+REFUSED_NEXT_STEP: str = "Change the setting the message above names first."
+
+
+def _launch(root: str, runner: str, argv: list[str], *, done_at_start: int) -> None:
+    problem = pane.invalid(runner, argv)
     if problem:
         st.error(f"Not started: {problem}")
         return
@@ -726,7 +779,7 @@ def _launch(root: str, runner: str, argv: list[str], parser, *, done_at_start: i
     st.rerun()
 
 
-def _render_rebuild(root, step, argv, parser, summary: pp.StoreSummary) -> None:
+def _render_rebuild(root, step, argv, summary: pp.StoreSummary) -> None:
     sure = st.checkbox("Replace the existing tables", key=f"{_KEY}.replace.{step.runner}")
     if st.button("Rebuild…", disabled=not sure, key=f"{_KEY}.go.{step.runner}"):
         _confirm_rebuild(root, step.runner, argv, [t.label for t in summary.tables],
@@ -746,7 +799,7 @@ def _confirm_rebuild(root: str, runner: str, argv: list[str], tables: list[str],
                 "pages show the current tables.")
     left, right = st.columns(2)
     if left.button("Rebuild", type="primary", key=f"{_KEY}.confirm_rebuild"):
-        _launch(root, runner, argv, _parser(runner), done_at_start=0)
+        _launch(root, runner, argv, done_at_start=0)
     if right.button("Cancel", key=f"{_KEY}.cancel_rebuild"):
         st.rerun()
 
@@ -755,11 +808,18 @@ def _render_resume(root: str, step: pp.Step, action: pp.Action, summary: pp.Stor
     """④ for a store a build left unfinished: the command that resumes it, with the settings it was started with.
 
     The build's own, from its build record (``pp.resume_argv``), wherever it was started; else those of the last run
-    of this step the app started (a store from before build records named their command).
+    of this step the app started (a store from before build records named their command). The same command records
+    as finished a build that wrote every table (``pp.ACTION_RECORD_FINISHED``): it computes nothing, so no effort
+    level is asked; where the coverage table is to be derived first (``pp.ACTION_DERIVE_FIRST``), it is shown and
+    offered once that is done.
     """
     st.subheader("④ Run")
     done = pp.progress(root, filesystem=state.filesystem())
-    if action.kind == pp.ACTION_FINISH:
+    waiting = action.kind == pp.ACTION_DERIVE_FIRST
+    recording = action.kind == pp.ACTION_RECORD_FINISHED or waiting
+    if recording:
+        st.info(pp.RECORD_FINISHED_WORDS)
+    elif action.kind == pp.ACTION_FINISH:
         st.warning("A rebuild stopped part-way. The other pages show the previous tables until "
                    "it finishes.", icon="🛑")
     elif done is not None:
@@ -768,22 +828,26 @@ def _render_resume(root: str, step: pp.Step, action: pp.Action, summary: pp.Stor
     else:
         st.info("A build was started and did not finish; resuming continues from where it "
                 "stopped.")
-    argv = pp.resume_argv(summary.last_build, step.runner)
+    argv = pp.resume_argv(summary.last_build, step.runner, root)
+    verb = "Runs" if recording else "Resumes"
+    again = " again" if recording else ""
     if argv is not None:
         when = (summary.last_build.started_utc or "")[:16].replace("T", " ")
-        st.caption(f"Resumes the build started {when} UTC, with the settings it was started with:"
-                   if when else "Resumes the build with the settings it was started with:")
+        st.caption(f"{verb} the build started {when} UTC{again}, with the settings it was started with:"
+                   if when else f"{verb} the build{again} with the settings it was started with:")
     else:
         record = jobs.latest_for(root, step.runner)
         if record is None:
-            st.markdown("This run was started outside RISE UP. **Resume it with the command you "
-                        "used**, in a terminal. RISE UP doesn't know its settings, and a resume "
+            st.markdown("This run was started outside RISE UP. **"
+                        + ("Run the command you used again, without `--overwrite`" if recording
+                           else "Resume it with the command you used")
+                        + "**, in a terminal. RISE UP doesn't know its settings, and a run "
                         "with different ones would mix two builds.")
             return
         argv = pp.without_overwrite(record.argv)
-        st.caption(f"Resumes with the settings of the run started {record.started_utc[:16].replace('T', ' ')} "
-                   "UTC:")
-    if step.runner in effort_view.EFFORT_RUNNERS:
+        st.caption(f"{verb}{again} with the settings of the run started "
+                   f"{record.started_utc[:16].replace('T', ' ')} UTC:")
+    if step.runner in effort_view.EFFORT_RUNNERS and not recording:
         # The count changes only the speed, so a build started at one effort may be resumed at another.
         command_area = st.container()
         # Sized by the build's own settings, read back from its command.
@@ -793,15 +857,19 @@ def _render_resume(root: str, step: pp.Step, action: pp.Action, summary: pp.Stor
             pane.command_box(pp.command_text(step.runner, argv))
     else:
         pane.command_box(pp.command_text(step.runner, argv))
+    if waiting:
+        st.button(action.button, disabled=True, key=f"{_KEY}.go.{step.runner}")
+        st.caption(f"**{pp.COVERAGE_STEP.title}** first.")
+        return
     if st.button(action.button, type="primary", key=f"{_KEY}.go.{step.runner}"):
-        _launch(root, step.runner, argv, _parser(step.runner),
-                done_at_start=0 if done is None else done.n_done)
+        _launch(root, step.runner, argv, done_at_start=0 if done is None else done.n_done)
 
 
 # --- EmbracePlus: two steps -------------------------------------------------------------
 
 
-def _render_eplus(root: str, filesystem, summary: pp.StoreSummary) -> None:
+def _render_eplus(root: str, filesystem, summary: pp.StoreSummary, report: ComplianceReport | None, *,
+                  nobody: bool = False, rerun: pp.StoppedNext | None = None) -> None:
     index_step, tables_step = pp.PATHWAYS["eplus"].steps
     index_state, reason = cache.eplus_index_state(root)
 
@@ -823,7 +891,7 @@ def _render_eplus(root: str, filesystem, summary: pp.StoreSummary) -> None:
     if index_state != "current":
         st.info("Index the recordings first. The tables are built from that index.")
         return
-    _render_build_step(root, filesystem, tables_step, summary)
+    _render_build_step(root, filesystem, tables_step, summary, report=report, nobody=nobody, rerun=rerun)
 
 
 def _render_index_step(root: str, step: pp.Step, *, overwrite: bool) -> None:
@@ -835,12 +903,14 @@ def _render_index_step(root: str, step: pp.Step, *, overwrite: bool) -> None:
     command_area = st.container()
     argv = effort_view.with_workers(argv, _effort(root, step.runner, None))
     with command_area:
-        _render_command(step.runner, argv, parser, missing)
+        refused = _render_command(step.runner, argv, missing)
     if st.button(step.button if not overwrite else "Index again", type="primary",
-                 disabled=bool(missing), key=f"{_KEY}.go.{step.runner}.{overwrite}"):
-        _launch(root, step.runner, argv, parser, done_at_start=0)
+                 disabled=bool(missing or refused), key=f"{_KEY}.go.{step.runner}.{overwrite}"):
+        _launch(root, step.runner, argv, done_at_start=0)
     if missing:
         st.caption("Choose the settings marked **needs your decision** first.")
+    elif refused:
+        st.caption(REFUSED_NEXT_STEP)
 
 
 # --- bring your own tables ---------------------------------------------------------------
@@ -874,7 +944,9 @@ def _render_own_tables(root: str, filesystem) -> None:
 
 def _render_live(root: str, filesystem, status: run_status.Status,
                  ours: jobs.RunRecord | None) -> None:
-    st.subheader("A run is writing this dataset")
+    writing, reading = _writing_and_reading(status, ours)
+    st.subheader("A model run is reading this dataset" if reading and not writing
+                 else "Runs are writing and reading this dataset" if reading else "A run is writing this dataset")
     st.fragment(run_every=pane.REFRESH_SECONDS)(_live_panel)(root, filesystem, ours)
     for run in status.runs:
         if not run.blocks_launch or (ours is not None and run.pid == ours.pid):
@@ -965,10 +1037,21 @@ def _latest(root: str, *, only: t.Collection[str]):
     return None
 
 
-#: What to do after a run that ran out of memory, or most likely did: free memory, or ask for less. A resume repeats
-#: the run's settings, so fewer participants at a time is a build started with fewer (**Participants per batch**).
-MEMORY_NEXT_STEP: str = ("Close other programs and resume it, or process fewer participants at a time "
-                         "(**Participants per batch**).")
+def _built_nobody(root: str, summary: pp.StoreSummary) -> bool:
+    """Whether the store's unfinished build is the last table run this app started, and it wrote nobody
+    (``pp.built_nobody``)."""
+    record = _latest(root, only=pp.TABLES_RUNNERS)
+    if record is None or jobs.state(record) == jobs.RUNNING:
+        return False
+    return pp.built_nobody(jobs.outcome(record), summary.last_build)
+
+
+#: What to do after a run that ran out of memory, or most likely did: free memory, or ask for less. A resume keeps
+#: the build's batches and participants (a resume with others is refused), but may run at another effort level, so
+#: fewer participants at a time is a lower **Effort level** (``views.effort``), as the commands' own advice says
+#: (``run._entry.out_of_memory_words``).
+MEMORY_NEXT_STEP: str = ("Close other programs and resume it, or resume it at a lower **Effort level**, which "
+                         "processes fewer participants at a time.")
 
 
 def _render_last_run(root: str, *, only: t.Collection[str]) -> None:
@@ -986,6 +1069,8 @@ def _render_last_run(root: str, *, only: t.Collection[str]) -> None:
                    icon="⚠️")
         return
     code = outcome.get("exit_code")
+    tables_built = False
+    last = _last_build(root)
     if outcome.get(_entry.OUT_OF_MEMORY_KEY):
         st.error(f"Last run ({step}, {when} UTC) stopped: {machine_view.OUT_OF_MEMORY} Everything it wrote is "
                  f"kept. {MEMORY_NEXT_STEP}", icon="❌")
@@ -1003,33 +1088,68 @@ def _render_last_run(root: str, *, only: t.Collection[str]) -> None:
         else:
             text = "Done. The tables are ready. Look at them on the **Explore** tab."
             next_tab = "Explore"
+            tables_built = True
         st.success(f"Last run ({step}, {when} UTC): {text}", icon="✅")
         if next_tab is not None:
             navigation.go_to(next_tab, where="tables_built")
-    elif code == _entry.EXIT_STOPPED:
+    elif code in pp.STOP_EXIT_CODES:
         st.info(f"Last run ({step}, {when} UTC): stopped. Everything written so far is kept; "
                 "**Resume** continues from there.", icon="⏹️")
+    elif pp.recorded_during(record.runner, record.started_utc, outcome, last):
+        st.success(f"Last run ({step}, {when} UTC): {pp.BUILD_RECORDED_WORDS}", icon="✅")
+        navigation.go_to("Explore", where="tables_built")
+        tables_built = True
+    elif pp.left_open_by(record.runner, outcome, last):
+        st.warning(f"Last run ({step}, {when} UTC): {pp.LEFT_OPEN_WORDS}", icon="⚠️")
+        with st.expander("What the run printed"):
+            st.code("\n".join(jobs.tail(record, pane.LOG_LINES)), language="text")
     elif code == _entry.EXIT_ALREADY_COMPLETE:
-        st.info(f"Last run ({step}, {when} UTC): nothing to do: the tables were already "
-                "complete.")
+        if record.runner == "eplus_materialize":  # the index, not the tables: they are the next step
+            what = "the recordings were already indexed, and the index is up to date"
+        elif record.runner == pp.FEATURES_RUNNER:
+            what = "every feature set it was asked for was already complete"
+        else:
+            what = "the tables were already complete"
+        st.info(f"Last run ({step}, {when} UTC): nothing to do: {what}.")
     elif code == _entry.EXIT_RUN_IN_PROGRESS:
         st.warning(f"Last run ({step}, {when} UTC) did not start: another run was already "
-                   "writing this dataset.")
+                   "writing this dataset, or a model run was reading it.")
+        with st.expander("What the run printed"):
+            st.code("\n".join(jobs.tail(record, pane.LOG_LINES)), language="text")
+    elif pp.wrote_nobody(outcome):
+        st.warning(f"Last run ({step}, {when} UTC): {pp.NOBODY_WRITTEN_WORDS} {pp.BUILD_AGAIN_STEP}", icon="⚠️")
+    elif code == pp.EXIT_BAD_OPTIONS and (problem := pp.command_error(jobs.tail(record, pane.LOG_LINES))):
+        st.error(f"Last run ({step}, {when} UTC) did not start: RISE UP refused the command: {problem}", icon="❌")
     else:
         st.error(f"Last run ({step}, {when} UTC) stopped with an error.", icon="❌")
         st.code("\n".join(jobs.tail(record, pane.LOG_LINES)), language="text")
     refused = outcome.get("refused") or []
     if refused:
         with st.expander(f"{plural(len(refused), 'participant')} {'was' if len(refused) == 1 else 'were'} "
-                         "left out on purpose"):
-            st.caption("RISE UP declined these recordings for a recorded reason; the rest of "
-                       "the tables are complete without them.")
+                         "left out on purpose", expanded=pp.wrote_nobody(outcome)):
+            st.caption("RISE UP declined these recordings for a recorded reason; the rest of the tables are "
+                       "complete without them." if outcome.get("complete") else
+                       "RISE UP declined these recordings for the reason given, so the tables leave them out.")
             st.dataframe(refused, hide_index=True, width="stretch")
+    # Who the finished build made without a sensor, from its record (the whole build, an earlier run's included).
+    without = pp.without_sensors(root, filesystem=state.filesystem()) if tables_built else None
+    if without is not None:
+        with st.expander(without.title):
+            st.caption(without.caption)
+            st.dataframe(list(without.rows), hide_index=True, width="stretch")
     failed = outcome.get("failed") or []
     if failed:
         with st.expander(f"{plural(len(failed), 'participant')} failed", expanded=True):
             st.caption("Their batches were not written. Resume retries them.")
             st.dataframe(failed, hide_index=True, width="stretch")
+
+
+def _last_build(root: str) -> canonical.LastBuild:
+    """The store's last build (``canonical.last_build``), unrecorded where its record cannot be read."""
+    try:
+        return canonical.last_build(root, filesystem=state.filesystem())
+    except (ValueError, OSError):
+        return canonical.LastBuild(canonical.BUILD_UNRECORDED)
 
 
 def _step_title(runner: str) -> str:
@@ -1049,6 +1169,7 @@ def _render_previous_runs(root: str, *, only: t.Collection[str]) -> None:
     if not records:
         return
     with st.expander(f"Previous runs on this dataset ({len(records)})"):
+        last = _last_build(root)
         rows = []
         for record in records:
             outcome = jobs.outcome(record)
@@ -1060,10 +1181,14 @@ def _render_previous_runs(root: str, *, only: t.Collection[str]) -> None:
             elif outcome.get(_entry.OUT_OF_MEMORY_KEY):
                 ended = "out of memory"
             else:
-                ended = {0: "done", _entry.EXIT_STOPPED: "stopped",
-                         _entry.EXIT_ALREADY_COMPLETE: "nothing to do",
-                         _entry.EXIT_RUN_IN_PROGRESS: "did not start"}.get(
-                    outcome.get("exit_code"), "error")
+                code = outcome.get("exit_code")
+                ended = ("stopped" if code in pp.STOP_EXIT_CODES
+                         else "everyone left out" if pp.wrote_nobody(outcome)
+                         else "recorded as finished" if pp.recorded_during(record.runner, record.started_utc,
+                                                                           outcome, last)
+                         else {0: "done", _entry.EXIT_ALREADY_COMPLETE: "nothing to do",
+                               _entry.EXIT_RUN_IN_PROGRESS: "did not start",
+                               pp.EXIT_BAD_OPTIONS: "command refused"}.get(code, "error"))
             rows.append({"started (UTC)": record.started_utc[:16].replace("T", " "),
                          "step": _step_title(record.runner), "outcome": ended,
                          "command": record.command})

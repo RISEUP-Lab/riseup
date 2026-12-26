@@ -31,12 +31,17 @@ order:
    **Your study** states, so the step states no fact of it: under Hold-out it says what is chosen and
    asks nothing (``models_view.selection_words``); under nested cross-validation it asks how each round chooses its
    best model (``inner``), nothing preselected, each answer with what it costs and what the experiment loader refuses
-   under it (``models_view.inner_captions``); under Describe it is not needed, and the bar says why. The experiment's
+   under it (``models_view.inner_captions``), under one fixed line of advice ending with how many people of each
+   group one fold holds (``cache.fold_sizes``, worded by ``models_view.inner_advice_words``: the sizes alone for a
+   clustering) and how many candidate settings each round compares (``design.candidate_settings``,
+   ``models_view.candidates_words``), no answer marked as recommended; under Describe it is not needed, and the bar
+   says why. The experiment's
    seed is never asked: it is ``models_view.EXPERIMENT_SEED``, or an opened experiment's own while the study it
    opened is the one designed (:func:`load`), shown read only in ⑤ (``models_view.read_only_settings``);
 2. **The models** -- the trivial baseline (the spec's *floor*) added by default (``compose.DEFAULT_FLOORS``), with
    which one it is and where the others are (``models_view.baseline_words``), each model added by its kind (a trivial
-   baseline, classical machine learning or deep learning; that no other kind is built is said, never offered) with
+   baseline, classical machine learning, deep learning, or a foundation model for time series where a readout reads
+   the study's label; that no other kind is built is said, never offered) with
    what it reads and its settings (:mod:`riseup.dashboard.tabs.models_add`), in a card of its own that says what is
    still to choose; each model of the experiment on a card with its state (:func:`_draw_cards`: *ready*, or why it
    cannot run as it stands); under Describe, how each model's number of clusters is
@@ -320,17 +325,39 @@ def _answer_protocol(root: str, a: _Answers) -> None:
 
 def _draw_protocol(root: str, filesystem, a: _Answers) -> None:
     """① Model selection: under Hold-out and Describe what is chosen, nothing asked; under nested cross-validation,
-    how each round chooses its best model, nothing preselected."""
+    how each round chooses its best model, nothing preselected, under the advice with the study's own sizes and the
+    candidate settings each round compares (:func:`_draw_inner_advice`)."""
     design = a.design
     words = models_view.selection_words(design.protocol)
     if words is not None:
         st.markdown(words)
     if design.protocol == "nested_cv":
+        _draw_inner_advice(root, filesystem, a)
         st.radio(models_view.INNER_QUESTION, list(models_view.INNER_WORDS), index=None,
                  key=_inner_key(root, design), format_func=models_view.INNER_WORDS.get,
                  captions=models_view.inner_captions(clustering=design.clustering,
                                                      tuned_cutoff_refused=a.tuned_refused))
     _draw_problem(a, 1)
+
+
+def _draw_inner_advice(root: str, filesystem, a: _Answers) -> None:
+    """Above ①'s question under nested cross-validation: the fixed line of advice with how many people of each group
+    one fold holds, the study's own units counted (``cache.fold_sizes``; the sizes left out where the task cannot be
+    built), worded by ``models_view.inner_advice_words``; then how many candidate settings each round compares, of
+    the models the experiment holds that compete (``design.candidate_settings``; a clustering's model the chosen score
+    cannot score never does), or that this is known once ② holds them (``models_view.candidates_words``); nothing
+    while a search cannot be read, since the experiment's check says why."""
+    design = a.design
+    sizes = cache.fold_sizes(root, json.dumps(design.task, sort_keys=True), filesystem)
+    advice = models_view.inner_advice_words(sizes, clustering=design.clustering)
+    if advice is not None:
+        st.markdown(advice)
+    competing = {name: body for name, body in a.listed.items() if name not in a.wont_compete}
+    try:
+        n = design_reads.candidate_settings(competing)
+    except ValueError:  # a search that cannot be read: the experiment's check says why, so no count is said
+        return
+    st.caption(models_view.candidates_words(n))
 
 
 def _opened_seed_key(root: str) -> str:

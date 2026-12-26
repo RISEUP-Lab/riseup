@@ -147,7 +147,7 @@ def test_counts_are_exact_on_a_root_that_declares_a_floor(tmp_path, capsys):
                         "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "<20" not in out and "some row" not in out.lower()
-    assert re.search(r"participants : \d+ row\(s\) of \d+ participant\(s\) read", out), out
+    assert re.search(r"participants   : \d+ row\(s\) of \d+ participant\(s\) read", out), out
 
 
 def test_a_dry_run_says_when_the_file_exists(tmp_path, capsys):
@@ -207,3 +207,164 @@ def test_a_label_file_not_saved_as_utf8_is_refused_with_how_to_save_it(tmp_path,
     assert capsys.readouterr().err.strip() == f"REFUSED: --from-file: mine.csv {participants_table.NOT_UTF8_WORDS}"
     supplied.write_bytes(text.encode("utf-8-sig"))  # Excel's "CSV UTF-8 (Comma delimited)"
     assert runner.main(argv) == 0
+
+
+def test_a_label_file_a_model_run_reads_is_not_written_again_under_it_and_a_new_one_is(tmp_path, capsys):
+    """Only the label file a registered model run reads is refused: another labelling is written beside it."""
+    from riseup.preprocessing.io import run_marker
+
+    root, _ = _root(tmp_path)
+    argv = ["--data-root", str(root), "--labelling", "zustand", "--column", "zustand", "--mode", "session"]
+    assert runner.main(argv) == 0
+    reads = run_marker.parts(tables=True, labels=["zustand"])
+    with run_marker.reading(root, command="python -m riseup.run.experiment", reads=reads):
+        capsys.readouterr()
+        assert runner.main([*argv, "--overwrite"]) == 4
+        assert "REFUSING TO START: A model run is reading label file 'zustand', which this run would write" \
+            in capsys.readouterr().err
+        assert runner.main(["--data-root", str(root), "--labelling", "phase", "--column", "phase",
+                            "--mode", "session"]) == 0
+    assert labels.read_labelling(root, "phase").mode == "session"
+    assert runner.main([*argv, "--overwrite"]) == 0  # once the model run has ended
+
+
+def test_a_novelty_experiment_declares_every_label_file_its_record_reads_and_none_is_rewritten_under_it(
+        tmp_path, capsys):
+    """A novelty experiment reads more than its task's label file: its ``cold_in``, ``anchors`` and ``resumes``
+    files, and each reading's labelling with its family's anchors files. The experiment runner registers from
+    ``models.experiment.dataset_reads``, which names them all, so rewriting a reading's labelling or its family's
+    anchors file is refused while the experiment runs, and a labelling it does not read is written."""
+    import shutil
+    import types
+
+    from riseup.experiments import pipeline
+    from riseup.models import experiment as ex
+    from riseup.preprocessing.io import run_marker
+    from tests.models.novelty.test_experiment_spec import SPEC
+
+    root, _ = _root(tmp_path)
+    argv = ["--data-root", str(root), "--labelling", "zustand", "--column", "zustand", "--mode", "session"]
+    assert runner.main(argv) == 0
+    # The reading's family, and that family's anchors file, as a study records them in the catalogue.
+    shutil.copyfile(root / "labels" / "zustand.parquet", root / "labels" / "zustand_onsets.parquet")
+    path = root / "labels" / labels.CATALOGUE_FILENAME
+    catalogue = json.loads(path.read_text(encoding="utf-8"))
+    catalogue["files"]["zustand.parquet"]["family"] = "zustand"
+    catalogue["files"]["zustand_onsets.parquet"] = {"family": "zustand", labels.EVENTS_ROLE_KEY: "anchors"}
+    path.write_text(json.dumps(catalogue), encoding="utf-8", newline="\n")
+    spec = pipeline.load({**SPEC, "readings": [{"labelling": "zustand"}]})
+    plan = types.SimpleNamespace(spec=spec, root=root, filesystem=None, store_configs={}, applications={},
+                                 embeddings={})
+    reads = ex.dataset_reads(plan=plan)
+    assert reads["labels"] == sorted({*SPEC["task"]["cold_in"], SPEC["task"]["anchors"], SPEC["task"]["resumes"],
+                                      "zustand", "zustand_onsets"})
+    assert reads["tables"] is True and reads["splits"] == [SPEC["task"]["split"]]
+    with run_marker.reading(root, command="python -m riseup.run.experiment", reads=reads):
+        capsys.readouterr()
+        assert runner.main([*argv, "--overwrite"]) == 4
+        assert "A model run is reading label file 'zustand'" in capsys.readouterr().err
+        assert runner.main(["--data-root", str(root), "--labelling", "Zustand_Onsets", "--column", "zustand",
+                            "--mode", "session", "--overwrite"]) == 4  # one file where case is ignored
+        assert runner.main(["--data-root", str(root), "--labelling", "phase", "--column", "phase",
+                            "--mode", "session"]) == 0
+
+
+# --- the byte budget, a malformed catalogue, the option's name, and a live run seen first ----------------------------
+
+
+def _session_argv(root, *extra):
+    return ["--data-root", str(root), "--labelling", "z", "--column", "zustand", "--mode", "session", *extra]
+
+
+def test_a_coverage_read_over_the_byte_budget_exits_2_with_one_prefix(tmp_path, capsys, monkeypatch):
+    """The participants file's own refusal already did; the store's sessions exited 1, "REFUSED: error: ..."."""
+    from riseup.preprocessing.io import budget
+    from riseup.preprocessing.tables import sessions as sessions_table
+
+    root, _ = _root(tmp_path)
+    message = budget.refusal(10**12, force=False, budget=1, hint="read less", root=root)
+
+    def over(*args, **kwargs):
+        raise budget.OverBudget(message)
+
+    monkeypatch.setattr(sessions_table, "read_store_sessions", over)
+    for extra in ((), ("--dry-run",)):
+        assert runner.main(_session_argv(root, *extra)) == 2
+        assert capsys.readouterr().err == message + "\n"
+    assert message.startswith("error: ") and not (root / "labels").exists()
+
+
+def test_the_real_coverage_read_is_priced_and_exits_2(tmp_path, capsys):
+    root, _ = _root(tmp_path)
+    size = (root / "participants.parquet").stat().st_size
+    path = root / "participants.parquet"
+    path.write_bytes(path.read_bytes())
+    gib = (size + 1) / 1024**3  # the participants file is within it; the coverage table is larger than what is left
+    coverage = sum(p.stat().st_size for p in (root / "wearables" / "coverage").rglob("*.parquet"))
+    if coverage <= size + 1:
+        pytest.skip("this root's coverage table is smaller than its participants file")
+    assert runner.main(_session_argv(root, "--byte-budget-gib", repr(gib))) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: this run would read") and "REFUSED" not in err
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("[]", "labels/_CATALOGUE.json is a list"), ('{"labels": {}}', "labels/_CATALOGUE.json has no 'files' mapping"),
+    ("{not json", "labels/_CATALOGUE.json is not valid JSON")])
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)])
+def test_a_malformed_catalogue_is_refused_with_its_reason_not_a_traceback(tmp_path, capsys, text, reason, extra):
+    root, _ = _root(tmp_path)
+    (root / "labels").mkdir()
+    (root / "labels" / labels.CATALOGUE_FILENAME).write_text(text, encoding="utf-8", newline="\n")
+    assert runner.main(_session_argv(root, *extra)) == 1
+    assert capsys.readouterr().err.startswith(f"REFUSED: {reason}")
+    assert [p.name for p in (root / "labels").iterdir()] == [labels.CATALOGUE_FILENAME]
+
+
+def test_another_files_bad_entry_does_not_stop_a_new_label_file(tmp_path, capsys):
+    root, _ = _root(tmp_path)
+    assert runner.main(_session_argv(root)) == 0
+    path = root / "labels" / labels.CATALOGUE_FILENAME
+    catalogue = json.loads(path.read_text(encoding="utf-8"))
+    catalogue["files"]["z.parquet"]["selections"] = {"main": {}}
+    path.write_text(json.dumps(catalogue), encoding="utf-8", newline="\n")
+    argv = [a if a != "z" else "other" for a in _session_argv(root)]
+    assert runner.main(argv) == 0
+    assert labels.read_labelling(root, "other").kept_states == ("1", "2")
+    assert labels.read_catalogue(root)["files"]["z.parquet"]["selections"] == {"main": {}}
+
+
+def test_a_file_that_exists_is_refused_by_the_commands_own_option(tmp_path, capsys):
+    root, _ = _root(tmp_path)
+    assert runner.main(_session_argv(root)) == 0
+    capsys.readouterr()
+    assert runner.main(_session_argv(root)) == 3
+    assert capsys.readouterr().err == "\nlabels/z.parquet exists: pass --overwrite to replace it\n"
+    assert runner.main(_session_argv(root, "--dry-run")) == 0  # a dry run reports it, as before
+    assert "(it exists: pass --overwrite to replace it)." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)])
+@pytest.mark.parametrize("exists", [False, True])
+def test_a_live_run_is_seen_before_anything_is_read(tmp_path, capsys, monkeypatch, extra, exists):
+    from riseup.preprocessing.io import run_marker
+    from riseup.preprocessing.tables import participants as participants_table
+    from riseup.run import _entry
+
+    root, _ = _root(tmp_path)
+    if exists:
+        assert runner.main(_session_argv(root)) == 0  # a run that would have exited 3, or 0 on a dry run
+        capsys.readouterr()
+    read = participants_table.read_participants
+    monkeypatch.setattr(participants_table, "read_participants",
+                        lambda *a, **k: pytest.fail("the participants file was read beside a live run"))
+    with run_marker.hold(root, command="another run"):
+        assert runner.main(_session_argv(root, *extra)) == _entry.EXIT_RUN_IN_PROGRESS
+    out = capsys.readouterr()
+    assert "REFUSING TO START: Another run is writing this dataset" in out.err and out.out == ""
+    with run_marker.reading(root, command="a model run", reads=run_marker.parts(labels=["z"])):
+        assert runner.main(_session_argv(root, *extra)) == _entry.EXIT_RUN_IN_PROGRESS
+    assert "A model run is reading label file 'z'" in capsys.readouterr().err
+    monkeypatch.setattr(participants_table, "read_participants", read)
+    with run_marker.reading(root, command="a model run", reads=run_marker.parts(labels=["another"])):
+        assert runner.main(_session_argv(root, *extra)) == (3 if exists and not extra else 0)

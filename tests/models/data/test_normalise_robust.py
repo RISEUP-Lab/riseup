@@ -135,6 +135,27 @@ def test_the_record_names_its_settings_holds_no_id_and_is_reused_or_refused(tmp_
     assert normalise.read_record(root, "E3600_steps-hr_avg") is None
 
 
+def test_robust_statistics_fitted_on_an_unfinished_build_name_it_and_are_refused_after_a_rebuild(tmp_path):
+    """As the moments' (``test_normalise.py``): the build read is recorded finished or not, and compared with the
+    root's last recorded build."""
+    root, _ = _store(tmp_path)
+    finished = canonical.start_build(root, command="a finished build", overwrite=True)
+    canonical.finish_build(root, finished)
+    _, record, _ = _fit(root)
+    assert record["canonical_build_id"] == finished and "unfinished_build_id" not in record
+    unfinished = canonical.start_build(root, command="a build that never recorded itself as finished", overwrite=True)
+    started = f"fitted on build {finished}.*has been started since \\(build {unfinished}\\)"
+    with pytest.raises(ValueError, match=started):
+        _fit(root)
+    _, record, fitted = _fit(root, overwrite=True)
+    assert fitted and record["canonical_build_id"] is None and record["unfinished_build_id"] == unfinished
+    assert not _fit(root)[2]
+    rebuilt = canonical.start_build(root, command="a rebuild", overwrite=True)
+    canonical.finish_build(root, rebuilt)
+    with pytest.raises(ValueError, match=f"fitted on build {unfinished}.*rebuilt \\(build {rebuilt}\\)"):
+        _fit(root)
+
+
 def test_a_channel_with_no_declared_grid_is_refused(tmp_path):
     root, _ = _store(tmp_path)
     with pytest.raises(ValueError, match="no histogram grid"):

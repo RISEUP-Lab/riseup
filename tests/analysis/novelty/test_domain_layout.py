@@ -24,12 +24,12 @@ def _grid(policies):
     base = [p for p in policies if not p["policy"].startswith("domain_")]
     domain = [p for p in policies if p["policy"].startswith("domain_")]
     blocks = [{"top_m": [1, 2], "alarm_policies": base}] + ([{"top_m": [1], "alarm_policies": domain}] if domain else [])
-    return calibrate.parse_grid("grid", {"strict": 1.0, "lenient": 1.0}, blocks, refractory=7)
+    return calibrate.parse_grid("grid", {"strict": 1.0, "lenient": 1.0}, blocks, quiet_period=7)
 
 
 def test_a_per_domain_policy_beside_m_2_is_refused_in_one_block():
     with pytest.raises(ValueError, match="M = 1 only"):
-        calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0}, [1, 2], WITH_DOMAINS, refractory=7)
+        calibrate.parse_downstream({"strict": 1.0, "lenient": 1.0}, [1, 2], WITH_DOMAINS, quiet_period=7)
 
 
 def _long(run_id: str, rows: list[tuple[str, str, str, float]]) -> pd.DataFrame:
@@ -53,9 +53,10 @@ def round_on_disk(tmp_path):
     for part, people in enumerate((["a", "b"], ["c"])):
         scores, features = [], []
         for p in people:
-            scores.append((p, days[0], "burn_in", 1.0))
+            scores += [(p, days[0], "burn_in", 1.0), (p, days[0], "frozen", 0.0)]
             for k, day in enumerate(days[1:]):
-                scores += [(p, day, "burn_in", 0.0), (p, day, "daily.m1", 0.4 + 0.1 * k), (p, day, "z.m1", 0.2 * k)]
+                scores += [(p, day, "burn_in", 0.0), (p, day, "frozen", 0.0), (p, day, "daily.m1", 0.4 + 0.1 * k),
+                           (p, day, "z.m1", 0.2 * k)]
                 features += [(p, day, "domain.activity", 0.3 + 0.2 * k), (p, day, "feature.steps_total", 0.6)]
                 if p != "b" or k == 1:
                     features.append((p, day, "domain.sleep", 0.7))
@@ -102,8 +103,11 @@ def test_the_daily_scores_alone_never_open_feature_scores(round_on_disk, monkeyp
     monkeypatch.setattr(runs, "read_round_scores", lambda *a, **k: tables.append(a[2]) or real(*a, **k))
     rows = layout.read_rows(base, run_id, outputs=[*layout.DAILY_OUTPUTS, "burn_in"], people=["a", "c"])
     assert tables == ["scores"]
-    expected = real(base, run_id, "scores", outputs=[*layout.DAILY_OUTPUTS, "burn_in"], participants=["a", "c"])
+    # The dormant flag is read whether asked for or not: a layout withholds the dormant days' scores by it.
+    expected = real(base, run_id, "scores", outputs=[*layout.DAILY_OUTPUTS, "burn_in", "frozen"],
+                    participants=["a", "c"])
     pd.testing.assert_frame_equal(rows, expected)
+    assert "frozen" in set(layout.read_rows(base, run_id, outputs=["daily.m1"])["output"].astype(str))
 
 
 def test_the_domain_outputs_are_read_from_feature_scores_narrowed(round_on_disk):
@@ -111,7 +115,8 @@ def test_the_domain_outputs_are_read_from_feature_scores_narrowed(round_on_disk)
     outputs = layout.outputs_for(_grid(WITH_DOMAINS), layout.round_domains(base, run_id))
     rows = layout.read_rows(base, run_id, outputs=[*outputs, "burn_in"], people=["a", "b"])
     assert set(rows["participant_id"].astype(str)) == {"a", "b"}
-    assert set(rows["output"].astype(str)) == {"burn_in", "daily.m1", "z.m1", "domain.activity", "domain.sleep"}
+    assert set(rows["output"].astype(str)) == {"burn_in", "frozen", "daily.m1", "z.m1", "domain.activity",
+                                               "domain.sleep"}
     assert str(rows["participant_id"].dtype) == "category" and str(rows["output"].dtype) == "category"
     lay = layout.from_rows(rows, _units(["a", "b"]), None, outputs=outputs)
     activity, sleep = lay.series.values["domain.activity"], lay.series.values["domain.sleep"]

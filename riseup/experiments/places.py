@@ -2,7 +2,7 @@
 
 An experiment is not one folder. Its recipe is in ``specs/`` (when saved on the Models tab), each
 training it read is a folder of the run tree under ``runs/`` (shared with every experiment
-reaching the same training: ``docs/models/developer-guide/run-tree.md``), its record is
+reaching the same training: ``docs/developer/models/developer-guide/run-tree.md``), its record is
 ``analysis/<analysis_id>/``, and each kept model stays in its training's folder, the record
 pointing at it. Applications and explanations of a kept model are flat folders under ``runs/``.
 
@@ -204,8 +204,9 @@ def _training_files(trainings: t.Sequence[Training], *, filesystem) -> dict[str,
 def experiment_places(root: paths.StorePath, analysis_id: str, *, filesystem=None,
                       explanations: t.Sequence[t.Any] | None = None) -> ExperimentPlaces:
     """Where the experiment ``analysis_id`` on ``root`` keeps its files (module docstring). Reads its record, its
-    kept trainings' manifests and the flat runs' manifests; looks for the record's files and for the tables of one
-    training per model and role; opens no table.
+    kept trainings' manifests and the flat runs' manifests; looks for the record's files, for the tables of one
+    training per model and role, and for the attributions an explanation's pieces hold
+    (``models.io.runs.explain_piece_attributions``: rows about people, kept until it completes); opens no table.
 
     ``explanations``: every explanation run on the root (``readers.explanations`` with no ``kept_id``), when the
     caller has read them already; read once here otherwise, and filtered to the experiment's kept models.
@@ -274,14 +275,21 @@ def experiment_places(root: paths.StorePath, analysis_id: str, *, filesystem=Non
             applications.append(Run(run_id, folder, tuple(files)))
     explained = []
     listed = readers.explanations(root, filesystem=filesystem) if explanations is None else explanations
+    attributed = per_person(explain_tables.ATTRIBUTION_COLUMNS)
     for run in listed:
         if run.kept_id in kept_ids:
             folder = runs.run_dir(root, run.run_id)
+            # An unfinished explanation keeps each round's attributions in its pieces until it completes.
+            pieces = [File(f"{runs.EXPLAIN_PIECES_DIRNAME}/{label}/{runs.ATTRIBUTIONS_NAME}", path, attributed, True)
+                      for label, path in runs.explain_piece_attributions(root, run.run_id,
+                                                                         filesystem=filesystem).items()]
             explained.append(Run(run.run_id, folder, (
-                File(runs.ATTRIBUTIONS_NAME, paths.join(folder, runs.ATTRIBUTIONS_NAME),
-                     per_person(explain_tables.ATTRIBUTION_COLUMNS)),
+                File(runs.ATTRIBUTIONS_NAME, paths.join(folder, runs.ATTRIBUTIONS_NAME), attributed),
+                File(runs.EFFECTS_NAME, paths.join(folder, runs.EFFECTS_NAME),
+                     per_person(explain_tables.EFFECT_COLUMNS)),
                 File(runs.IMPORTANCE_NAME, paths.join(folder, runs.IMPORTANCE_NAME),
-                     per_person(explain_tables.IMPORTANCE_COLUMNS)))))
+                     per_person(explain_tables.IMPORTANCE_COLUMNS)),
+                *pieces)))
 
     units = record.get("units") or {}
     spec = record.get("spec") or {}

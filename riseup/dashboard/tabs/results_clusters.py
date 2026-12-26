@@ -20,7 +20,9 @@ A model with no results over the rounds (one that could not be scored on the mod
 says so (``absent_words``).
 
 The tables' layouts and words are ``riseup.viz.views.results``; which agreement rows are shown
-(the pooled reading, or every part's under ``nested_cv``) is ``riseup.experiments.results.agreement_rows``.
+(the pooled reading, or every part's under ``nested_cv``) is ``riseup.experiments.results.agreement_rows``, and
+under ``nested_cv`` the interval across the parts beside each reading over every part is
+``riseup.experiments.results.corrected_intervals``' of the parts' values, computed when it is read.
 Where the instant reading holds no AMI and ARI, the reader's note says why (a label file the experiment did not name
 gets none), worded by ``viz.views.results.agreement_withheld_words``.
 
@@ -52,6 +54,7 @@ from riseup.dashboard import save_form
 from riseup.dashboard import style
 from riseup.experiments import readers
 from riseup.experiments import results as experiment_results
+from riseup.models import schema as models_schema
 from riseup.preprocessing.io import paths
 from riseup.preprocessing.outcomes import labels
 from riseup.run import _entry
@@ -164,13 +167,14 @@ def _render_grouping(root: str, filesystem, analysis_id: str, found: readers.Clu
             reading, overlaps={key: o for key, o in reading.overlaps.items() if results_view.is_listed(key[0], gone)},
             scores=results_view.listed(reading.scores, record))
     own = labelling == results_view.own_labelling(record)
-    _render_agreement(reading, found, own=own)
+    _render_agreement(reading, found, own=own, record=record)
     _render_tables(root, analysis_id, labelling, reading, found, record)
     _render_compare(root, filesystem, analysis_id, labelling, record, next(f for f in files if f.name == labelling),
                     own=own)
 
 
-def _render_agreement(reading: clustering.GroupingReading, found: readers.Clusters, *, own: bool) -> None:
+def _render_agreement(reading: clustering.GroupingReading, found: readers.Clusters, *, own: bool,
+                      record: dict) -> None:
     _term("agreement")
     scores = reading.scores
     if not len(scores):
@@ -178,9 +182,28 @@ def _render_agreement(reading: clustering.GroupingReading, found: readers.Cluste
         return
     per_part = found.scored_on is None
     rows = experiment_results.agreement_rows(scores, per_part=per_part)
-    table = results_view.agreement_table(rows, per_part=per_part)
+    corrected = _across_parts(scores, per_part=per_part, level=experiment_results.record_level(record))
+    table = results_view.agreement_table(rows, per_part=per_part, corrected=corrected)
     st.dataframe(table, hide_index=True, width="stretch", column_config=_columns(table))
     st.caption(model_view.GLOSSARY["interval"])
+    _caption_across_parts(table)
+
+
+def _across_parts(scores: pd.DataFrame, *, per_part: bool, level: float) -> pd.DataFrame | None:
+    """The one gate of the interval across the parts beside an agreement table: read part by part (nested
+    cross-validation's held-out parts), ``experiments.results.corrected_intervals`` of the scores by model and metric,
+    from the parts' own values, at ``level``, that of the people interval beside it; read on one side, ``None``."""
+    if not per_part:
+        return None
+    return experiment_results.corrected_intervals(scores, by=["rung", "metric"], round_column="fold",
+                                                  pooled=models_schema.FOLD_ALL, alpha=level)
+
+
+def _caption_across_parts(table: pd.DataFrame) -> None:
+    """What the interval across the parts counts, under an agreement table holding it."""
+    words = results_view.agreement_across_parts_words(table)
+    if words:
+        st.caption(words)
 
 
 def _render_tables(root: str, analysis_id: str, labelling: str, reading: clustering.GroupingReading,
@@ -301,7 +324,7 @@ def _render_compare(root: str, filesystem, analysis_id: str, labelling: str, rec
             st.warning(results_view.BUSY_WORDS)
             return
         if st.button(results_view.COMPARE_BUTTON, type="primary", key=_k(f"compare.launch.{analysis_id}", root)):
-            if pane.invalid(pane.parser(RUNNER), argv):
+            if pane.invalid(RUNNER, argv):
                 st.error("Not started: RISE UP's check refuses this command.")
                 return
             jobs.launch(RUNNER, argv, root=root, command=model_view.command_text(RUNNER, argv))
@@ -424,9 +447,13 @@ def _render_comparison_agreement(comparison: dict, record: dict) -> None:
         return
     per_part = results_view.read_per_part(comparison)
     rows = experiment_results.agreement_rows(scores, per_part=per_part)
-    table = results_view.comparison_table(results_view.agreement_table(rows, per_part=per_part), record)
+    # At the level the comparison kept for its people interval, not the experiment's.
+    corrected = _across_parts(scores, per_part=per_part, level=experiment_results.record_level(comparison))
+    table = results_view.comparison_table(results_view.agreement_table(rows, per_part=per_part, corrected=corrected),
+                                          record)
     st.dataframe(table, hide_index=True, width="stretch", column_config=_columns(table))
     st.caption(model_view.GLOSSARY["interval"])
+    _caption_across_parts(table)
     why = results_view.no_interval_words(comparison, table)
     if why:
         st.caption(why)

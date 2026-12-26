@@ -49,7 +49,6 @@ __all__ = [
     "EXTREME_OBJECTIVES",
     "POLICIES",
     "TABLE_POLICIES",
-    "TIE_TOLERANCE",
     "YOUDEN",
     "ThresholdPolicy",
     "make_thresholds",
@@ -81,13 +80,6 @@ EXTREME_OBJECTIVES: dict[str, str] = {
                  "where only the few highest scores are called positive: when the highest score is one positive's, "
                  "precision is 1 there, with that one person called positive",
 }
-
-#: Two values of an objective closer than this are a tie, which the highest cut-off wins (:func:`tune_threshold`).
-#: Equal fractions computed by different routes (Youden's J from ``sklearn.metrics.roc_curve``, a metric from its own
-#: counts) differ in the last bits, near 1e-16; with the tolerance, balanced accuracy, (J + 1) / 2, chooses the cut-off
-#: Youden's J chooses, ties included. Two different values of these objectives on n people (fractions whose
-#: denominators are at most 2n) differ by at least 1 / (4n²), above the tolerance while n is under 1.5 million.
-TIE_TOLERANCE: float = 1e-13
 
 
 @dataclasses.dataclass(frozen=True)
@@ -253,8 +245,8 @@ def tune_threshold(
     -------
     float
         Among the candidate thresholds (the observed person scores) the one
-        with the best objective; on a tie, values within
-        :data:`TIE_TOLERANCE`, the highest (the most conservative call), so
+        with the best objective; on a tie, values ``models.schema.scores_tie``
+        counts as one score, the highest (the most conservative call), so
         Youden's J and balanced accuracy, (J + 1) / 2, choose the same one. A
         candidate at which the objective is undefined (its function raises
         ``ValueError``) is skipped, never scored as a number standing in for
@@ -295,12 +287,19 @@ def tune_threshold(
     return float(candidates[_highest_best(values)])
 
 
+# Two values of an objective are a tie when ``models.schema.scores_tie`` says they are one score (within
+# ``models.schema.SCORE_TIE_TOLERANCE``, 1e-12, absolutely or relative to the larger), and the highest cut-off wins it
+# (:func:`tune_threshold`). Equal fractions computed by different routes (Youden's J from ``sklearn.metrics.roc_curve``,
+# a metric from its own counts) differ in the last bits, near 1e-16; with the tolerance, balanced accuracy, (J + 1) / 2,
+# chooses the cut-off Youden's J chooses, ties included. Two different values of these objectives on n scoring units
+# (fractions whose denominators are at most 2n) differ by at least 1 / (4n²), above the tolerance while n is under
+# 500,000.
 def _highest_best(values: np.ndarray) -> int:
-    """The position of the best value among candidates listed from the highest cut-off down: the first within
-    :data:`TIE_TOLERANCE` of the largest finite value, so the highest cut-off wins a tie. ``NaN`` (undefined) is
+    """The position of the best value among candidates listed from the highest cut-off down: the first that ties the
+    largest finite value (``models.schema.scores_tie``), so the highest cut-off wins a tie. ``NaN`` (undefined) is
     skipped."""
     best = np.nanmax(values)
-    return int(np.flatnonzero(values >= best - TIE_TOLERANCE)[0])
+    return int(np.flatnonzero(schema.scores_tie(values, best))[0])
 
 
 def _objective_at(metric: registry.Metric, y: np.ndarray, s: np.ndarray, cut: float) -> float:

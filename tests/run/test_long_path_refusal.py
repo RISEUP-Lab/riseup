@@ -55,6 +55,20 @@ def test_an_experiment_over_the_limit_is_refused_in_plain_words_and_writes_nothi
     assert not _written(root)
 
 
+def test_the_library_refuses_it_too_before_anything_is_trained(tmp_path, monkeypatch):
+    """``experiments.run`` asks the same question once it has planned, before the first round, in the same words."""
+    from riseup import experiments
+
+    root = _episodic.write_episodic_root(tmp_path / "root")
+    spec = _episodic.experiment_spec(tmp_path, rungs=RUNGS)
+    limit = _needed(root, spec) - 1
+    monkeypatch.setattr(paths, "path_length_limit", lambda: limit)
+    with pytest.raises(ValueError, match="This experiment would save files whose path is up to") as refused:
+        experiments.run(root, spec, progress=False)
+    assert str(refused.value) == places.long_path_refusal(_plan(root, spec), limit=limit)
+    assert not _written(root)
+
+
 def test_an_experiment_that_fits_under_the_limit_is_planned(tmp_path, capsys, monkeypatch):
     root = _episodic.write_episodic_root(tmp_path / "root")
     spec = _episodic.experiment_spec(tmp_path, rungs=RUNGS)

@@ -1,0 +1,34 @@
+{
+  "description": "chronos-readout",
+  "task": {
+    "task": "trait_supervised",
+    "labelling": "group",
+    "labelling_mode": "session",
+    "level": "participant",
+    "classes": {"case": ["case"], "control": ["control"]},
+    "positive_class": "case",
+    "target_rule": "whole_unit_in_one_state",
+    "unit": {"epoch_length_s": 3600, "length": 7, "step_size": 1, "max_gap_days": 1},
+    "split": "by_group_5folds",
+    "representative": "all"
+  },
+  "protocol": "single_split",
+  "weighting": "per_person",
+  "level_aggregation": {"units": "mean_probability", "blocks": "length_weighted"},
+  "embedding_sets": {
+    "chronos": {
+      "embedder": "chronos2",
+      "params": {"pooling": "reg"},
+      "channels": ["steps"],
+      "transforms": {"steps": "raw"}
+    }
+  },
+  "rungs": {
+    "baseline": {"model": "dummy_prior", "sources": []},
+    "logreg_chronos": {"model": "logreg", "sources": ["embeddings:chronos"]}
+  },
+  "selection": {"metric": "auroc", "level": "person"},
+  "metrics": {"report": ["auroc", "brier"], "threshold_policy": null},
+  "bootstrap": {"n": 1000, "seed": 0},
+  "seed": 0
+}

@@ -27,6 +27,7 @@ def _provenance(**overrides) -> dict:
         "resampling": None,
         "n_sessions": 1,
         "n_sessions_calibrated": 1,
+        "n_sessions_calibrated_above_target": 0,
         "n_sessions_without_night": 0,
         "sessions": [{"session_id": None}],
     }
@@ -63,8 +64,19 @@ def test_the_record_carries_exactly_the_shared_keys_in_order():
     # The per-night bounds are recorded once here, not per row.
     assert set(summary["sleep_nights"]["bounds"]) == {
         "min_tso_duration_min", "max_tso_duration_min",
-        "min_night_coverage_fraction", "sleep_efficiency_bounds",
+        "min_night_coverage_fraction", "sleep_efficiency_bounds", "min_night_valid_hours",
     }
+
+
+def test_a_source_whose_nights_no_day_window_found_records_no_bound_on_valid_hours():
+    # The All of Us runner records these for nights that are never checked for valid hours, and its
+    # records keep the four bounds they have always held.
+    assert list(qc_summary.night_qc_bounds()) == [
+        "min_tso_duration_min", "max_tso_duration_min",
+        "min_night_coverage_fraction", "sleep_efficiency_bounds",
+    ]
+    assert qc_summary.night_qc_bounds(day_windows=True) == {
+        **qc_summary.night_qc_bounds(), "min_night_valid_hours": 16.0}
 
 
 def test_a_cohort_appends_keys_after_the_shared_ones_and_may_not_shadow_them():
@@ -159,6 +171,55 @@ def test_a_modality_reporting_no_holes_carries_neither_key():
     summary = qc_summary.summarise_modalities([_session("eda", n_samples=10)])["eda"]
     assert "n_breaks" not in summary
     assert "break_seconds" not in summary
+
+
+def _eda_rules(n_samples, temperature, slew=0.0):
+    return _session("eda", n_samples=n_samples, has_temperature=temperature is not None,
+                    rule_fractions={"out_of_range": 0.1, "slew": slew, "temperature": temperature, "missing": 0.0})
+
+
+def test_rule_3s_share_is_over_the_sessions_it_ran_in_and_the_summary_says_how_many():
+    """Two sessions with a temperature, one without: what rule 3 rejected is divided by the two's samples alone."""
+    sessions = [_eda_rules(100, 0.5), _eda_rules(300, 0.1, slew=0.2), _eda_rules(600, None)]
+    summary = qc_summary.summarise_modalities(sessions)["eda"]
+    assert summary["n_sessions"] == 3 and summary["n_sessions_rule_3"] == 2
+    assert summary["rule_fractions"]["temperature"] == pytest.approx((50 + 30) / 400)
+    # The other rules ran in every session, so theirs are over every sample.
+    assert summary["rule_fractions"]["slew"] == pytest.approx(60 / 1000)
+    assert summary["rule_fractions"]["out_of_range"] == pytest.approx(0.1)
+
+
+def test_rule_3_that_ran_in_no_session_has_no_share():
+    summary = qc_summary.summarise_modalities([_eda_rules(100, None), _eda_rules(300, None)])["eda"]
+    assert summary["rule_fractions"]["temperature"] is None and summary["n_sessions_rule_3"] == 0
+
+
+def test_the_roll_up_names_each_session_without_samples_and_why():
+    sessions = [
+        {"session_id": "ses-01", **_session("eda", n_samples=10)},
+        {"session_id": "ses-02", **_session("eda", skipped="no file in this session", skipped_reason="no file",
+                                            n_samples=0)},
+        # A report written before the reason was recorded held no samples, which is all it said.
+        {"session_id": "ses-03", **_session("eda", skipped="no samples in this session", n_samples=0)},
+    ]
+    summary = qc_summary.summarise_modalities(sessions)["eda"]
+    assert summary["n_sessions_skipped"] == 2
+    assert summary["sessions_skipped"] == {"ses-02": "no file", "ses-03": "no samples"}
+    assert summary["every_session_skipped"] is False
+    every = qc_summary.summarise_modalities(sessions[1:])["eda"]
+    assert every["every_session_skipped"] is True
+    none = qc_summary.summarise_modalities(sessions[:1])["eda"]
+    assert none["sessions_skipped"] == {} and none["every_session_skipped"] is False
+
+
+def test_the_sensors_a_participant_lacked_are_read_from_the_two_counts():
+    record = {"modalities": {"eda": {"n_sessions": 2, "n_sessions_skipped": 2},
+                             "bvp": {"n_sessions": 2, "n_sessions_skipped": 1},
+                             "accelerometer": {"n_sessions": 2}}}
+    assert qc_summary.sensors_lacking(record) == {"bvp": "some_sessions", "eda": "every_session"}
+    assert qc_summary.sensors_lacking({"modalities": {"eda": {"n_sessions": 1, "n_sessions_skipped": 0}}}) == {}
+    assert qc_summary.sensors_lacking({}) == {}
+    assert qc_summary.sensors_lacking({"modalities": {"eda": {"n_sessions": "2", "n_sessions_skipped": True}}}) == {}
 
 
 def test_every_field_a_pipeline_reports_reaches_the_roll_up():

@@ -1,4 +1,4 @@
-"""What identifies a result (``docs/models/developer-guide/identity.md``).
+"""What identifies a result (``docs/developer/models/developer-guide/identity.md``).
 
 A model is kept on a small root (``tests/models/_kept_root.py``) whose canonical build is
 recorded, and the root is then rebuilt by rewriting its build record (what a rebuild
@@ -151,6 +151,29 @@ def test_the_same_spec_on_the_same_build_and_inputs_is_already_recorded(source, 
     assert kr.analysis_ids(root) == {source.analysis_id}
 
 
+@pytest.mark.parametrize("version", [None, "0.0.1"])
+def test_the_version_that_computed_a_feature_set_moves_no_id(source, tmp_path, version):
+    """A set that records the version of RISE UP, one that records another and one written before the key existed are
+    one input: the same learner, whose rounds are reused, and the same experiment."""
+    import json
+
+    from riseup.preprocessing.io import features
+
+    def learners(root):
+        return sorted(p.relative_to(root).as_posix() for p in (root / "runs").glob("task-*/learner-*"))
+
+    root = _copy(source, tmp_path)
+    path = features.config_path(root, kr.STORE)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    assert config.pop("riseup_version")
+    path.write_text(json.dumps({**config, **({} if version is None else {"riseup_version": version})}),
+                    encoding="utf-8", newline="\n")
+    shutil.rmtree(root / "analysis")
+    assert kr.run_experiment(root, source.spec) == 0
+    assert kr.analysis_ids(root) == {source.analysis_id}
+    assert learners(root) == learners(source.root)
+
+
 def test_an_apply_records_each_applications_model_and_inputs(source, tmp_path):
     root = _copy(source, tmp_path)
     spec = kr.apply_spec(tmp_path / "specs", kept={"hgb": f"{source.analysis_id}/hgb"})
@@ -179,30 +202,59 @@ def _drift(caught) -> list[str]:
     return [str(w.message) for w in caught if issubclass(w.category, runs.VersionDrift)]
 
 
+def test_rerunning_a_recorded_experiment_warns_of_rounds_made_under_other_versions_and_registers_nothing(
+        source, tmp_path):
+    """A plain rerun of a recorded experiment answers exit 3 without registering (it reads nothing of the dataset, so
+    a run writing the tables does not refuse it), and still says which of its rounds were made under other versions:
+    their manifests are under runs/."""
+    import warnings
+
+    from riseup.preprocessing.io import run_marker
+
+    root = _copy(source, tmp_path)
+    rounds = list((root / "runs").glob("task-*/learner-*/setting-*/round-*/manifest.json"))
+    assert rounds and all("packages" in p.read_text(encoding="utf-8") for p in rounds)
+    with run_marker.hold(root, command="python -m riseup.run.coverage --apply", writes=run_marker.parts(tables=True)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert kr.run_experiment(root, source.spec) == 3  # a registration would have been refused: exit 4
+        assert _drift(caught) == []  # nothing differs: nothing said
+        for path in rounds:
+            _age(path)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert kr.run_experiment(root, source.spec) == 3
+    assert not (root / run_marker.READING).exists()
+    drift = _drift(caught)
+    assert len(drift) >= len(rounds) and len(set(drift)) == 1  # one wording for every round
+    assert "a complete fit round" in drift[0] and "numpy 0.0.1 -> " in drift[0]
+
+
 def test_reusing_complete_rounds_made_under_other_versions_warns_once_per_difference(source, tmp_path):
     import warnings
 
     root = _copy(source, tmp_path)
     rounds = list((root / "runs").glob("task-*/learner-*/setting-*/round-*/manifest.json"))
     assert rounds and all("packages" in p.read_text(encoding="utf-8") for p in rounds)
+    # A rescore reuses every round, registered as reading the dataset.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert kr.run_experiment(root, source.spec) == 3  # every round reused, then "already recorded"
+        assert kr.run_experiment(root, source.spec, "--rescore") == 0
     assert _drift(caught) == []  # nothing differs: nothing said
     for path in rounds:
         _age(path)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert kr.run_experiment(root, source.spec) == 3
+        assert kr.run_experiment(root, source.spec, "--rescore") == 0
     drift = _drift(caught)
-    assert len(drift) >= len(rounds) and len(set(drift)) == 1  # one wording: the default filter prints it once
+    assert len(drift) >= len(rounds) and len(set(drift)) == 1  # one wording for every round
     assert "a complete fit round" in drift[0] and "numpy 0.0.1 -> " in drift[0]
 
 
 def test_reading_back_an_application_or_an_explanation_made_under_other_versions_warns(source, tmp_path):
     import warnings
 
-    from riseup.models import explanations
+    from riseup.models.explain import explanations
     from riseup.models.apply import apply
 
     pytest.importorskip("shap")
@@ -336,5 +388,12 @@ def test_apply_compares_every_feature_set_setting_reading_one_the_kept_record_la
     record = json.loads(path.read_text(encoding="utf-8"))
     record["inputs"]["stores"][kr.STORE].pop("respect_sessions")
     path.write_text(json.dumps(record), encoding="utf-8", newline="\n")
-    with pytest.raises(kept_mod.KeptRefused, match="respect_sessions: True here, None for the model"):
+    with pytest.raises(kept_mod.KeptRefused, match="(?s)respect_sessions: True here, None for the model.*"
+                                                   "compute a feature set here with the model's settings"):
         apply(root, f"{source.analysis_id}/hgb")
+    # A model kept before the circadian formulas last changed: the experiment is what to run again.
+    record["inputs"]["stores"][kr.STORE].update(respect_sessions=True, circadian_definitions="2000-01-01")
+    path.write_text(json.dumps(record), encoding="utf-8", newline="\n")
+    with pytest.raises(kept_mod.KeptRefused, match="'2000-01-01' for the model.*run the model's experiment again") as no:
+        apply(root, f"{source.analysis_id}/hgb")
+    assert "with the model's settings" not in str(no.value)

@@ -173,6 +173,23 @@ def test_the_scoring_configuration_is_one_definition(tmp_path):
     assert runs.metrics_scoring(target="auroc", level="person", tracked=[], threshold=None)["threshold"] is None
 
 
+def test_a_vote_holds_its_aggregation_in_the_scoring_configuration_and_every_other_keeps_its_key():
+    """Under a vote every selection score is read on each key's share of units at the cut-off, so a vote's entry and
+    search record are never a mean's under the same policy; any other aggregation adds nothing, so an existing key
+    (``7203c47ac6ec48dc``, computed before the field existed) does not move."""
+    common = dict(target="auroc", level="participant", tracked=["auroc", "recall", "specificity"],
+                  threshold={"policy": "fixed", "value": 0.5})
+    plain = runs.metrics_scoring(**common)
+    for name in ("mean_probability", "mean_value", "key_value", None):
+        assert runs.metrics_scoring(**common, aggregation=name) == plain
+    assert runs.scoring_key(plain) == "7203c47ac6ec48dc"
+    vote = runs.metrics_scoring(**common, aggregation="majority_vote")
+    assert vote == {**plain, "aggregation": "majority_vote"}
+    assert runs.scoring_key(vote) != runs.scoring_key(plain)
+    with pytest.raises(ValueError, match="only for a vote"):
+        runs.scoring_key({**plain, "aggregation": "mean_probability"})
+
+
 def test_two_writers_adding_two_scorings_to_one_complete_round_both_land(tmp_path):
     """``amend_round``: the writers take turns at the round's marker, so a read-modify-write loses nothing."""
     import threading

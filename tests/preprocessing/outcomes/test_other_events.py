@@ -196,3 +196,40 @@ def test_the_settings_fingerprint_is_carried_by_the_writer_and_returned_by_the_r
     catalogue_file.write_text(json.dumps(doc), encoding="utf-8", newline="\n")
     with pytest.raises(ValueError, match="a non-empty string"):
         oe.read_other_events(tmp_path, name, windows=None)
+
+
+def test_a_table_whose_catalogue_entry_cannot_be_written_is_not_left_on_the_root(tmp_path, monkeypatch):
+    """The file and its entry go together: a first write leaves no file, a replacement leaves the file it replaced."""
+    name = "study_a__other_events"
+    path = tmp_path / labels.LABELS_DIRNAME / f"{name}.parquet"
+
+    def refuses(*args, **kwargs):
+        raise OSError("the catalogue cannot be written")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(labels, "write_catalogue", refuses)
+        with pytest.raises(OSError, match="cannot be written"):
+            oe.write_other_events(tmp_path, name, TABLE, windows=WINDOWS)
+    assert not path.exists()
+    version = oe.write_other_events(tmp_path, name, TABLE, windows=WINDOWS)
+    held = path.read_bytes()
+    with monkeypatch.context() as patched:
+        patched.setattr(labels, "write_catalogue", refuses)
+        with pytest.raises(OSError, match="cannot be written"):
+            oe.write_other_events(tmp_path, name, TABLE.iloc[:3], windows=WINDOWS, overwrite=True)
+    assert path.read_bytes() == held
+    assert oe.read_other_events(tmp_path, name, windows=WINDOWS).version == version  # still the sealed table
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(lambda root: oe.write_other_events(root, "x__other_events", TABLE, windows=WINDOWS), id="write"),
+    pytest.param(lambda root: oe.write_other_events(root, "x__other_events", TABLE, windows=WINDOWS, dry_run=True),
+                 id="dry_run"),
+    pytest.param(lambda root: oe.read_other_events(root, "x__other_events", windows=None), id="read"),
+    pytest.param(lambda root: oe.table_version(root, "x__other_events"), id="table_version"),
+])
+def test_a_cloud_location_without_its_filesystem_is_refused(tmp_path, monkeypatch, call):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="is a URI but no filesystem= was given"):
+        call("gs://bucket/study")
+    assert list(tmp_path.iterdir()) == []

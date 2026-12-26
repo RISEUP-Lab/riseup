@@ -93,12 +93,12 @@ def local_rows(attributions: Attributions, keys: pd.DataFrame, *, method: str,
 
 
 def mean_abs_rows(attributions: Attributions, *, method: str, groups: t.Mapping[str, t.Sequence[str]],
-                  n_people: int) -> pd.DataFrame:
+                  n_people: int, round_: str = tables.ROUND_ALL) -> pd.DataFrame:
     """``importance.parquet`` rows of statistic ``mean_abs``: per input, and per group, per output.
 
     The mean over units of the absolute attribution (SHAP's global importance),
     a group's being the absolute sum of its
-    members' per unit.
+    members' per unit. ``round_`` is the rows' ``round`` (``tables.round_label``).
     """
     n, _, _ = attributions.values.shape
     position = {name: j for j, name in enumerate(attributions.names)}
@@ -115,7 +115,8 @@ def mean_abs_rows(attributions: Attributions, *, method: str, groups: t.Mapping[
     frame = pd.DataFrame(rows, columns=["kind", "input", "output", "value"])
     frame.insert(0, "method", method)
     frame.insert(4, "statistic", "mean_abs")
-    frame.insert(5, "scale", attributions.scale)
+    frame.insert(5, "round", round_)
+    frame.insert(6, "scale", attributions.scale)
     frame["ci_low"], frame["ci_high"] = np.nan, np.nan
     frame["n_people"], frame["n_units"] = int(n_people), int(n)
     return frame.astype(tables.IMPORTANCE_DTYPES)[tables.IMPORTANCE_COLUMNS]

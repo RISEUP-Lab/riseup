@@ -1,4 +1,4 @@
-"""The score permutation importance is read by: lent to ``models.explanations``, with its people-resampling draws.
+"""The score permutation importance is read by: lent to ``models.explain.explanations``, with its people-resampling draws.
 
 ``models`` computes no metric, so an
 explanation run is lent its score by the runner (``riseup.run.explain``):
@@ -13,7 +13,23 @@ same metric registry), over everyone (``"score"``) and under each of
 experiment intervals** (``analysis.bootstrap``: people resampled within the
 strata of the classes they hold, as weights), drawn once from the first rows
 it scores and reused on every call, so each draw scores the same people
-before and after a shuffle and the loss's interval is paired.
+before and after a shuffle and the loss's interval is paired. An explanation
+pooled over rounds is lent one scorer per round, each with its own ``stream``
+of draws (:class:`ImportanceScorer`), and the rounds' readings are pooled by
+``analysis.bootstrap.mean_of_rounds``, as the experiments' tables pool their
+folds.
+
+A draw's value is the metric's own on the people it holds
+(``analysis.metrics.draws.value``), and the draws of one call are scored
+together (``analysis.metrics.draws.values``): vectorised across the draws for
+the selection metrics that read the scores alone and have a vectorised form
+(``draws.VECTORISED``: the defaults, ``auroc`` and ``mae``, among them), so a
+call costs about one pass over the draws' weights rather than one
+``sklearn.metrics`` call per draw. A per-class metric (``auroc_ovr:<class>``)
+has none, and is scored one draw at a time. A vectorised value
+can differ from the one-at-a-time value in the last bits, relative to its size:
+never by more than ``draws.TOLERANCE`` (1e-12) times the larger of 1 and the
+value (``tests/analysis/test_metric_draws.py``).
 
 Every value is **oriented so that greater is better**: a metric where smaller
 is better (MAE, the Brier score) is negated, so a loss is always the
@@ -33,6 +49,8 @@ import pandas as pd
 
 from riseup.analysis import aggregate as aggregate_mod
 from riseup.analysis import bootstrap, selection
+from riseup.analysis import experiment as experiment_mod
+from riseup.analysis.metrics import draws as draws_mod
 from riseup.analysis.metrics import registry
 from riseup.models import schema
 
@@ -43,8 +61,9 @@ __all__ = ["ALPHA", "DEFAULT_METRICS", "ImportanceScorer", "default_metric"]
 DEFAULT_METRICS: dict[str, str] = {schema.BINARY: "auroc", schema.MULTICLASS: "auroc_ovr_macro",
                                    schema.REGRESSION: "mae"}
 
-#: The interval's level: 95 %, as the experiments' tables give theirs.
-ALPHA: float = 0.05
+#: The interval's level: the experiments' own (``analysis.experiment.ALPHA``), so an importance's interval reads as
+#: the experiment's tables do.
+ALPHA: float = experiment_mod.ALPHA
 
 
 def default_metric(task_kind: str) -> str:
@@ -74,6 +93,15 @@ class ImportanceScorer:
         People-resampling draws, at least 1.
     seed : int
         The draws' seed (``bootstrap.draw_seed``).
+    stream : int, optional
+        Which stream of draws: ``None`` for one set of people (``bootstrap.draw_seed(seed, "explain", metric,
+        level)``); an outer part for one round of a pooled explanation, whose people are drawn from a stream of
+        their own (``bootstrap.draw_seed(seed, "explain", metric, level, stream)``).
+
+    Attributes
+    ----------
+    alpha : float
+        The interval's level (:data:`ALPHA`).
 
     Raises
     ------
@@ -83,7 +111,7 @@ class ImportanceScorer:
     """
 
     def __init__(self, *, task_kind: str, task_level: str, metric: str, level: str, positive_class: str | None,
-                 aggregation: str, n_draws: int, seed: int) -> None:
+                 aggregation: str, n_draws: int, seed: int, stream: int | None = None) -> None:
         output_kind = "regression" if task_kind == schema.REGRESSION else None
         found = registry.get_metric(metric, task_kind, output_kind=output_kind)
         if found.needs_threshold or found.reference_model is not None:
@@ -97,12 +125,16 @@ class ImportanceScorer:
             raise ValueError(f"at least one resampling draw, got {n_draws}")
         self.task_kind, self.task_level, self.metric, self.level = task_kind, task_level, metric, level
         self.positive_class, self.n_draws, self.seed = positive_class, int(n_draws), int(seed)
+        self.stream = None if stream is None else int(stream)
+        self.alpha = ALPHA
         self.greater_is_better = bool(found.greater_is_better)
         self._metric = found
         self._method = aggregate_mod.get_aggregator(aggregation, task_kind).name
         self._clusters: np.ndarray | None = None
+        self._classes: list[str] | None = None
         self._weights: np.ndarray | None = None
         self._varies: bool | None = None
+        self._keys = [f"draw_{b:05d}" for b in range(self.n_draws)]
 
     # --- the arrays a metric reads --------------------------------------------------------------
 
@@ -123,6 +155,7 @@ class ImportanceScorer:
             classes = selection.task_classes(rows, self.task_kind, self.positive_class)
             keys, y, s = selection.person_arrays(people, task_kind=self.task_kind, positive_class=self.positive_class,
                                                  classes=classes, level=self.task_level)
+            self._classes = classes
         return keys["participant_id"].astype(str).to_numpy(), y, s
 
     def _draw_weights(self, clusters: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -130,23 +163,32 @@ class ImportanceScorer:
             kind = "value" if self.task_kind == schema.REGRESSION else "classes"
             labels = np.zeros(len(y), dtype=np.int64) if kind == "value" else np.asarray(y, dtype=np.int64)
             strata = bootstrap.cluster_strata(clusters, labels, target_kind=kind)
-            rng = bootstrap.draw_seed(self.seed, "explain", self.metric, self.level)
+            parts = () if self.stream is None else (self.stream,)
+            rng = bootstrap.draw_seed(self.seed, "explain", self.metric, self.level, *parts)
             self._clusters = clusters.copy()
-            self._weights = bootstrap.stratified_cluster_weights(clusters, strata, self.n_draws, rng)
+            # Held with each draw's weights contiguous: every call gathers a draw's rows in the order of the scores.
+            self._weights = np.ascontiguousarray(
+                bootstrap.stratified_cluster_weights(clusters, strata, self.n_draws, rng))
             self._varies = bootstrap.can_vary(clusters, strata)
         elif not np.array_equal(clusters, self._clusters):
             raise ValueError("an importance score is drawn over one set of scoring keys, in one order; these rows "
                              "reduce to another")
         return self._weights
 
-    def _value(self, y: np.ndarray, s: np.ndarray, weights: np.ndarray | None = None) -> float:
-        if weights is not None:
-            keep = weights > 0
-            y, s, weights = y[keep], s[keep], weights[keep]
-        try:
-            return float(self._metric.fn(y, s, sample_weight=weights, threshold=None))
-        except ValueError:  # a draw holding one class: undefined, as the experiments' tables count it
-            return float("nan")
+    def _read(self, y: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The arrays the metric reads (``selection.one_vs_rest``): a per-class metric (``auroc_ovr:<class>``) reads
+        its class against the rest, as ``selection.score`` scores it. The draws stay stratified by every class, as an
+        experiment's are (:meth:`_draw_weights` is given the class indices)."""
+        return selection.one_vs_rest(self._metric, y, s, self._classes)
+
+    def _value(self, y: np.ndarray, s: np.ndarray) -> float:
+        """The metric over everyone scored (``metrics.draws.value``, no weights)."""
+        return draws_mod.value(self._metric, *self._read(y, s))
+
+    def _draws(self, y: np.ndarray, s: np.ndarray, weights: np.ndarray) -> np.ndarray:
+        """The metric under each draw (``metrics.draws.values``: the draws scored together where the metric has a
+        vectorised form, one at a time otherwise)."""
+        return draws_mod.values(self._metric, *self._read(y, s), weights)
 
     # --- what is lent ---------------------------------------------------------------------------
 
@@ -156,8 +198,7 @@ class ImportanceScorer:
         weights = self._draw_weights(clusters, y)
         sign = 1.0 if self.greater_is_better else -1.0
         out = {"score": sign * self._value(y, s)}
-        for b in range(self.n_draws):
-            out[f"draw_{b:05d}"] = sign * self._value(y, s, weights[b])
+        out.update(zip(self._keys, (sign * self._draws(y, s, weights)).tolist()))
         return out
 
     def interval(self, draws: np.ndarray) -> tuple[float, float]:
@@ -167,13 +208,32 @@ class ImportanceScorer:
             return float("nan"), float("nan")
         return bootstrap.percentile_interval(np.asarray(draws, dtype="float64"), ALPHA)
 
+    @property
+    def varies(self) -> bool:
+        """Whether a draw can differ from the people scored (``bootstrap.can_vary``), once rows have been scored.
+
+        Raises
+        ------
+        ValueError
+            Nothing scored yet: the draws are made from the first rows scored.
+        """
+        if self._varies is None:
+            raise ValueError("the draws are made from the first rows scored, and none has been scored yet")
+        return bool(self._varies)
+
+    def reading(self, rows: pd.DataFrame) -> tuple[float, np.ndarray, bool]:
+        """The metric on these rows as it reads (not negated), its value under each draw, and whether a draw can
+        differ from the people scored: what ``bootstrap.mean_of_rounds`` pools over rounds."""
+        clusters, y, s = self._arrays(rows)
+        weights = self._draw_weights(clusters, y)
+        return self._value(y, s), self._draws(y, s, weights), self.varies
+
     def report(self, rows: pd.DataFrame) -> dict[str, t.Any]:
         """The metric on the people explained, as it reads (not negated), with its interval: ``metrics.json``."""
         clusters, y, s = self._arrays(rows)
-        weights = self._draw_weights(clusters, y)
-        draws = np.array([self._value(y, s, weights[b]) for b in range(self.n_draws)])
+        value, draws, _ = self.reading(rows)
         low, high = self.interval(draws)
-        return {"metric": self.metric, "level": self.level, "value": self._value(y, s),
+        return {"metric": self.metric, "level": self.level, "value": value,
                 "ci_low": None if np.isnan(low) else low, "ci_high": None if np.isnan(high) else high,
                 "n_people": int(len(np.unique(clusters))),
                 "n_units": int(len(rows[list(schema.UNIT_KEY)].drop_duplicates()))}

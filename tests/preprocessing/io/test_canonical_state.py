@@ -12,6 +12,7 @@ no data roots present.
 """
 
 import json
+from unittest import mock
 
 import pandas as pd
 import pytest
@@ -95,6 +96,14 @@ def _write_shards(root, *, length=60, finalize):
     return plan
 
 
+def _write_both_forms(root):
+    """A coalesce that wrote the single file and died before removing the shards it folded."""
+    plan = _write_shards(root, finalize=True)
+    with mock.patch.object(canonical.paths, "remove_tree", side_effect=KeyboardInterrupt("died")), \
+            pytest.raises(KeyboardInterrupt):
+        canonical.coalesce_canonical_table(root, "epochs", shard_index=plan, epoch_length_s=60, progress=False)
+
+
 def _state(root, *, length=60):
     return canonical.canonical_table_state(root, "epochs", epoch_length_s=length)
 
@@ -151,20 +160,15 @@ def test_a_single_file_beside_a_marked_directory_is_complete(tmp_path):
     would send an operator rebuilding a store that is already correct -- the
     mirror of the mistake the test above guards.
     """
-    from unittest import mock
-
     root = _store(tmp_path)
-    plan = _write_shards(root, finalize=True)
-    with mock.patch.object(canonical.paths, "remove_tree", side_effect=KeyboardInterrupt("died")), \
-            pytest.raises(KeyboardInterrupt):
-        canonical.coalesce_canonical_table(root, "epochs", shard_index=plan, epoch_length_s=60, progress=False)
+    _write_both_forms(root)
     assert canonical.canonical_path(root, "epochs", epoch_length_s=60).exists()
     assert canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60).is_dir()
     assert _state(root) == canonical.STATE_COMPLETE
 
 
 def test_the_writers_never_leave_a_single_file_beside_the_other_form_of_its_table(tmp_path):
-    """Without ``overwrite`` an existing table is left alone in either form; with it, the other form goes.
+    """Without ``overwrite`` an existing table refuses the write, in either form; with it, the other form goes.
 
     So a single file beside a marked directory is only ever what the coalesce leaves (the same rows).
     """
@@ -172,7 +176,8 @@ def test_the_writers_never_leave_a_single_file_beside_the_other_form_of_its_tabl
     _write_shards(root, finalize=True)
     directory = canonical.canonical_shard_dir(root, "epochs", epoch_length_s=60)
     single = canonical.canonical_path(root, "epochs", epoch_length_s=60)
-    _write_single(root)
+    with pytest.raises(FileExistsError, match="already holds epochs"):
+        _write_single(root)
     assert directory.is_dir() and not single.exists()
     canonical.write_canonical_tables({"epochs": _epochs()}, root, overwrite=True)
     assert single.exists() and not directory.exists()
@@ -182,9 +187,7 @@ def test_the_writers_never_leave_a_single_file_beside_the_other_form_of_its_tabl
 @pytest.mark.parametrize("unfinished", [canonical.STATE_PARTIAL, canonical.STATE_STALE])
 @pytest.mark.parametrize("persons_per_shard", [None, 1])
 def test_a_write_without_overwrite_over_an_unfinished_table_is_refused(tmp_path, unfinished, persons_per_shard):
-    """A write withheld because its table exists hands back that table's path only when the
-    table is complete. Over a ``partial`` or ``stale`` one it is refused, naming the state,
-    and nothing on disk changes."""
+    """Over a ``partial`` or ``stale`` table the refusal names the state, and nothing on disk changes."""
     root = _store(tmp_path)
     if unfinished == canonical.STATE_STALE:
         _write_single(root)
@@ -280,8 +283,7 @@ def test_the_reader_refuses_the_stale_state_under_require_complete(tmp_path):
 def test_the_reader_is_silent_on_the_benign_both_forms_state(tmp_path):
     """No warning, and `require_complete=True` accepts it."""
     root = _store(tmp_path)
-    _write_shards(root, finalize=True)
-    _write_single(root)
+    _write_both_forms(root)
 
     assert _state(root) == canonical.STATE_COMPLETE
     import warnings

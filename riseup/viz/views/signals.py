@@ -206,7 +206,7 @@ def signal_window(
         raise ValueError(f"n_days must be one of {WINDOW_DAYS}, got {n_days}.")
 
     start = pd.Timestamp(start).normalize()
-    end = start + pd.Timedelta(days=n_days)
+    end = start + pd.Timedelta(n_days, "D")
     grid = pd.date_range(
         start, end, freq=pd.Timedelta(rec.epoch_length_s, unit="s"), inclusive="left"
     )
@@ -253,7 +253,7 @@ def signal_window(
 
     labels = rec.labels
     labels = labels[(labels["end"] >= start) & (labels["start"] < end)].assign(
-        end=lambda f: f["end"] + pd.Timedelta(days=1)
+        end=lambda f: f["end"] + pd.Timedelta(1, "D")
     )
 
     daily = rec.daily

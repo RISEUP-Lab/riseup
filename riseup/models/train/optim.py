@@ -25,7 +25,16 @@ import typing as t
 import torch
 from torch import nn
 
-#: Modules whose parameters never take weight decay.
+#: The modules whose parameters take no weight decay; with them, every bias and every other parameter of one dimension
+#: (:func:`parameter_groups`). The field's convention, each source for what it covers: biases and normalisation
+#: layers are exempt in transformers 5.19.0 (``Trainer.get_decay_parameter_names``: LayerNorm layers, and names
+#: holding "bias" or a "norm"), in minGPT (``configure_optimizers`` at commit 37baab71b9ab: biases, LayerNorm and
+#: Embedding weights) and in nanoGPT (``configure_optimizers`` at commit 3adf61e154c3: every parameter of fewer than
+#: two dimensions); embeddings follow minGPT, where transformers and nanoGPT decay them; any other one-dimensional
+#: parameter (a learned token, a scale) follows nanoGPT. PyTorch's optimisers alone decay every parameter given.
+#: Embeddings are exempt because the decay shrinks every row of the table at every step, while a row's gradient
+#: reaches it only when its input occurs: the rows of inputs seen rarely would fade for being rare, not for being
+#: unhelpful.
 NO_DECAY_MODULES: tuple[type, ...] = (nn.LayerNorm, nn.Embedding, nn.BatchNorm1d, nn.GroupNorm)
 
 

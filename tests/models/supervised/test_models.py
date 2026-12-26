@@ -281,6 +281,30 @@ def test_a_nan_selection_score_never_counts_as_an_improvement():
     assert model.best_epoch_ == 1 and model.n_epochs_ == 4
 
 
+def test_a_nan_first_epoch_is_never_the_provisional_best():
+    """A first epoch whose score is NaN is no improvement either: the best is a finite epoch."""
+    values, mask, y = _units(30, seed=13)
+    scores = iter([float("nan"), 0.6, 0.5, 0.5, 0.5])
+    model = _build("mlp", patience=3).fit(values, mask, y, tune=_units(10, seed=14),
+                                          selection=base.Selection(lambda a, b: next(scores), True),
+                                          device="cpu", seed=0, max_epochs=10)
+    assert model.best_epoch_ == 2 and model.n_epochs_ == 5
+
+
+def test_a_fit_no_epoch_of_which_scores_finite_fails_as_a_trial():
+    """A network stopping early on a tuning fold that never gives it a finite score cannot choose its epoch
+    count: its fit fails as a trial, with the reason (a model that cannot be scored on its selection data is not
+    chosen), never keeping its first epoch as the best."""
+    from riseup.models import search
+
+    values, mask, y = _units(30, seed=13)
+    with pytest.raises(search.TrialFailed) as failed:
+        _build("mlp", patience=2).fit(values, mask, y, tune=_units(10, seed=14),
+                                      selection=base.Selection(lambda a, b: float("nan"), True, name="auroc"),
+                                      device="cpu", seed=0, max_epochs=10)
+    assert failed.value.reason == base.NO_FINITE_SCORE.format(name="auroc", n=2)
+
+
 # --- seeding -----------------------------------------------------------------------
 
 

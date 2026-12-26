@@ -84,6 +84,7 @@ import pandas as pd
 
 from riseup.analysis import aggregate as aggregate_mod
 from riseup.analysis import bootstrap
+from riseup.analysis.experiment import ALPHA
 from riseup.analysis.metrics import registry
 from riseup.models import schema
 
@@ -577,7 +578,7 @@ def overlap(
     representative: bool | None = None,
     bootstrap_n: int = 0,
     seed: int = 0,
-    alpha: float = 0.05,
+    alpha: float = ALPHA,
     reference_category: str | None = None,
 ) -> Overlap:
     """How a clustering's assignments agree with one grouping: the one function.
@@ -751,7 +752,11 @@ def evaluate(
         The task's.
     metrics : sequence of str
         The experiment's ``metrics.report``, clustering metrics
-        (``analysis.metrics.clustering``).
+        (``analysis.metrics.clustering``), each named once
+        (``registry.check_named_once``, the piece of
+        ``analysis.experiment.check_metrics`` that applies here: a clustering
+        names no threshold metric, and its groupings may be read with no
+        metric at all).
     bootstrap_n, seed, alpha, aggregation, analysis_id, task_set, marks
         As ``analysis.experiment.evaluate``.
     positive_clusters : mapping, optional
@@ -780,7 +785,7 @@ def evaluate(
     aggregate_mod.get_aggregator(aggregation, schema.CLUSTERING)
     everyone = representative == base.REPRESENTATIVE_ALL
     column_form = representative is not None and not everyone
-    resolved = {name: registry.get_metric(name, schema.CLUSTERING) for name in metrics}
+    resolved = {name: registry.get_metric(name, schema.CLUSTERING) for name in registry.check_named_once(metrics)}
     labelled = target_kind == "classes"
     if not labelled:
         needing = [n for n, m in resolved.items() if not m.model_reported]
@@ -859,7 +864,13 @@ def _arrays(table: pd.DataFrame, metric, *, positive_class, classes, cluster: in
 
 def _metric_rows(tables, rung, folds, name, metric, stratum, *, positive_class, classes, target_kind, bootstrap_n,
                  seed, alpha, positive_clusters, reported) -> list[dict]:
-    """One metric's per-fold and mean rows for a rung in a stratum (labelled metrics with their intervals)."""
+    """One metric's per-fold and mean rows for a rung in a stratum (labelled metrics with their intervals).
+
+    A fold where the metric is undefined (one class among a labelled metric's keys; a model-reported criterion
+    recorded ``None``) is counted in one ``<metric>:n_folds_undefined`` row (``analysis.experiment.undefined_metric``)
+    and the metric's values are then not reported for the rung. A rung that reports no such criterion (the floor) has
+    no row for it.
+    """
     from riseup.analysis import experiment as base
 
     out: list[dict] = []
@@ -873,10 +884,15 @@ def _metric_rows(tables, rung, folds, name, metric, stratum, *, positive_class, 
         counts[str(fold)] = _people_counts(table, target_kind=target_kind, positive_class=positive_class,
                                            classes=classes)
         if metric.model_reported:
-            value = (reported.get((rung, fold)) or {}).get(name)
-            if value is None:
-                return []  # not reported for this rung (the floor reads no column; undefined on these keys)
-            per_fold[fold] = (float(value), np.full(int(bootstrap_n), np.nan), False)
+            values = reported.get((rung, fold)) or {}
+            if name not in values:
+                return []  # not reported by this rung: the floor reads no column (an empty mapping)
+            if values[name] is None:
+                # Undefined on these keys (one cluster among them, as many clusters as keys): counted below, as a
+                # labelled metric's undefined fold is.
+                undefined.append(fold)
+                continue
+            per_fold[fold] = (float(values[name]), np.full(int(bootstrap_n), np.nan), False)
             continue
         cluster = None
         if name == "cluster_auroc":
@@ -1099,7 +1115,7 @@ def grouping_readings(
     target_kind: str,
     bootstrap_n: int = 0,
     seed: int = 0,
-    alpha: float = 0.05,
+    alpha: float = ALPHA,
     reference_category: str | None = None,
 ) -> GroupingReading:
     """How every rung's clusters on one scored side agree with one grouping, refitting nothing. **Pure.**

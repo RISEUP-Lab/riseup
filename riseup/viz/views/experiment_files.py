@@ -66,7 +66,7 @@ CODES_LABEL: str = "Folder names and their codes"
 NOT_ONE_FOLDER: str = ("An experiment is not one folder: some of its files are shared with other experiments, so "
                        "deleting or moving folders by hand can break another experiment.")
 
-#: What a folder's code is (checked against ``docs/models/developer-guide/identity.md``:
+#: What a folder's code is (checked against ``docs/developer/models/developer-guide/identity.md``:
 #: ``runs.h16``, the levels' fields, ``results.IDENTITY_FIELDS``, the "already recorded" refusal).
 CODE_WORDS: str = (
     "Each folder's name ends in a short code, such as `3f9a1c0b2e7d4a16`. RISE UP works it out from everything that "
@@ -278,11 +278,13 @@ def results_lines(places: t.Any) -> list[str]:
 
 def _people_cell(files: t.Iterable[t.Any]) -> str:
     """``yes`` with the files holding rows about individual people and what a row is, those with the same rows said
-    together; ``no`` where none does."""
+    together; ``no`` where none does. A file below the place's folder (an unfinished explanation's
+    ``pieces/<round>/attributions.parquet``) holds the rows its own name's file holds."""
     rows: dict[str, list[str]] = {}
     for f in files:
         if f.per_person:
-            rows.setdefault(PER_PERSON_ROWS.get(f.name, "rows about individual people"), []).append(f"`{f.name}`")
+            rows.setdefault(PER_PERSON_ROWS.get(f.name.rsplit("/", 1)[-1], "rows about individual people"),
+                            []).append(f"`{f.name}`")
     return "yes: " + "; ".join(f"{_and(names)}, {what}" for what, names in rows.items()) if rows else "no"
 
 

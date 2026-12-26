@@ -87,9 +87,9 @@ epoch holding ``wake_time`` is too, labelled from ``predictions[tso_stop]``,
 the minute skdh's floored window end leaves out of its endpoints, which
 ``sleep_window`` carries because Cole-Kripke ran over the whole day window;
 and the epoch before ``floor(sleep_onset)``, whose span ends at or before
-onset, never is.
-
-Validated end to end, with ``sleep_window.py``, on real Axivity recordings.
+onset, never is. Nor is an epoch that starts exactly at ``wake_time``: the night
+ends at waking. ``sleep_window`` gives both times in whole nanoseconds, so that
+no rounding error decides either edge.
 """
 
 import numpy as np

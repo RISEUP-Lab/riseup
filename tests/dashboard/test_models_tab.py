@@ -112,6 +112,36 @@ def test_a_dataset_keeping_trained_models_offers_no_way_to_apply_one(supervised)
     assert analysis_id in j.by_key(app.selectbox, f"riseup.models.runs.record.{root}").options
 
 
+@pytest.fixture(scope="module")
+def applied(tmp_path_factory):
+    """The supervised root with its kept models applied to it again (``ar.applied_root``); some seconds."""
+    return ar.applied_root(tmp_path_factory.mktemp("applied"))
+
+
+def test_an_experiment_applying_kept_models_says_whom_each_was_scored_on_or_nobody_and_why(applied):
+    """Picked among the recorded experiments, an experiment applying kept models to the dataset they were kept on
+    says, beside its recipe, whom each model was scored on, as its record says (``scored_on``): the evaluation set of
+    the experiment the model was kept from, and only there, with the count; a nested cross-validation's final model
+    on nobody, and why, in the page's words. Its ``units`` list every labelled person all the same."""
+    from riseup.analysis.io import results as results_io
+    from riseup.viz.views import results as results_view
+
+    root, analysis_id = applied
+    record = results_io.read_record(root, analysis_id)
+    own, final = record["scored_on"]["own"], record["scored_on"]["final"]
+    assert own["scoring"] == "held_out" and final["scoring"] is None and final["reason"]
+    app = j.ok(j.run(root, "Models"))
+    assert results_view.APPLIED_SCORING_HEADING not in j.texts(app)  # nothing picked yet
+    j.by_key(app.selectbox, f"riseup.models.runs.record.{root}").select(analysis_id).run()
+    j.ok(app)
+    texts = j.texts(app)
+    assert results_view.APPLIED_SCORING_HEADING in texts
+    assert (f"**own** was kept on this dataset, so it is scored on the evaluation set of the experiment it was kept "
+            f"from only ({own['n_people_scored']} people)") in texts
+    assert "**final** is scored on nobody here: its model is the final one of a nested cross-validation" in texts
+    assert "nested_cv" not in texts and "outer rounds" not in texts  # the record's words never shown as they are
+
+
 def _designed(root, cutoff: str | None = "none"):
     """Study design filled in on the labelled root (people set aside once), then the Models tab opened with a
     metric and, unless ``cutoff`` is ``None``, where the cut-off between the two groups comes from."""
@@ -211,6 +241,55 @@ def test_model_selection_asks_only_how_each_round_chooses_under_nested_cross_val
     assert (experiment["protocol"], experiment["inner"]) == ("nested_cv", "holdout")
 
 
+def test_under_nested_cross_validation_model_selection_says_one_folds_people_and_the_candidate_settings(tmp_path):
+    """Above ①'s question: the one fixed line of advice, ending with how many people of each group one fold holds,
+    counted over the people with windows in the study (two people dealt into the split have none), as the
+    experiment's plan counts its people per part; then how many candidate settings each round compares, said once ②
+    holds a model that learns, as many as the plan's trials; no answer marked as recommended. Under Hold-out none of
+    it is said."""
+    from riseup.viz.views import models_view
+
+    root = j.labelled_root(tmp_path, without_windows=2, sex_column=True)
+    app = j.design_classification(j.run(root, "Study design"), root, design="nested_cross_validation")
+    j.go(app, "Models")
+    advice = [m.value for m in app.markdown if m.value.startswith(models_view.INNER_ADVICE)]
+    assert advice == [f"{models_view.INNER_ADVICE} Here, one fold holds 1 to 2 *a* and 1 to 2 *b*."], advice
+    assert models_view.CANDIDATES_LATER in [c.value for c in app.caption]  # the trivial baseline alone
+    assert "recommend" not in j.texts(app).lower()
+    inner = j.by_key(app.radio, j.models_key("classification.inner", root))
+    assert inner.value is None  # nothing preselected
+    inner.set_value("holdout").run()
+    a = lambda name: f"riseup.models.add.{name}.{root}"  # noqa: E731
+    j.choose_model(app, root, "table", "hgb")
+    j.by_key(app.selectbox, a("sex.hgb")).select("geschlecht").run()
+    j.by_key(app.radio, _set("hgb", "search", root)).set_value("search").run()
+    j.by_key(j.ok(app).selectbox, _set("hgb", "method", root)).select("grid").run()
+    j.by_key(app.selectbox, _set("hgb", "how.max_depth", root)).select("values").run()
+    j.by_key(app.text_input, _set("hgb", "values.max_depth", root)).input("2, 3, 4").run()
+    j.by_key(j.ok(app).button, f"riseup.models.add.do.go.{root}").click().run()
+    j.models_step(j.ok(app), root, 1)
+    assert models_view.candidates_words(4) in [c.value for c in app.caption]  # the trivial baseline and 3 trials
+    j.models_step(app, root, 3)
+    j.by_key(app.selectbox, j.models_key("classification.metric", root)).select("auroc").run()
+    j.choose_cutoff(app, root, "none")
+    j.checks_pass(app, root)
+    # The plan, made by the experiment's own dry run: its people per part and its trials say the same.
+    frames = [d.value for d in app.dataframe]
+    people = next(f for f in frames if list(f.columns) == ["a", "b"])
+    # Every fold of the split holds 2 of each group; the two without a window, one of each, are in two folds.
+    assert sorted(people["a"]) == [1, 2, 2] and sorted(people["b"]) == [1, 2, 2], people
+    assert advice[0].endswith(models_view.fold_sizes_words(people))
+    tries = next(f for f in frames if "tries" in f.columns)["tries"].tolist()
+    assert sorted(tries) == ["", "3 combinations per round (grid)"], tries
+    hold_out = tmp_path / "hold_out"
+    hold_out.mkdir()
+    again = j.labelled_root(hold_out)
+    app = j.design_classification(j.run(again, "Study design"), again)
+    j.go(app, "Models")
+    texts = j.texts(app)
+    assert models_view.INNER_ADVICE not in texts and models_view.CANDIDATES_LATER not in texts
+
+
 def _read_only(app) -> dict[str, str]:
     """Models ⑤'s table of the settings the page does not ask, as ``{setting: value as JSON}``; each row says what it
     does in a third column."""
@@ -285,7 +364,8 @@ def test_the_floor_is_listed_by_default_and_the_selection_says_what_is_reported(
     root = j.labelled_root(tmp_path)
     app = _designed(root)
     texts = j.texts(app) + j.texts(j.models_step(app, root, 2))  # ③, then ②
-    assert "**Frequency of each group** (`dummy_prior`), a trivial baseline: reads no wearable data" in texts
+    assert ("**Frequency of each group** (`dummy_prior`), a trivial baseline: reads neither the wearable data nor "
+            "any other table") in texts
     assert models_view.reported_words(asked=True) in texts
     # One paragraph: the glossary's line on model selection is no longer said apart.
     assert model_view.GLOSSARY["model selection"] not in texts
@@ -768,6 +848,11 @@ def test_a_clustering_under_nested_cross_validation_is_told_what_each_answer_ref
     assert not [c for c in captions if "deep-learning" in c.lower() or "cut-off" in c]
     assert captions[1].endswith("A model choosing its own hyperparameters by a score that reads no label is not "
                                 "available with it: it needs the first answer, on the next fold.")
+    # One fold's people, with no groups and none of the advice, which speaks of groups and deep-learning models.
+    texts = j.texts(app)
+    assert models_view.INNER_ADVICE not in texts
+    assert "Here, one fold holds 4 people." in [m.value for m in app.markdown]
+    assert models_view.CANDIDATES_LATER in [c.value for c in app.caption]
 
 
 def test_under_describe_one_learner_is_added_once_per_number_of_clusters_typed(tmp_path):

@@ -123,7 +123,7 @@ def test_the_overall_choice_says_what_a_part_was_under_each_inner_scheme(inner, 
     rungs = {k: RUNGS[k] for k in ("a", "floor")}
     got = leaderboard.overall_choice(rows, rungs=rungs, target=AUROC, protocol="nested_cv", seed=0, draw=_draw,
                                      selection_data="…", inner=inner)
-    note = [s for s in got["says"] if s.startswith("the overall choice's expected performance")]
+    note = [s for s in got["says"] if s.startswith("the overall choice's performance is estimated")]
     assert len(note) == 1 and f"({words})" in note[0]
     assert cr.said(cr.SAME_PARTS, note)
     other = leaderboard.INNER_CV_PARTS if inner == "holdout" else leaderboard.INNER_HOLDOUT_PARTS

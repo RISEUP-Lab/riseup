@@ -328,3 +328,17 @@ def test_the_reader_refuses_a_table_whose_counts_are_not_its_records_kind(tmp_pa
     _replace(tmp_path, classes_id, results_io.RESULTS, results.drop(columns=["n_negative"]))
     with pytest.raises(schema.SchemaError, match=r"lacks \['n_negative'\]"):
         results_io.read_experiment(tmp_path, classes_id, validate=validate)
+
+
+def test_a_cluster_comparisons_id_is_named_as_one_with_its_reader(tmp_path):
+    """Given a cluster comparison's id, the reader says what the id is and which function reads it, before it
+    reads anything (the comparison's record says nothing of a task's units)."""
+    with pytest.raises(ValueError, match=r"'cc-0123456789abcdef' is a cluster comparison's id, not an experiment's: "
+                                         r"read it with riseup\.experiments\.read_cluster_comparison"):
+        results_io.read_experiment(tmp_path, "cc-0123456789abcdef")
+
+
+@pytest.mark.parametrize("not_an_id", ["first", "ex-0123", "ex-0123456789ABCDEF"])
+def test_an_id_not_an_experiments_is_refused_naming_the_form(tmp_path, not_an_id):
+    with pytest.raises(ValueError, match="is not an experiment's id, which is 'ex-' followed by 16 hexadecimal"):
+        results_io.read_experiment(tmp_path, not_an_id)

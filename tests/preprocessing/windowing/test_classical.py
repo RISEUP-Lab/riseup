@@ -309,6 +309,30 @@ def test_missing_signal_column_raises():
         classical.sweep_windows(_clean_epochs(), length=7, step_size=1, signal_column="not_a_column", max_gap_days=0)
 
 
+def _settings(signal_column):
+    return dict(length=7, step_size=1, signal_column=signal_column, max_gap_days=1, descriptive_gate="observed",
+                hourly_wear_rule="flag", max_signal_value=None, min_valid_days_per_window=7,
+                min_populated_profile_bins=classical.PROFILE_BINS, timezone=None, cosinor_transform="raw")
+
+
+@pytest.mark.parametrize("column", ["participant_id", "timestamp", "source", "wear_flag", "sleep_stage"])
+def test_a_canonical_column_that_holds_no_numbers_is_refused_by_the_settings_check(column):
+    """A window's mean, sd and cv need numbers: refused on the settings alone, before an epoch is read."""
+    with pytest.raises(ValueError, match=f"signal_column '{column}' holds no numbers"):
+        classical.check_sweep_settings(**_settings(column))
+
+
+def test_a_python_callers_own_numeric_column_still_sweeps():
+    """A column outside the canonical ones is the caller's own: the settings check leaves it to the epochs given."""
+    classical.check_sweep_settings(**_settings("light_lux"))
+    epochs = _clean_epochs()
+    epochs["light_lux"] = 10.0
+    features, _ = classical.sweep_windows(epochs, length=7, step_size=1, signal_column="light_lux", max_gap_days=0,
+                                          descriptive_gate="observed", hourly_wear_rule="flag",
+                                          max_signal_value=None, cosinor_transform="raw")
+    assert len(features) > 0
+
+
 def test_window_boundaries_not_implemented():
     with pytest.raises(NotImplementedError):
         classical.sweep_windows(
@@ -333,7 +357,7 @@ def test_partial_leading_day_excluded_and_exact_trailing_midnight_kept():
         rows += [(date + pd.Timedelta(h, "h"), True, 1.0) for h in range(24)]
     epochs = _epochs(rows)
 
-    daily = classical.compute_daily_validity(epochs, signal_column="enmo")
+    daily = classical.compute_daily_validity(epochs)
     assert daily["date"].tolist() == list(pd.date_range("2026-01-02", periods=3, freq="D"))
 
 
@@ -402,10 +426,40 @@ def test_day_valid_at_exactly_min_valid_hours_threshold():
         return [(date + pd.Timedelta(h, "h"), h < n_worn_hours, 1.0) for h in range(24)]
 
     rows = make_day(pd.Timestamp("2026-01-01"), 16) + make_day(pd.Timestamp("2026-01-02"), 15)
-    daily = classical.compute_daily_validity(_epochs(rows), signal_column="enmo")
+    daily = classical.compute_daily_validity(_epochs(rows))
     valid = daily.set_index("date")["is_valid_day"]
     assert bool(valid[pd.Timestamp("2026-01-01")]) is True
     assert bool(valid[pd.Timestamp("2026-01-02")]) is False
+
+
+@pytest.mark.parametrize("hours", [0, -2])
+def test_a_minimum_of_zero_valid_hours_is_refused_before_the_epochs_are_read(hours):
+    """The sweep reads the day table's own rule (``daily_validity``), under which a day with no wear
+    inside a block would count towards a window's valid days at 0 hours: refused first, as
+    ``tables.daily`` refuses it, even for epochs it would otherwise return empty frames for."""
+    for epochs in (_epochs([]), _clean_epochs()):
+        with pytest.raises(ValueError, match="min_valid_hours_per_day must be above 0 hours"):
+            classical.sweep_windows(epochs, length=7, step_size=1, signal_column="enmo", max_gap_days=1,
+                                    min_valid_hours_per_day=hours)
+
+
+@pytest.mark.parametrize("fraction", [1.5, -0.1, float("nan")])
+def test_a_wear_share_outside_0_to_1_is_refused_before_the_epochs_are_read(fraction):
+    """Above 1 no hour could count, and every circadian feature came out empty without a word."""
+    for epochs in (_epochs([]), _clean_epochs()):
+        with pytest.raises(ValueError, match=r"min_wear_fraction_per_hour must be a share from 0 to 1"):
+            classical.sweep_windows(epochs, length=7, step_size=1, signal_column="enmo", max_gap_days=1,
+                                    min_wear_fraction_per_hour=fraction)
+    with pytest.raises(TypeError, match="min_wear_fraction_per_hour must be a share"):
+        classical.sweep_windows(_clean_epochs(), length=7, step_size=1, signal_column="enmo", max_gap_days=1,
+                                min_wear_fraction_per_hour="0.5")
+
+
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_a_wear_share_of_0_or_1_is_taken(fraction):
+    _, qc = classical.sweep_windows(_clean_epochs(), length=7, step_size=1, signal_column="enmo", max_gap_days=1,
+                                    min_wear_fraction_per_hour=fraction)
+    assert len(qc) and qc["qc_pass"].all()
 
 
 def test_window_fails_qc_when_valid_days_below_threshold_despite_long_enough_length():
@@ -475,7 +529,7 @@ def test_descriptive_stats_populated_even_on_qc_failing_window():
 
 
 def test_compute_daily_validity_row_count_matches_complete_days():
-    daily = classical.compute_daily_validity(_clean_epochs(n_days=5), signal_column="enmo")
+    daily = classical.compute_daily_validity(_clean_epochs(n_days=5))
     assert len(daily) == 5
 
 
@@ -483,7 +537,7 @@ def test_compute_daily_validity_fully_absent_day_gets_its_own_invalid_row():
     rows = []
     for date in [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-03")]:
         rows += [(date + pd.Timedelta(h, "h"), True, 1.0) for h in range(24)]
-    daily = classical.compute_daily_validity(_epochs(rows), signal_column="enmo")
+    daily = classical.compute_daily_validity(_epochs(rows))
 
     assert len(daily) == 3  # 2026-01-02 gets its own row despite having no epochs at all
     gap_row = daily[daily["date"] == pd.Timestamp("2026-01-02")].iloc[0]
@@ -1336,12 +1390,12 @@ def test_the_sweep_may_be_more_permissive_than_the_canonical_table():
     gaps = epochs["timestamp"].dt.hour.isin(range(9, 19))
     epochs.loc[gaps, "wear_flag"] = pd.NA
 
-    table = daily_table.build_daily_table(epochs, signal_column="steps")
+    table = daily_table.build_daily_table(epochs)
     assert _valid_days(epochs, hourly_wear_rule="flag_or_signal")[
         "n_valid_days"
     ].sum() > _valid_days(epochs, hourly_wear_rule="flag")["n_valid_days"].sum()
     # ... and the canonical table matches the pinned rule, not the sweep's.
-    after = daily_table.build_daily_table(epochs, signal_column="steps")
+    after = daily_table.build_daily_table(epochs)
     pd.testing.assert_frame_equal(table, after)
     assert table["is_valid_day"].sum() == 0
 

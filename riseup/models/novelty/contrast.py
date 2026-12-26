@@ -27,7 +27,8 @@ leave-one-out (:func:`leave_one_out`).
 ``sample_shards`` of them (``common_mode.sample_shards``' rule). Each peer's features are adjusted by the
 experiment's common-mode term as a scored person's are, then run through the scorer's residual path
 (``scorer.history_residuals``) at the window setting, with gate ``none`` and no events: label-free, so no episode
-freezes a peer, while a gap of ``reset_after_days`` restarts one as it restarts a scored person. A peer
+makes a peer dormant, while a silence of ``reset_after_days`` starts a new burn-in as it does for a scored person,
+the reference and the residuals kept. A peer
 **contributes** when at least ``min_days`` of their history days are complete: their correlation matrix of those
 residuals enters, and *T* is the element-wise mean over the contributing peers, each weighing one
 (:func:`peer_correlation`, :func:`target_of`).

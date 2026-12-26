@@ -16,9 +16,10 @@ and only this package may join the two (``tests/experiments/test_layering.py``):
   with its default and its domain in words (``models.domains``);
 - :func:`selection_metrics` -- the metrics a task kind may choose on, as the
   gate reads them (``experiments.gate``: selectable, and computed from scores);
-- :func:`feature_sets` and :func:`source_text` -- the feature stores whose
-  windows are a task's units, and a source written in the grammar
-  ``models.data.tabular.parse_source`` reads;
+- :func:`feature_sets`, :func:`refused_feature_sets` and :func:`source_text`
+  -- the feature stores whose windows are a task's units and which a model
+  reads, those it refuses whatever their windows (with why), and a source
+  written in the grammar ``models.data.tabular.parse_source`` reads;
 - :func:`disjoint_inputs` and :func:`night_conflicts` -- two rungs whose
   sources would give a column in common, written the way the loader asks
   (one ``features`` source per family, night sets by content), only where
@@ -116,6 +117,8 @@ __all__ = [
     "DEFAULT_FLOORS",
     "EMBEDDING_FIXED",
     "READOUT_FIXED",
+    "REFUSED_EARLIER_BUILD",
+    "REFUSED_UNUSABLE_SIGNAL",
     "REPEATED_METRICS",
     "FIXED_FIELDS",
     "ANALYSIS_WORD_COLUMNS",
@@ -152,6 +155,7 @@ __all__ = [
     "night_set_limits",
     "parameter_values",
     "parameters_of",
+    "refused_feature_sets",
     "plan_summary",
     "read_search",
     "readout_body",
@@ -185,12 +189,15 @@ READOUT_FIXED: dict[str, tuple[str, dict[str, tuple[float, ...]]]] = {
 }
 
 #: Each foundation model's settings as the page writes them (``foundation.catalogue.EMBEDDERS``' keys): its own
-#: summary output, Chronos-2's ``reg`` token, MOMENT's mean (its only one), Mantis's ``cls`` token with each gap filled
-#: by a straight line, since Mantis takes no mask, and PAT's mean over its whole
-#: patches (its only one: the published embedding, global average pooling over the encoder's output; PAT has no
-#: summary token). A test holds the keys to the catalogue's.
+#: summary output, Chronos-2's and Chronos-3's ``reg`` token, MOMENT's mean (its only one), Mantis's ``cls`` token with
+#: each gap filled by a straight line, since Mantis takes no mask, PAT's mean over its whole patches (its only one: the
+#: published embedding, global average pooling over the encoder's output; PAT has no summary token), and TimesFM's
+#: last patch, the only one its causal attention has read the whole window from (it has no summary token; the usual
+#: embedding read of a causal decoder), with gaps filled by its makers' rule. A test holds the keys to the catalogue's.
 EMBEDDING_FIXED: dict[str, dict[str, str]] = {
     "chronos2": {"pooling": "reg"},
+    "chronos3_small": {"pooling": "reg"},
+    "chronos3_tiny": {"pooling": "reg"},
     "moment_small": {"pooling": "mean"},
     "moment_base": {"pooling": "mean"},
     "moment_large": {"pooling": "mean"},
@@ -198,6 +205,7 @@ EMBEDDING_FIXED: dict[str, dict[str, str]] = {
     "pat_small": {"pooling": "mean"},
     "pat_medium": {"pooling": "mean"},
     "pat_large": {"pooling": "mean"},
+    "timesfm_2p5": {"pooling": "last", "gap_fill": "linear"},
 }
 
 #: The experiment fields the form does not ask, per target kind, at fixed values
@@ -316,32 +324,69 @@ def selection_metrics(task_kind: str) -> list[str]:
     return out
 
 
-def feature_sets(root, *, epoch_length_s: int, length: int, step_size: int, max_gap_days: int,
-                 filesystem=None) -> list[str]:
-    """The complete feature stores on ``root`` whose windows are a task's units.
+#: Why a model refuses a feature store whose windows are a task's units (``models.data.tabular.check_store``): it
+#: was swept from another build of the canonical tables than the root's current one
+#: (``tabular.store_from_other_build``) ...
+REFUSED_EARLIER_BUILD: str = "earlier_build"
+#: ... or it summarises a signal the root declares unusable (``tabular.store_unusable_signal``).
+REFUSED_UNUSABLE_SIGNAL: str = "unusable_signal"
 
-    Matched on every window setting ``models.data.tabular.check_store`` compares: the resolution, length, step and
-    gap budget, and ``respect_sessions`` equal to the task's (``models.tasks.units.RESPECT_SESSIONS``), so a store
-    listed here is one planning accepts on its windows. Read from the store listing and each store's
-    ``config.json`` (``io.features``); a store swept over one set of a split is checked against the task's split
-    when the experiment is planned.
-    """
+
+def _unit_stores(root, *, epoch_length_s: int, length: int, step_size: int, max_gap_days: int,
+                 filesystem) -> dict[str, str | None]:
+    """The complete feature stores whose windows are a task's units, by name, each with why a model refuses it
+    (``None`` where it reads it)."""
+    from riseup.models.data import tabular
     from riseup.models.tasks import units as task_units
-    from riseup.preprocessing.io import canonical, features, paths
+    from riseup.preprocessing.io import features
 
-    folder = paths.join(paths.as_location(root), canonical.FEATURES_DIRNAME)
-    if not paths.exists(folder, filesystem):
-        return []
     wanted = (epoch_length_s, length, step_size, max_gap_days, task_units.RESPECT_SESSIONS)
-    out = []
-    for slug in sorted(name for name, is_file in paths.list_dir(folder, filesystem) if not is_file):
+    out: dict[str, str | None] = {}
+    for slug in features.list_feature_sets(root, filesystem=filesystem):
         config = features.read_config(root, slug, filesystem=filesystem) or {}
         if tuple(config.get(k) for k in ("epoch_length_s", "length", "step_size", "max_gap_days",
                                          "respect_sessions")) != wanted:
             continue
-        if features.is_feature_store_complete(root, slug, filesystem=filesystem):
-            out.append(slug)
+        if not features.is_feature_store_complete(root, slug, filesystem=filesystem):
+            continue
+        if tabular.store_unusable_signal(root, config, filesystem=filesystem) is not None:
+            out[slug] = REFUSED_UNUSABLE_SIGNAL
+        elif tabular.store_from_other_build(root, config, filesystem=filesystem) is not None:
+            out[slug] = REFUSED_EARLIER_BUILD
+        else:
+            out[slug] = None
     return out
+
+
+def feature_sets(root, *, epoch_length_s: int, length: int, step_size: int, max_gap_days: int,
+                 filesystem=None) -> list[str]:
+    """The complete feature stores on ``root`` whose windows are a task's units, and which a model reads.
+
+    Matched on every window setting ``models.data.tabular.check_store`` compares: the resolution, length, step and
+    gap budget, and ``respect_sessions`` equal to the task's (``models.tasks.units.RESPECT_SESSIONS``); a store it
+    refuses whatever its windows (:func:`refused_feature_sets`) is left out. So a store listed here is one planning
+    accepts. Read from the store listing and each store's ``config.json`` (``io.features``); a store swept over one
+    set of a split is checked against the task's split when the experiment is planned.
+    """
+    return [slug for slug, refused in _unit_stores(
+        root, epoch_length_s=epoch_length_s, length=length, step_size=step_size, max_gap_days=max_gap_days,
+        filesystem=filesystem).items() if refused is None]
+
+
+def refused_feature_sets(root, *, epoch_length_s: int, length: int, step_size: int, max_gap_days: int,
+                         filesystem=None) -> dict[str, str]:
+    """The complete feature stores whose windows are a task's units but which a model refuses, each with why.
+
+    The windows are matched as :func:`feature_sets` matches them, and the reason is the model's own
+    (``models.data.tabular.check_store``): :data:`REFUSED_UNUSABLE_SIGNAL` for a store over a signal the root declares
+    unusable, else :data:`REFUSED_EARLIER_BUILD` for one swept from another build of the canonical tables than the
+    root's last recorded one, finished or not (``tabular.store_from_other_build``; nothing recorded on either side is
+    unknown, never out of date). A page offering feature sets marks these,
+    with the reason, rather than leaving them out without a word.
+    """
+    return {slug: refused for slug, refused in _unit_stores(
+        root, epoch_length_s=epoch_length_s, length=length, step_size=step_size, max_gap_days=max_gap_days,
+        filesystem=filesystem).items() if refused is not None}
 
 
 def source_text(kind: str, *, name: str | None = None, families: t.Sequence[str] = (),
@@ -553,8 +598,13 @@ def rung_body(model: str, *, sources: t.Sequence[str] = (), channels: t.Sequence
 
 def embedding_set(embedder: str, *, channels: t.Sequence[str]) -> dict[str, t.Any]:
     """An embedding set as the page declares it (``models.experiment.EmbeddingSet``'s fields): the model's settings
-    from :data:`EMBEDDING_FIXED`, and every channel as recorded (``"raw"``: each model rescales a series
-    itself). The loader checks it (``models.experiment.load_experiment``).
+    from :data:`EMBEDDING_FIXED`, and every channel as recorded (``"raw"``), each model's reference usage. What
+    happens to the scale then is each model's own: Chronos-2 and MOMENT rescale each series themselves
+    (``RESCALES_INPUT``), and so does TimesFM, patch by patch with the running mean and spread before it; MantisV2
+    and Chronos-3 read it as recorded, its level and spread read on purpose (each patch's for MantisV2, each series'
+    for Chronos-3's frame token); PAT is standardised
+    with statistics fitted on the people each job is fitted on (``FITTED_INPUT``). The loader checks it
+    (``models.experiment.load_experiment``).
 
     Raises
     ------
@@ -1512,6 +1562,9 @@ def search_template(model_key: str, *, params: t.Mapping[str, t.Any] | None = No
     else:
         lines.append("params:")
     conditional = domains.reads(declared)
+    # A default that depends on a count (an LSTM's dropout on its layers) is offered commented out, so a count set
+    # here takes its own default and a written value never stands in for it.
+    by_count = set(domains.count_defaults(declared, {}))
     for p in shown:
         if p.name in given:
             value = _text(given[p.name])
@@ -1527,7 +1580,7 @@ def search_template(model_key: str, *, params: t.Mapping[str, t.Any] | None = No
             words += f". {descriptions[p.name]}"
         # A setting its choice (as written, else its default) does not read is offered commented out: set, it would
         # be refused (domains.unread), and left at its default it says nothing.
-        offered = p.name in given or _read_here(declared, p.name, given)
+        offered = p.name in given or (p.name not in by_count and _read_here(declared, p.name, given))
         lines.append(("" if offered else "#") + f"  {p.name}: {value}".rstrip() + f"  # {words}")
     for name in sorted(set(given) - {p.name for p in shown}):
         lines.append(f"  {name}: {_text(given[name])}")  # not the model's: the gate refuses it by name
@@ -1576,6 +1629,10 @@ def _given(model_key: str, params: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
     from riseup.models import domains
 
     declared = _declared(model_key)
+    # A default that depends on a count is the one for the count as written (an LSTM's dropout: 0 with one layer,
+    # 0.1 above), so a 0 written beside two layers says something and is kept.
+    by_count = domains.count_defaults(declared, {name: value for name, value in params.items()
+                                                 if name not in domains.count_defaults(declared, {})})
     out = {}
     for name, value in params.items():
         field = declared.model_fields.get(name)
@@ -1586,9 +1643,10 @@ def _given(model_key: str, params: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
             if value is not None:
                 out[name] = value
             continue
+        default = by_count[name] if name in by_count else field.default
         try:
             cast = domains.adapter(declared, name).validate_python
-            same = json.dumps(cast(value), sort_keys=True) == json.dumps(cast(field.default), sort_keys=True)
+            same = json.dumps(cast(value), sort_keys=True) == json.dumps(cast(default), sort_keys=True)
         except (ValidationError, TypeError, ValueError):
             same = False
         if not same:

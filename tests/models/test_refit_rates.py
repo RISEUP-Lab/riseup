@@ -164,10 +164,10 @@ def test_nested_cvs_final_round_follows_the_schedule_every_outer_round_ran(tmp_p
 
 
 def test_nested_cv_refuses_a_plateau_before_any_round_is_fitted(tmp_path):
-    """Which outer round's plateau a final round would replay is
-    not built, so the experiment loader refuses a plateau network under nested_cv, with the reason, before any outer
-    round spends its fit."""
+    """A final round would replay the median of the outer rounds' plateau rates, a rule not built yet, so the
+    experiment loader refuses a plateau network under nested_cv, with the reason, before any outer round spends its
+    fit."""
     root, spec = _nested(tmp_path, SCHEDULES["plateau"])
-    with pytest.raises(ValueError, match="which outer round's is not decided"):
+    with pytest.raises(ValueError, match="replay the median of the outer rounds' rates, a rule settled but not built"):
         _run(root, spec)
     assert not rc.fitted_rounds(root)

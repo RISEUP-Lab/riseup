@@ -361,9 +361,10 @@ def sources_record(
     """Which version of each file the tables came from, named relative to the root.
 
     The participants file and its dictionary by a content hash
-    (``figures.fingerprint``), the store by its build
-    (``canonical.read_build_record``; ``None`` for a store built before build
-    records, whose build is unknown), each label file by the
+    (``figures.fingerprint``), the store by its complete build
+    (``canonical.complete_build_id``; ``None`` where the build is unknown: a
+    store built before build records, or one whose last build has not
+    finished, whose tables are no finished build's), each label file by the
     ``label_source_version`` its catalogue entry records (the outcome gate
     refuses a file that disagrees with it).
     """
@@ -380,13 +381,12 @@ def sources_record(
         if paths.exists(dictionary, filesystem):
             out["participants_dictionary"] = {"file": figures.relative_to_root(root, dictionary),
                                               "fingerprint": figures.fingerprint(dictionary, filesystem)}
-    build = canonical.read_build_record(root, filesystem=filesystem)
-    out["store_build_id"] = None if build is None else build.get("build_id")
+    out["store_build_id"] = canonical.complete_build_id(root, filesystem=filesystem)
     if label_files:
-        catalogue = labels_io.read_catalogue(root, filesystem=filesystem) or {"files": {}}
+        catalogue = labels_io.read_catalogue(root, filesystem=filesystem)
         out["label_files"] = {
             name: {"file": f"{LABELS_FOLDER}/{name}.parquet",
-                   "label_source_version": catalogue["files"].get(f"{name}.parquet", {}).get("label_source_version")}
+                   "label_source_version": (labels_io.catalogue_entry(catalogue, name) or {}).get("label_source_version")}
             for name in label_files
         }
     return out

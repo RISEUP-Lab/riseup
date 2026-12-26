@@ -80,8 +80,10 @@ def _demo_modules() -> list[pathlib.Path]:
 
 
 def test_the_compartment_is_found():
+    """Every module the sweeps below must reach, the three kinds' builders among them, so a sweep finding none of
+    them cannot pass by finding nothing."""
     names = {p.stem for p in _demo_modules()}
-    assert {"__init__", "cohort", "minutes", "root", "longitudinal", "write"} <= names
+    assert {"__init__", "cohort", "minutes", "root", "longitudinal", "episodic", "sessions", "write"} <= names
 
 
 def test_a_demo_module_imports_only_what_it_may():

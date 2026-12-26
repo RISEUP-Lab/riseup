@@ -268,7 +268,7 @@ class MaskedReconstruction:
 class Forecast:
     """Predict the reader's target span from the window.
 
-    The project's primary task in its self-supervised form (``docs/models/
+    The project's primary task in its self-supervised form (``docs/developer/models/
     index.md``): forecast the day after the window from the window, and read
     the error as a surprise signal. The target is the reader's
     ``target_values``/``target_mask``, configured by ``target_gap_days`` and

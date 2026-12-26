@@ -28,7 +28,15 @@ hands what it returns to ``viz`` as plain data:
   foundation model gives each window (an embedding set, ``models.experiment.EmbeddingSet``),
   recognised from what the record says each rung read (its ``inputs``), never from a rung's name;
   each with its foundation models' names (``models.foundation.catalogue.card_for``), its learner
-  and the people it gave no score (the results' own ``analysis.experiment.N_UNSCORED`` rows).
+  and the people it gave no score (the results' own ``analysis.experiment.N_UNSCORED`` rows);
+- :func:`corrected_intervals` and :func:`record_level` -- the second interval beside a mean over
+  rounds: Nadeau and Bengio's corrected resampled t interval on the rounds' values
+  (``analysis.bootstrap.corrected_t_interval``), for every pooled row of a results, paired or
+  importance table, at the level of the record's own people interval. It is computed here, from
+  the per-round rows every record holds, and stored nowhere; the Results and Explain tabs read it
+  through these two, and an explanation's own pooled score through :func:`score_corrected_interval`,
+  from the rounds' scores its ``metrics.json`` holds (``riseup.run.explain``'s ``score`` line and the
+  Explain tab).
 
 Nothing here reads a file, fits or scores: each function takes what a reader of
 ``riseup.experiments.readers`` or ``riseup.analysis.io.results`` already returned. Only the
@@ -40,8 +48,10 @@ from __future__ import annotations
 import dataclasses
 import typing as t
 
+import numpy as np
 import pandas as pd
 
+from riseup.analysis import bootstrap
 from riseup.analysis import evaluate
 from riseup.analysis import experiment as analysis_experiment
 from riseup.analysis import leaderboard
@@ -50,13 +60,19 @@ from riseup.models import schema as model_schema
 
 __all__ = [
     "APPLICATION_SCORE_COLUMNS",
+    "APPLICATION_SCORE_DTYPES",
+    "CORRECTED_HIGH",
+    "CORRECTED_LOW",
     "Reported",
     "agreement_rows",
     "application_scores",
     "calibration_applies",
+    "corrected_intervals",
     "readouts",
+    "record_level",
     "reported",
     "reported_metrics",
+    "score_corrected_interval",
 ]
 
 #: The family a calibration curve reads (``analysis.metrics.registry``: the Brier score's and the log loss's).
@@ -197,9 +213,15 @@ def agreement_rows(scores: pd.DataFrame, *, per_part: bool) -> pd.DataFrame:
     return shown if per_part else shown.loc[pooled].reset_index(drop=True)
 
 
-#: :func:`application_scores`' columns: one row per metric.
-APPLICATION_SCORE_COLUMNS: list[str] = ["metric", "on_everyone", "greater_is_better", "value", "ci_low", "ci_high",
-                                        "n_participants"]
+#: :func:`application_scores`' columns, one row per metric, and each one's type, the same whether anyone is scored or
+#: not, so a caller reads an empty table as it reads a full one: the metric's name as text, whether it is read on
+#: everyone a flag, which way is better a flag that is missing where the metric registry claims no direction, the
+#: score and its interval as an experiment's results table holds them (an interval missing as NaN), and the people
+#: as a whole number.
+APPLICATION_SCORE_DTYPES: dict[str, str] = {"metric": "string", "on_everyone": "bool", "greater_is_better": "boolean",
+                                            "value": "float64", "ci_low": "float64", "ci_high": "float64",
+                                            "n_participants": "int64"}
+APPLICATION_SCORE_COLUMNS: list[str] = list(APPLICATION_SCORE_DTYPES)
 
 
 def application_scores(metrics: pd.DataFrame | None) -> pd.DataFrame:
@@ -211,10 +233,12 @@ def application_scores(metrics: pd.DataFrame | None) -> pd.DataFrame:
     (``analysis.leaderboard.headline``: over every fold, on everyone or on the representative
     people); its count rows (``analysis.experiment.is_count_row``) are no metric. Which way is
     better is the metric registry's, the one direction every task kind holding the metric
-    agrees on (the application's kind is not in the table).
+    agrees on (the application's kind is not in the table). Every column has its type
+    (:data:`APPLICATION_SCORE_DTYPES`) whatever the rows, so where nobody is scored (``metrics``
+    ``None`` or holding no metric) the table has no row and the same columns and types.
     """
     if metrics is None or not len(metrics):
-        return pd.DataFrame(columns=APPLICATION_SCORE_COLUMNS)
+        return pd.DataFrame(columns=APPLICATION_SCORE_COLUMNS).astype(APPLICATION_SCORE_DTYPES)
     names = [m for m in dict.fromkeys(metrics["metric"].astype(str)) if not analysis_experiment.is_count_row(m)]
     rows = []
     for name in names:
@@ -223,7 +247,7 @@ def application_scores(metrics: pd.DataFrame | None) -> pd.DataFrame:
             rows.append({"metric": name, "on_everyone": stratum == evaluate.STRATUM_ALL,
                          "greater_is_better": _greater_is_better(name, None), "value": row.value,
                          "ci_low": row.ci_low, "ci_high": row.ci_high, "n_participants": row.n_participants})
-    return pd.DataFrame(rows, columns=APPLICATION_SCORE_COLUMNS)
+    return pd.DataFrame(rows, columns=APPLICATION_SCORE_COLUMNS).astype(APPLICATION_SCORE_DTYPES)
 
 
 #: The kind of an input source a readout reads (``models.data.tabular``'s grammar: ``embeddings:<set>``).
@@ -326,3 +350,147 @@ def readouts(record: t.Mapping[str, t.Any], results: pd.DataFrame | None = None)
         if rung in found and pd.notna(value):
             found[rung]["unscored"][None if pd.isna(subset) else str(subset)] = int(value)
     return found
+
+
+#: The columns :func:`corrected_intervals` adds beside its keys: the corrected interval's bounds.
+CORRECTED_LOW: str = "t_low"
+CORRECTED_HIGH: str = "t_high"
+
+#: The column of a results, paired or importance table holding each row's value.
+_VALUE: str = "value"
+
+
+def corrected_intervals(frame: pd.DataFrame, *, by: t.Sequence[str], round_column: str, pooled: str,
+                        alpha: float) -> pd.DataFrame:
+    """The corrected resampled t interval of every pooled row, from the same key's per-round rows.
+
+    A pooled row (``frame[round_column] == pooled``) holds the mean over rounds and its people interval
+    (``analysis.bootstrap.mean_of_rounds``), which holds each round's model fixed. Beside it, this gives
+    ``analysis.bootstrap.corrected_t_interval`` of the key's per-round values (the rows whose ``round_column`` is
+    not ``pooled``): the uncertainty of the procedure's expected score, the variation across training runs
+    included. Nothing is stored; the interval is computed from the rows the record already holds whenever it is
+    read.
+
+    The keys are matched with missing values as values (``groupby(..., dropna=False)``): over outer folds a results
+    or paired row's ``task_set`` is null on the per-round and the pooled rows alike. The bounds are NaN where the
+    key has fewer than two per-round rows (a ``single_split`` record's one round; a pooled row with no rounds,
+    such as an ``n_folds_one_class`` count or a seed summary), where any of its per-round values is not finite,
+    where every per-round value is the same (``analysis.bootstrap.corrected_t_interval``), and on a count row (``analysis.experiment.is_count_row``, where the frame has a ``metric`` column), whose
+    pooled value is a total, not a mean over rounds.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        A results or paired table (``models.schema.experiment_result_columns``, ``paired_columns``), a
+        clustering's agreement scores read part by part (``analysis.clustering.GroupingReading.scores``, or a kept
+        cluster comparison's ``scores``), or an importance table (``models.explain.tables.IMPORTANCE_COLUMNS``),
+        each with a ``value`` column.
+    by : sequence of str
+        The columns naming one pooled row: for results, ``rung``, ``task_set``, ``stratum``, ``analysis`` and
+        ``metric``; for paired, ``rung_a`` and ``rung_b`` in place of ``rung``; for a clustering's agreement
+        scores, ``rung`` and ``metric``; for importance, ``models.explain.tables.IMPORTANCE_KEY`` without
+        ``round``.
+    round_column : str
+        ``"fold"`` for results, paired and agreement scores, ``"round"`` for importance.
+    pooled : str
+        The pooled rows' value in ``round_column``: ``models.schema.FOLD_ALL``, or
+        ``models.explain.tables.ROUND_ALL`` (the same word).
+    alpha : float
+        The level: :func:`record_level` of the record, so both intervals are at one level.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per pooled row, in the frame's order: the ``by`` columns, then :data:`CORRECTED_LOW` and
+        :data:`CORRECTED_HIGH` (float64).
+
+    Raises
+    ------
+    ValueError
+        A column named in ``by``, ``round_column`` or ``value`` that the frame lacks; ``by`` naming two pooled rows
+        alike, whose rounds could not be told apart.
+    """
+    by = list(by)
+    columns = [*by, CORRECTED_LOW, CORRECTED_HIGH]
+    missing = [c for c in dict.fromkeys([*by, round_column, _VALUE]) if c not in frame.columns]
+    if missing:
+        raise ValueError(f"the frame has no column(s) {missing}; it holds {list(frame.columns)}")
+    is_pooled = (frame[round_column].astype(str) == str(pooled)).to_numpy(dtype=bool)
+    keys = frame.loc[is_pooled, by].reset_index(drop=True)
+    if keys.duplicated().any():
+        raise ValueError(f"by={by} names {int(keys.duplicated().sum())} pooled row(s) more than once: name every "
+                         "column that tells two pooled rows apart, or their rounds' values would be pooled together")
+    if not len(keys):
+        return pd.DataFrame({c: pd.Series(dtype=frame[c].dtype) for c in by}
+                            | {CORRECTED_LOW: pd.Series(dtype="float64"), CORRECTED_HIGH: pd.Series(dtype="float64")},
+                            columns=columns)
+    rounds = frame.loc[~is_pooled]
+    # One id per key over the pooled and the per-round rows together, a missing value matching a missing value.
+    ids = pd.concat([keys, rounds[by]], ignore_index=True).groupby(by, dropna=False, sort=False).ngroup().to_numpy()
+    values = rounds[_VALUE].to_numpy(dtype="float64", na_value=np.nan)
+    by_id = pd.Series(values).groupby(ids[len(keys):]).agg(list).to_dict() if len(rounds) else {}
+    counts = (keys["metric"].astype(str).map(analysis_experiment.is_count_row).to_numpy(dtype=bool)
+              if "metric" in keys.columns else np.zeros(len(keys), dtype=bool))
+    nan = (float("nan"), float("nan"))
+    bounds = [nan if count else bootstrap.corrected_t_interval(by_id.get(key, []), alpha)
+              for key, count in zip(ids[:len(keys)], counts)]
+    out = keys.copy()
+    out[CORRECTED_LOW] = np.array([low for low, _ in bounds], dtype="float64")
+    out[CORRECTED_HIGH] = np.array([high for _, high in bounds], dtype="float64")
+    return out[columns]
+
+
+def score_corrected_interval(metrics: t.Mapping[str, t.Any] | None, *, alpha: float) -> tuple[float, float]:
+    """The corrected interval of an explanation's pooled score, from the rounds' own scores its ``metrics.json``
+    holds.
+
+    A pooled explanation's ``metrics.json`` holds the mean of the rounds' scores with its people interval
+    (``analysis.bootstrap.mean_of_rounds``) and, under ``rounds``, each round's own score
+    (``models.io.runs.EXPLAIN_ROUND_FIELDS``). Beside the people interval, this gives
+    ``analysis.bootstrap.corrected_t_interval`` of those scores, as :func:`corrected_intervals` gives it for every
+    pooled row of a table: computed on read, stored nowhere. Whether it applies (an explanation of the models the
+    experiment scored, over several pieces, ``riseup.viz.views.explain.shows_across_rounds``) is the caller's to
+    ask.
+
+    Parameters
+    ----------
+    metrics : mapping or None
+        An explanation's ``metrics.json``.
+    alpha : float
+        The level: :func:`record_level` of the explanation's manifest, so both intervals are at one level.
+
+    Returns
+    -------
+    tuple of float
+        ``(low, high)``; ``(nan, nan)`` with no score, fewer than two rounds, a round's score that is not finite
+        (``null``), or rounds whose scores are all the same (``analysis.bootstrap.corrected_t_interval``).
+    """
+    rounds = (metrics or {}).get("rounds") or {}
+    values = [float("nan") if body.get("value") is None else float(body["value"]) for body in rounds.values()]
+    return bootstrap.corrected_t_interval(values, alpha)
+
+
+def record_level(record: t.Mapping[str, t.Any]) -> float:
+    """The ``alpha`` of a record's people interval, so the corrected interval is read at the same level.
+
+    A record that keeps its level says so in its ``bootstrap`` (a cluster comparison's: ``n``, ``seed``,
+    ``alpha``), and that is returned. An experiment's record keeps none: its spec's ``bootstrap`` holds ``n`` and
+    ``seed`` only, and the experiment pipeline leaves ``analysis.experiment.evaluate`` at its default level,
+    ``analysis.experiment.ALPHA``, which is returned. An explanation's manifest keeps none either: its people
+    interval is ``analysis.importance.ImportanceScorer``'s, at ``analysis.importance.ALPHA``, which is defined as
+    ``analysis.experiment.ALPHA``, so the same answer serves it.
+
+    Parameters
+    ----------
+    record : mapping
+        An experiment's record, a cluster comparison's record, or an explanation's manifest.
+
+    Returns
+    -------
+    float
+        The level: ``1 - alpha`` is covered.
+    """
+    kept = record.get("bootstrap")
+    if isinstance(kept, t.Mapping) and kept.get("alpha") is not None:
+        return float(kept["alpha"])
+    return float(analysis_experiment.ALPHA)

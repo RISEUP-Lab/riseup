@@ -302,6 +302,56 @@ def test_a_kept_regression_model_applied_to_a_root_without_the_value_file_is_unv
     assert set(predictions["output"]) == {"prediction"} and predictions["value"].notna().all()
 
 
+def _applied_back(root: pathlib.Path, reference: str, capsys) -> tuple[str, object]:
+    """Apply a kept model back to its own cohort through ``riseup.run.apply``; return what the command printed and
+    the application as ``riseup.experiments.read_application`` reads it."""
+    from riseup import experiments
+    from riseup.models import apply as apply_mod
+    from riseup.run import apply as apply_runner
+
+    capsys.readouterr()
+    assert apply_runner.main(["--data-root", str(root), "--kept", reference, "--overwrite"]) == 0
+    out = capsys.readouterr().out
+    return out, experiments.read_application(root, apply_mod.plan(root, reference).run_id, bootstrap_n=5)
+
+
+def test_a_kept_value_model_applied_back_is_scored_and_the_reference_reads_skill_against_itself(root, tmp_path,
+                                                                                               capsys):
+    """A kept regression model applied to its own cohort is scored on its experiment's evaluation people, by the
+    command and the reader alike. ``dummy_mean``, the model ``skill`` is read against, reads it against itself (0),
+    as its experiment's reference rung does; another model reports no ``skill``, its reference absent from an
+    application."""
+    spec = {**_value_spec("single_split"), "bootstrap": {"n": 5, "seed": 2}}
+    spec["rungs"] = {k: v for k, v in spec["rungs"].items() if k in ("dummy_mean", "demographics")}
+    record, _, _ = _run(root, _write(tmp_path, "value__applied", spec))
+    out, floor = _applied_back(root, f"{record['analysis_id']}/dummy_mean", capsys)
+    assert "people its experiment held out for evaluation" in out and "could not be computed" not in out, out[-3000:]
+    assert floor.about["scoring"] == "held_out" and floor.about["task_kind"] == "regression"
+    scores = floor.scores.set_index("metric")
+    assert scores.loc["skill", "value"] == 0.0 and {"mae", "rmse"} <= set(scores.index)
+    assert "  skill          : 0.000" in out, out[-3000:]
+    out, learner = _applied_back(root, f"{record['analysis_id']}/demographics", capsys)
+    assert "could not be computed" not in out, out[-3000:]
+    assert "skill" not in set(learner.scores["metric"]) and "mae" in set(learner.scores["metric"])
+
+
+def test_a_kept_three_class_model_applied_back_is_scored_on_its_evaluation_people(root, tmp_path, capsys):
+    """A multiclass model's application is scored at each unit's most probable class and by its scores, with no
+    cut-off, over its experiment's evaluation people."""
+    task, metrics, selection = stranger.TASKS["multiclass"]
+    spec = {"task": task, "protocol": "single_split", "weighting": "per_person",
+            "level_aggregation": {"units": "mean_probability", "blocks": "mean"},
+            "rungs": stranger._rungs(), "selection": {"metric": selection, "level": "participant"},
+            "metrics": {"report": list(metrics), "threshold_policy": None},
+            "bootstrap": {"n": 5, "seed": 2}, "seed": 0}
+    record, _, _ = _run(root, _write(tmp_path, "multiclass__applied", spec))
+    out, applied = _applied_back(root, f"{record['analysis_id']}/demographics", capsys)
+    assert "people its experiment held out for evaluation" in out and "could not be computed" not in out, out[-3000:]
+    assert applied.about["task_kind"] == "multiclass" and applied.about["cutoff"] is None
+    assert {"auroc_ovr_macro", "log_loss"} <= set(applied.scores["metric"])
+    assert applied.scores["value"].notna().all()
+
+
 def test_a_ridge_probe_reads_embeddings_on_a_value_task(root, tmp_path):
     """The embedder's regression rung: ``ridge`` on an ``embeddings:<run>`` source, on fixtures only."""
     from riseup.models.io import runs

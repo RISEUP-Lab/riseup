@@ -192,3 +192,6 @@ checkpoints
 # Exception: the trailing common-mode term's stored values, invented people drawn by a seed in
 # tests/models/novelty/test_common_mode.py, never data.
 !tests/models/novelty/trailing_term_fixture.json
+# Exception: the documentation's example experiment specs, which its pages include and its tests run:
+# settings, never data.
+!docs/user-guide/examples/*.json

@@ -55,9 +55,10 @@ def test_a_model_is_its_card_its_facts_and_its_weights_restated_nowhere():
         card, facts, weights = catalogue.card_for(key), base.facts(key), catalogue.weights_for(key)
         assert (model.name, model.maker, model.parameters, model.trained_to) == (card.name, card.maker,
                                                                                  card.parameters, card.trained_to)
-        assert (model.width, model.max_series_length, model.resamples_to, model.gaps, model.channels,
-                model.rescales) == (facts["width"], facts["max_series_length"], facts["resamples_to"], facts["gaps"],
-                                    facts["channels"], facts["rescales"])
+        assert (model.width, model.max_series_length, model.resamples_to, model.gaps, model.gap_edges, model.channels,
+                model.rescales, model.rescales_by) == (facts["width"], facts["max_series_length"],
+                                                       facts["resamples_to"], facts["gaps"], facts["gap_edges"],
+                                                       facts["channels"], facts["rescales"], facts["rescales_by"])
         assert (model.size_bytes, model.licence, model.code_licence) == (weights.size_bytes, weights.licence,
                                                                          weights.code_licence)
         assert view.option(model) == f"{card.name} ({key})"
@@ -69,12 +70,14 @@ def test_the_slots_are_the_studys_days_times_the_slots_of_a_day():
 
 
 PATS = {"pat_small", "pat_medium", "pat_large"}
+CHRONOS3 = {"chronos3_small", "chronos3_tiny"}
+TIMESFM = {"timesfm_2p5"}
 
 
 @pytest.mark.parametrize("slots, offered", [
-    (HOURLY_WEEK, {"chronos2", "mantis_v2", "moment_small", "moment_base", "moment_large"}),
-    (MINUTE_DAY, {"chronos2", "mantis_v2", *PATS}),
-    (MINUTE_WEEK, {"mantis_v2", *PATS}),
+    (HOURLY_WEEK, {"chronos2", *CHRONOS3, "mantis_v2", "moment_small", "moment_base", "moment_large", *TIMESFM}),
+    (MINUTE_DAY, {"chronos2", *CHRONOS3, "mantis_v2", *PATS, *TIMESFM}),
+    (MINUTE_WEEK, {*CHRONOS3, "mantis_v2", *PATS, *TIMESFM}),
 ])
 def test_what_is_offered_follows_the_windows_and_says_what_would_unlock_the_rest(slots, offered):
     said = {key: view.not_offered_words(model, slots=slots, epoch_length_s=EPOCH_OF[slots],
@@ -152,17 +155,51 @@ def test_the_form_says_what_happens_to_the_measures_from_each_models_facts():
     assert view.unscored_window_words(chronos) == (
         "Chronos-2 gives no numbers for a window where a chosen measure was never recorded; that window is not "
         "scored, and Results says how many people this leaves without a score.")
+    assert view.unscored_window_words(moment) == (
+        "MOMENT-1-small gives no numbers for a window where a chosen measure was never recorded, or where no block of "
+        "values it reads was recorded whole for one of them; that window is not scored, and Results says how many "
+        "people this leaves without a score.")
     assert view.as_recorded_words(moment) == "Each measure goes to MOMENT-1-small as recorded; MOMENT-1-small rescales it itself."
-    # MantisV2 reads each patch's raw level and spread as well (RESCALES_INPUT False, from its code).
+    # MantisV2 reads each patch's raw level and spread as well, Chronos-3 each series' (RESCALES_INPUT False, from
+    # their code).
     assert view.as_recorded_words(mantis) == (
-        "Each measure goes to MantisV2 as recorded. MantisV2 reads each stretch's own level and spread as well as its "
-        "shape, so the unit a measure is recorded in matters.")
-    # Of those not rescaling a series themselves, MantisV2 reads it as recorded; PAT reads it standardised across people.
-    assert {k for k, m in MODELS.items() if not m.rescales and m.fitted_input is None} == {"mantis_v2"}
+        "Each measure goes to MantisV2 as recorded. Besides its shape, MantisV2 reads its level and spread, so the "
+        "unit a measure is recorded in matters.")
+    assert view.as_recorded_words(MODELS["chronos3_small"]) == (
+        "Each measure goes to Chronos-3-small as recorded. Besides its shape, Chronos-3-small reads its level and "
+        "spread, so the unit a measure is recorded in matters.")
+    # TimesFM 2.5 is fed each measure less its first recorded value in the window (``facts["shifts_by"]``), so the
+    # form says so rather than "as recorded"; no other model is.
+    assert view.as_recorded_words(MODELS["timesfm_2p5"]) == (
+        "Each measure goes to TimesFM 2.5 with its first recorded value in the window subtracted from all its values, "
+        "so a measure that holds one value from the start is read as constant; TimesFM 2.5 rescales it itself.")
+    assert {k for k, m in MODELS.items() if m.shifts_by is not None} == {"timesfm_2p5"}
+    assert set(view.SHIFT_WORDS) == set(base.SHIFTS)
+    # Of those not rescaling a series themselves, MantisV2 and Chronos-3 read it as recorded; PAT reads it standardised
+    # across people.
+    assert {k for k, m in MODELS.items() if not m.rescales and m.fitted_input is None} == {"mantis_v2", *CHRONOS3}
     assert {k for k, m in MODELS.items() if m.fitted_input is not None} == PATS
     assert view.gap_words(chronos) is None and view.gap_words(moment) is None  # told where values are missing
-    assert view.gap_words(mantis) == ("MantisV2 cannot be told where the recording has gaps, so RISE UP fills each gap "
-                                      "by drawing a straight line across it first.")
+    # A model whose gaps are filled is said by its adapter's rule at a window's edges (``facts["gap_edges"]``), never
+    # its name: MantisV2's holds both ends flat; TimesFM 2.5's leaves out the stretch before the first recorded value,
+    # as padding its model reads as absent, and holds the end flat.
+    assert view.gap_words(mantis) == (
+        "MantisV2 cannot be told where values are missing, so RISE UP fills each gap first: a straight line between "
+        "the recorded values on either side, the first recorded value held flat back to the window's start and the "
+        "last held flat to its end.")
+    assert view.gap_words(MODELS["timesfm_2p5"]) == (
+        "TimesFM 2.5 can be told only that a series starts late, not where it has gaps, so RISE UP leaves out the "
+        "stretch before the first recorded value, as if the series started there, and fills each later gap first: a "
+        "straight line between the recorded values on either side, the last recorded value held flat to the "
+        "window's end.")
+    assert {k: m.gap_edges for k, m in MODELS.items() if m.gaps == "filled"} == {"mantis_v2": "held",
+                                                                                 "timesfm_2p5": "start_left_out"}
+    assert set(view.FILLED_GAP_WORDS) == set(base.GAP_EDGE_RULES)
+    # The words say a straight line, the one rule the page sets (``compose.EMBEDDING_FIXED``): a second rule offered
+    # there must change the words too, so it cannot leave the tab wrong without this failing.
+    filled = [key for key, model in MODELS.items() if model.gaps == "filled"]
+    assert filled and all(compose.EMBEDDING_FIXED[key]["gap_fill"] == "linear" for key in filled), filled
+    assert "straight line across it" not in " ".join(view.FILLED_GAP_WORDS.values())
     assert view.measure_option("hr_avg") == "pulse rate (hr_avg)" and view.measure_option("odd_column") == "odd_column"
 
 
@@ -214,8 +251,22 @@ def test_every_model_has_a_complete_card(slots):
                      "measure.")
     assert dict(view.card_lines(MODELS["mantis_v2"], slots=None, readouts=READOUTS))["Reads"] == (
         "One measure at a time; any number of values per measure, each resampled to 512 first; it cannot be told "
-        "where values are missing, so RISE UP fills each gap with a straight line first; it reads each stretch's "
-        "level and spread as recorded as well as its shape, so a measure's unit matters.")
+        "where values are missing, so RISE UP fills each gap first: a straight line between the recorded values on "
+        "either side, the first recorded value held flat back to the window's start and the last held flat to its "
+        "end; besides the shape, it reads the level and spread as recorded, so a measure's unit matters.")
+    # TimesFM 2.5: its gaps by its adapter's edge rule, and its rescaling patch by patch, by the running mean and
+    # spread (``facts["rescales_by"]``), never "each series by its own mean and spread".
+    assert dict(view.card_lines(MODELS["timesfm_2p5"], slots=None, readouts=READOUTS))["Reads"] == (
+        "One measure at a time; at most 16,384 values per measure; it can be told only that a series starts late, "
+        "not where it has gaps, so RISE UP leaves out the stretch before the first recorded value, as if the series "
+        "started there, and fills each later gap first: a straight line between the recorded values on either side, "
+        "the last recorded value held flat to the window's end; it rescales each block of values as it reads it, by "
+        "the mean and spread of the values from the series' start to the block's end, so a measure's unit changes "
+        "nothing.")
+    assert {k for k, m in MODELS.items() if m.rescales_by == "running"} == {"timesfm_2p5"}
+    assert {k for k, m in MODELS.items() if m.rescales_by == "series"} == {"chronos2", "moment_small", "moment_base",
+                                                                           "moment_large"}
+    assert set(view.RESCALE_WORDS) == set(base.RESCALINGS)
     assert dict(view.card_lines(MODELS["moment_large"], slots=None, readouts=READOUTS))["Size"].startswith(
         "385 million parameters")
     assert dict(view.card_lines(MODELS["mantis_v2"], slots=None, readouts=READOUTS))["Size"].startswith(
@@ -255,6 +306,12 @@ def test_the_reading_step_says_what_must_be_read_and_what_could_not_be():
     assert some == ("Chronos-2 could not read 5 of the 36 windows: a measure chosen for it was never recorded in them "
                     "(never recorded: pulse rate in 5). This model does not score them, and Results says how many "
                     "people this leaves without a score.")
+    # MOMENT reads blocks of values: a window with no block of a measure recorded whole is unread too
+    moment = view.unscored_words(MODELS["moment_small"], n_windows=36, n_not_read=5, by_measure={"hr_avg": 2})
+    assert moment == ("MOMENT-1-small could not read 5 of the 36 windows: a measure chosen for it was never recorded "
+                      "in them, or no block of values it reads was recorded whole (never recorded: pulse rate in 2). "
+                      "This model does not score them, and Results says how many people this leaves without a score.")
+    assert "block" not in some
     every = view.unscored_words(chronos, n_windows=36, n_not_read=36, by_measure={"hr_avg": 36})
     assert every.startswith("Chronos-2 could read none of the 36 windows") and "Remove that measure" in every
     assert view.governed_reading_words([chronos, MODELS["mantis_v2"]]).startswith(
@@ -392,7 +449,7 @@ def test_on_the_stranger_root_pat_is_listed_with_the_measures_it_reads(tmp_path)
 
     root = fx.write_root(tmp_path / "stranger")
     said = _on_root(root, epoch_length_s=60, length=1)
-    assert {key for key, words in said.items() if words is None} == {"chronos2", "mantis_v2"}
+    assert {key for key, words in said.items() if words is None} == {"chronos2", *CHRONOS3, "mantis_v2", *TIMESFM}
     assert {said[key] for key in PATS} == {PAT_WITHOUT_MOVEMENT}
     # Hourly epochs of the same stranger: the resolution is said first, before its measures.
     hourly = fx.write_root(tmp_path / "stranger_hours", epoch_length_s=3600)
@@ -428,7 +485,8 @@ def test_a_design_refusing_a_model_fitted_on_people_is_said_by_the_loaders_rule(
                                         library_missing=False, measures=["enmo", "hr_avg"],
                                         design_refusal=_design_refusal(key, protocol, inner))
             for key, model in MODELS.items()}
-    assert {key for key, words in said.items() if words is None} == {"chronos2", "mantis_v2", *PATS} - refused
+    offered = {"chronos2", *CHRONOS3, "mantis_v2", *PATS, *TIMESFM} - refused
+    assert {key for key, words in said.items() if words is None} == offered
     assert {key for key in MODELS if MODELS[key].fitted_input is not None} == PATS
     if refused:
         assert said["pat_small"] == PAT_UNDER_INNER_CV

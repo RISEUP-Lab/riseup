@@ -81,6 +81,25 @@ def test_e4_sessions_are_listed_on_the_devices_own_clock(e4_root):
     assert sessions[0].n_bytes > 0
 
 
+def test_an_e4_session_whose_acceleration_file_states_no_start_is_listed_with_no_dates(e4_root):
+    from riseup.preprocessing.datasets.e4 import fetch
+
+    directory = next(iter(fetch.list_recordings(e4_root).values()))
+    fetch.find_stream_file(directory, "ACC").write_bytes(b"")
+    sessions = raw.sessions(e4_root, "e4", "ZZZ_001")
+    assert any(s.start is None and s.end is None for s in sessions)
+
+
+def test_an_e4_session_whose_acceleration_file_holds_its_header_alone_is_listed_with_no_length(e4_root):
+    from riseup.preprocessing.datasets.e4 import fetch
+
+    directory = next(iter(fetch.list_recordings(e4_root).values()))
+    fetch.find_stream_file(directory, "ACC").write_bytes(b"1700000000.0\n32.0\n")
+    session = raw.sessions(e4_root, "e4", "ZZZ_001")[0]
+    # The header states a start, and the file no samples: the session starts there and ends at once.
+    assert session.start is not None and session.end == session.start
+
+
 def test_an_e4_window_holds_each_modality_on_its_own_axis(e4_root):
     session = raw.sessions(e4_root, "e4", "ZZZ_001")[0]
     start = session.start + pd.Timedelta(minutes=30)
@@ -129,6 +148,18 @@ def test_an_e4_session_missing_its_accelerometer_file_does_not_hide_the_others(e
         raw.read_window(e4_root, "e4", "ZZZ_001", broken.session_id,
                         start=pd.Timestamp("2021-09-27 12:00"),
                         end=pd.Timestamp("2021-09-27 13:00"))
+
+
+def test_an_e4_session_missing_its_skin_conductance_file_draws_the_other_signals(e4_root):
+    """A session without ``EDA.csv`` is a session without skin conductance, as a build reads it: its window holds the
+    other signals, where it was once said not to be readable."""
+    session = raw.sessions(e4_root, "e4", "ZZZ_001")[0]
+    (e4_root / "sourcedata" / session.session_id / "EDA.csv").unlink()
+    start = session.start + pd.Timedelta(minutes=30)
+    with pytest.warns(UserWarning, match="no EDA.csv, so the session is processed without skin conductance"):
+        frames = raw.read_window(e4_root, "e4", "ZZZ_001", session.session_id,
+                                 start=start, end=start + pd.Timedelta(minutes=10))
+    assert set(frames.frames) == {rawsignal.MODALITY_ACCELEROMETER, rawsignal.MODALITY_BVP}
 
 
 def test_an_e4_session_says_when_it_ended_so_the_page_offers_only_its_days(e4_root):
@@ -255,6 +286,50 @@ def test_an_embraceplus_window_has_no_default_for_the_blocks_it_keeps(ep_root, t
     qc.mkdir(parents=True, exist_ok=True)
     (qc / RECONCILIATION_NAME).write_text('{"min_block_s": 45.0}', encoding="utf-8", newline="\n")
     assert raw.recorded_min_block_s(ep_root) == 45.0
+
+
+def test_the_blocks_kept_are_never_guessed_between_an_unfinished_build_and_an_earlier_builds_file(tmp_path):
+    """A finished build's record says the value its tables were made with. An unfinished build's record says it only
+    where the reconciliation file the last run to reach its end wrote agrees, or says nothing: an ``--overwrite``
+    build at another ``--min-block-s`` that stops may or may not have replaced the earlier build's tables, so the two
+    disagreeing is ``None``, with words saying why. The file alone where no record states it."""
+    import json
+
+    from riseup.preprocessing.io import canonical
+    from riseup.run.eplus import RECONCILIATION_NAME
+
+    qc = canonical.qc_dir(tmp_path)
+    qc.mkdir(parents=True)
+    written = qc / RECONCILIATION_NAME
+    written.write_text('{"min_block_s": 60.0}', encoding="utf-8", newline="\n")
+    assert raw.recorded_min_block_s(tmp_path) == 60.0  # tables built before build records: their file
+
+    def record(complete=False, **fields):
+        canonical.build_record_path(tmp_path).write_text(
+            json.dumps({"build_id": "b", "started_utc": "2026-12-13T10:00:00+00:00",
+                        "finished_utc": "2026-12-13T11:00:00+00:00" if complete else None, "complete": complete,
+                        "command": "python -m riseup.run.eplus", **fields}),
+            encoding="utf-8", newline="\n")
+
+    record(runner="eplus", settings={"min_block_s": 120.0})  # the stopped --overwrite at another value
+    kept = raw.blocks_kept(tmp_path)
+    assert kept.value is None and raw.recorded_min_block_s(tmp_path) is None
+    assert kept.words == raw.blocks_disagree_words(120.0, 60.0) and "120 s" in kept.words and "60 s" in kept.words
+    record(complete=True, runner="eplus", settings={"min_block_s": 120.0})  # finished: its tables are its own
+    assert raw.blocks_kept(tmp_path) == raw.BlocksKept(120.0)
+    record(runner="eplus", settings={"min_block_s": 60.0})  # unfinished, and the file agrees
+    assert raw.recorded_min_block_s(tmp_path) == 60.0
+    record()  # a record begun before records held their settings states none: the file
+    assert raw.recorded_min_block_s(tmp_path) == 60.0
+    record(runner="eplus", settings={"min_block_s": "a lot"})  # not a number: as none
+    assert raw.recorded_min_block_s(tmp_path) == 60.0
+    written.write_text('["not", "an", "object"]', encoding="utf-8", newline="\n")
+    assert raw.blocks_kept(tmp_path) == raw.BlocksKept(None, raw.BLOCKS_UNBUILT_WORDS)
+    written.unlink()
+    record(runner="eplus", settings={"min_block_s": 120.0})  # no run reached its end: the tables are this build's
+    assert raw.recorded_min_block_s(tmp_path) == 120.0
+    record()
+    assert raw.blocks_kept(tmp_path) == raw.BlocksKept(None, raw.BLOCKS_UNBUILT_WORDS)
 
 
 def test_a_window_outside_the_recording_says_so(ep_root):

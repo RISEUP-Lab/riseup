@@ -1,7 +1,7 @@
 """An example recording cut into stretches and windows: the sketch beside Study design ③ and in the docs.
 
 **Made up, then cut by the real placement.** The recording is the worked example of the methods page
-(``docs/preprocessing/user-guide/methods/segmentation-and-windowing.md``): 1 to 27 March, with 6 March missing (one
+(``docs/developer/preprocessing/user-guide/methods/segmentation-and-windowing.md``): 1 to 27 March, with 6 March missing (one
 day) and 11 to 19 March missing (nine days). It is written as a small canonical coverage table
 (:func:`example_coverage`), and the two steps are the library's own:
 

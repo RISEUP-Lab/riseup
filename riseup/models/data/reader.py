@@ -243,7 +243,7 @@ is still wanted. Nothing here blocks that.
 9. Where to read more
 ---------------------
 
-- ``docs/models/index.md`` -- the models documentation's page on this module.
+- ``docs/developer/models/index.md`` -- the models documentation's page on this module.
 - ``riseup/preprocessing/windowing/{segments,dense,verify}.py`` -- the three
   modules this one composes.
 """

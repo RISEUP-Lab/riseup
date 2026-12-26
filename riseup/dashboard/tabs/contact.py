@@ -1,13 +1,16 @@
 """Who to write to, and how to tell us what you think.
 
 Prose: the call for feedback closed by one address (the team's shared mailbox) and the questionnaire's link once it
-exists, then the project's public links under "Useful links". They are constants rather than text inside the layout so that there is one place to change them, and so a
-reader reviewing who is named does not have to read the markup to find out.
+exists, then the project's public links under "Useful links". They are constants rather than text inside the layout, so
+that there is one place to change them and a reader reviewing who is named does not have to read the markup to find out.
+The documentation's links are ``viz.docs``' own, since its address may be set for a session.
 """
 
 from __future__ import annotations
 
 import streamlit as st
+
+from riseup.viz import docs
 
 #: The team's shared mailbox, the address ``pyproject.toml``'s ``maintainers``
 #: and the code of conduct give too. It reaches everyone on the team, so no person is named beside it.
@@ -31,9 +34,6 @@ LINKS_HEADING: str = "**Useful links**"
 #: The project repository, ``pyproject.toml``'s ``Homepage``; the other links are pages of it.
 REPOSITORY_URL: str = "https://github.com/RISEUP-Lab/riseup"
 
-#: The short guide to every tab, at the repository's root.
-GUIDE_URL: str = f"{REPOSITORY_URL}/blob/main/GUIDE.md"
-
 #: Where a problem is reported or a feature asked for, ``pyproject.toml``'s ``Bug Tracker``.
 ISSUES_URL: str = f"{REPOSITORY_URL}/issues"
 
@@ -43,15 +43,22 @@ CITATION_URL: str = f"{REPOSITORY_URL}/blob/main/CITATION.cff"
 #: The package on PyPI, where it is installed and updated from.
 PYPI_URL: str = "https://pypi.org/project/riseup/"
 
-#: The page's links, one line each, in the reader's words.
+#: The page's links but the documentation's (:func:`links`), one line each, in the reader's words.
 LINKS: tuple[str, ...] = (
-    f"**The code, and a short guide to every tab**: [the repository]({REPOSITORY_URL}) "
-    f"and its [GUIDE.md]({GUIDE_URL}).",
+    f"**The code**: [the repository]({REPOSITORY_URL}).",
     f"**Report a problem or ask for a feature**: [the issues page]({ISSUES_URL}). Say which "
     "RISE UP version you run (it is in the footer), and never include data about participants.",
     f"**Install or update**: [riseup on PyPI]({PYPI_URL}).",
     f"**How to cite RISE UP**: [CITATION.cff]({CITATION_URL}), in the repository.",
 )
+
+
+def links() -> tuple[str, ...]:
+    """The page's links: the documentation first, with the guide to every tab, then :data:`LINKS`."""
+    site = docs.markdown_link("index.md", "the RISE UP documentation")
+    guide = docs.markdown_link(docs.GUIDE_PAGE, "guide to every tab")
+    first = (f"**Read more**: {site} and its {guide}.",) if site and guide else ()
+    return first + LINKS
 
 
 def how_to_reply(questionnaire_url: str | None = QUESTIONNAIRE_URL) -> str:
@@ -66,4 +73,4 @@ def render() -> None:
     """Draw the page."""
     st.markdown(f"{FEEDBACK} {how_to_reply()}")
     st.markdown(LINKS_HEADING)
-    st.markdown("\n".join(f"- {line}" for line in LINKS))
+    st.markdown("\n".join(f"- {line}" for line in links()))

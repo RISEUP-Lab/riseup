@@ -54,8 +54,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import importlib.util
 import json
 import os
+import signal
 
 import pandas as pd
 from tqdm.auto import tqdm
@@ -92,7 +94,10 @@ from ._manifest import LAYOUT_VERSION
 from ._manifest import MANIFEST_VERSION
 from ._manifest import Status
 from ._manifest import classify
+from ._manifest import index_command
 from ._manifest import read_manifest
+from ._manifest import index_rebuilt
+from ._manifest import rebuilt_since
 from ._reconcile import normalise_serial_suffix
 from ._reconcile import reconcile
 from ._scan import FILE_COLUMNS
@@ -117,6 +122,7 @@ __all__ = [
     "MANIFEST_PATH",
     "MANIFEST_VERSION",
     "MATCHED",
+    "READER_MODULE",
     "RECONCILIATION_PATH",
     "RECONCILIATION_STATES",
     "REGULAR_STREAMS",
@@ -133,6 +139,7 @@ __all__ = [
     "cut_deployments",
     "deployment_id",
     "file_spans",
+    "index_command",
     "inventory",
     "materialize",
     "normalise_serial_suffix",
@@ -144,11 +151,41 @@ __all__ = [
     "read_manifest",
     "read_reconciliation",
     "read_segments",
+    "index_rebuilt",
+    "rebuilt_since",
+    "reader_missing",
     "reconcile",
     "scan_code",
     "scan_files",
     "status",
 ]
+
+
+#: The library that decodes an EmbracePlus Avro file, installed by the ``eplus``
+#: extra (``riseup[eplus]``) and imported only inside the two functions that open
+#: a file (``_scan.read_file_segments`` and ``fetch.read_file``), so importing the
+#: adapter costs nothing without it.
+READER_MODULE: str = "fastavro"
+
+
+def reader_missing() -> str | None:
+    """Why the EmbracePlus files cannot be read in this Python, or ``None`` when they can.
+
+    The two EmbracePlus commands ask this before anything is read, cleared or
+    written, and refuse a run that would open a file as bad arguments (exit 2),
+    as a missing NeuroKit2 is refused: without the library, the index would be
+    left part-built and every participant would fail.
+
+    Returns
+    -------
+    str or None
+        The sentence a command prints, naming the extra to install; ``None``
+        when :data:`READER_MODULE` is installed.
+    """
+    if importlib.util.find_spec(READER_MODULE) is not None:
+        return None
+    return (f"reading the EmbracePlus files needs {READER_MODULE}, which is not installed: install the eplus "
+            'extra (pip install "riseup[eplus]")')
 
 
 # --- addressing --------------------------------------------------------------
@@ -277,6 +314,16 @@ def _measured_columns(path: paths.StorePath) -> list[str]:
     return list(pq.read_schema(path).names)
 
 
+def _ignore_interrupt() -> None:
+    """A decode worker's initializer: Ctrl-C is the main process's to act on, as in a store build.
+
+    The main process ends the workers (``batch_run._end_pool``) and says one
+    line; a worker that took the interrupt too would print a traceback of
+    its own.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def materialize(
     root: paths.StorePath,
     *,
@@ -347,9 +394,18 @@ def materialize(
             _scan_job(job)
             bar.update(1)
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+        # The store builds' own ending: on a stop or an error the workers are ended at once, not waited for (the
+        # pool would otherwise decode every code still queued before Ctrl-C could end the run).
+        from riseup.preprocessing.io.batch_run import _end_pool
+
+        pool = concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, initializer=_ignore_interrupt)
+        finished = False
+        try:
             for _ in pool.map(_scan_job, jobs, chunksize=1):
                 bar.update(1)
+            finished = True
+        finally:
+            _end_pool(pool, finished=finished)
     bar.close()
 
     parts = [part_path(root, code) for code in inv.codes]

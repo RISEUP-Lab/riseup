@@ -6,14 +6,19 @@ function of the columns. :func:`lent_auroc` and :func:`lent_mae` stand in for wh
 ``riseup.analysis.importance`` lends ``models.explain.permutation`` (the score over
 everyone and under each people-resampling draw, greater is better), built from the
 same bootstrap functions, so the pure methods are tested without a root.
+:func:`copying_channels` is the channel permutation on a whole copy of the arrays,
+the reference the in-place loop is held to.
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import numpy as np
 import pandas as pd
 
 from riseup.analysis import bootstrap
+from riseup.models.explain import permutation
 
 COLUMNS = ["signal", "noise_a", "noise_b", "noise_c"]
 
@@ -79,3 +84,28 @@ def lent_mae(y: np.ndarray, *, n_draws: int = 20, seed: int = 0):
 
 def interval(draws: np.ndarray) -> tuple[float, float]:
     return bootstrap.percentile_interval(draws, 0.05)
+
+
+def copying_channels(predict, inputs, *, score, n_repeats: int, seed: int):
+    """``models.explain.permutation.channels``' loop on a whole copy of the arrays per channel: the reference its
+    in-place loop is held to, shuffle for shuffle and loss for loss."""
+    baseline = permutation._scored(score, predict(inputs))
+    if inputs.level == "sequence":
+        slots = np.argwhere(inputs.unit_mask)
+        rows, positions = slots[:, 0], slots[:, 1]
+    else:
+        rows, positions = np.arange(len(inputs)), None
+    permuted = []
+    for c, _ in enumerate(inputs.channels):
+        values, mask = inputs.values.copy(), inputs.mask.copy()
+        repeats = []
+        for index in permutation._shuffles(len(rows), n_repeats, seed):
+            if positions is None:
+                values[..., c] = values[index, ..., c]
+                mask[..., c] = mask[index, ..., c]
+            else:
+                values[rows, positions, ..., c] = values[rows[index], positions[index], ..., c]
+                mask[rows, positions, ..., c] = mask[rows[index], positions[index], ..., c]
+            repeats.append(permutation._scored(score, predict(dataclasses.replace(inputs, values=values, mask=mask))))
+        permuted.append(repeats)
+    return permutation._losses(list(inputs.channels), baseline, permuted)

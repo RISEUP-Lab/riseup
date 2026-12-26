@@ -46,7 +46,7 @@ def test_each_deployment_takes_its_visit_row_and_two_deployments_of_one_visit_sh
 
 def test_a_session_the_index_did_not_match_is_refused():
     stored = _stored([("p1", "ZZZ_101-001-20240123T1000"), ("p1", "ZZZ_109-009-20240101T0000")])
-    with pytest.raises(ValueError, match=r"1 stored session\(s\) of 1 participant\(s\) are not deployments the "
+    with pytest.raises(ValueError, match=r"1 stored session\(s\) of 1 participant\(s\) are not sessions the "
                                          "segment index matched"):
         es.session_rows(_deployments(), PEOPLE, stored)
 
@@ -99,3 +99,79 @@ def test_two_recordings_of_one_person_overlapping_by_any_amount_are_refused():
 def test_only_the_recordings_asked_about_are_held_to_it():
     """A short recording the run will not process overlaps nothing it writes."""
     es.refuse_overlapping_recordings(SPANS, _stored([("p2", "dep-c")]))
+
+
+def test_no_recording_asked_about_holds_no_overlap():
+    """An empty set of deployments (a run that names no one with a usable one) passes, never a TypeError."""
+    es.refuse_overlapping_recordings(SPANS, _stored([]))
+    es.refuse_overlapping_recordings(SPANS, _stored([("nobody", "dep-z")]))
+    assert es.overlapping_sessions(SPANS, _stored([])) == {}
+
+
+def test_a_build_refuses_only_the_participant_whose_recordings_overlap_naming_the_two():
+    """The same rule, per participant: p2 is named with its two sessions and their times, p1 and p3 not at all, and
+    the reason does not repeat the participant."""
+    stored = _stored([("p1", "dep-a"), ("p1", "dep-b"), ("p2", "dep-c"), ("p2", "dep-d"), ("p3", "dep-e"),
+                      ("p3", "dep-f")])
+    assert es.overlapping_sessions(SPANS, stored) == {
+        "p2": "dep-c (2024-01-23 10:00:00 to 2024-01-24 10:00:00 UTC) and "
+              "dep-d (2024-01-24 09:59:00 to 2024-01-25 10:00:00 UTC)"}
+    reasons = es.refusals_for_overlaps(SPANS, stored)
+    assert list(reasons) == ["p2"]
+    assert reasons["p2"].startswith("two of their sessions overlap in time: dep-c (")
+    assert reasons["p2"].endswith(f"{es.OVERLAP_REMEDY}.") and "p2" not in reasons["p2"]
+    # The run-wide refusal (--backfill-sessions) counts the same participants.
+    with pytest.raises(ValueError, match=r"^1 participant\(s\) have two recordings that overlap in time"):
+        es.refuse_overlapping_recordings(SPANS, stored)
+
+
+def test_the_overlap_remedy_names_the_index_command_as_it_runs(tmp_path):
+    """The index command in the refusal carries the two settings the command requires and --overwrite, so the line,
+    its placeholders filled, is one the command accepts."""
+    import re
+    import shlex
+
+    from riseup.run import eplus_materialize
+
+    found = re.search(r"\((python -m riseup\.run\.eplus_materialize [^,]+), with the settings its manifest records\)",
+                      es.OVERLAP_REMEDY)
+    assert found, es.OVERLAP_REMEDY
+    words = shlex.split(found.group(1).replace("<folder>", str(tmp_path)).replace("<hours>", "6")
+                        .replace("<days>", "7"))
+    args = eplus_materialize.get_args(words[3:])
+    assert (args.gap_hours, args.join_tolerance_days, args.overwrite) == (6.0, 7.0, True)
+    assert es.OVERLAP_REMEDY.endswith("and the tables again with --overwrite")
+
+
+# --- two bands under one code that the join cannot tell apart ---------------------------------------------------------
+
+
+def _bands(rows):
+    return pd.DataFrame(rows, columns=["code", "device_sn"])
+
+
+_LISTED = pd.DataFrame({"participant_id": ["P1", "P2", "P3", "P3"],
+                        "session_id": ["ZZZ_101", "ZZZ_101", "ZZZ_102", "ZZZ_101"]})
+
+
+def test_bands_of_a_listed_code_whose_serials_end_alike_clash_and_name_everyone_listed_under_it():
+    bands = _bands([("ZZZ_101", "X00001"), ("ZZZ_101", "X00001"), ("ZZZ_101", "Y00001"),  # repeats are harmless
+                    ("ZZZ_102", "X00002"), ("ZZZ_102", "Y00003"),  # alike in nothing
+                    ("ZZZ_190", "X00009"), ("ZZZ_190", "Y00009")])  # a code nobody is listed under
+    assert es.serial_clashes(_LISTED, bands) == [
+        {"code": "ZZZ_101", "suffix": "001", "serials": ("X00001", "Y00001"), "participants": ("P1", "P2", "P3")}]
+
+
+def test_each_participant_listed_under_a_clash_is_refused_with_the_code_the_bands_and_the_way_out():
+    refused = es.refusals_for_serial_clashes(_LISTED, _bands([("ZZZ_101", "X00001"), ("ZZZ_101", "Y00001")]))
+    assert sorted(refused) == ["P1", "P2", "P3"]
+    assert refused["P3"] == (
+        "the participants file lists them under session_id ZZZ_101 (bands X00001 and Y00001 both end in 001). "
+        f"{es.CANNOT_TELL}. To build them, {es.SERIAL_REMEDY}.")
+    assert "remove that code's rows from the participants file" in es.SERIAL_REMEDY
+    assert es.index_command(overwrite=True) in es.SERIAL_REMEDY  # a command that runs as written
+
+
+def test_no_band_or_no_clash_refuses_nobody():
+    assert es.refusals_for_serial_clashes(_LISTED, _bands([])) == {}
+    assert es.refusals_for_serial_clashes(_LISTED, _bands([("ZZZ_101", "X00001"), ("ZZZ_101", "X00002")])) == {}

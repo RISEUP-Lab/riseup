@@ -7,25 +7,30 @@ events labellings), and nothing else: no label, no other person. It is **online*
 scores day D with is built from windows dated before D, and the one decision it takes on D -- whether
 D joins what it learns from -- reads D's own scores, never a later day.
 
-The life of a detector, window by window (each window an eligible one, ``StreamDays.scored``):
+**The states** (:func:`window_states`, the one definition, which the population comparator reads too). On each
+eligible window (a noon valid day, ``StreamDays.scored``) a detector is in one of three states, set by the valid days
+and the person's knowledge dates alone, never by what the detector computes, so they are the same for every detector:
 
-1. **The burn-in**: ``min_history_days`` **noon valid days**, the windows with at least the task's
-   ``min_worn_hours`` worn hours (``StreamDays.scored``, from ``stream.noon_valid_days``: the valid days the
-   labels' detector states count, the same windows the detector scores), counted from where the burn-in began.
-   Window D counts those dated up to D − :data:`BURN_IN_LAG_DAYS` (D − 1): a noon window's validity is known when
-   it ends, at noon on its date, so every day counted is known when window D opens. The labels' states count the
-   same days (ready from the day after their burn-in's last valid day), so on a record without a silence, outside the
-   frozen stretches (step 5, from a ``known`` to the day before its ``over``), with ``min_history_days`` the labels'
-   burn-in and ``reset_after_days`` at least the labels' silence days, each eligible window is in burn-in exactly
-   when the labels' states are not ready on its date, the ``over`` day included. A shorter ``reset_after_days``
-   resets the detector on a gap the states bridge; inside a frozen stretch a window keeps the phase the detector was
-   in (``burn_in`` 0 once it has scored) while the states are dormant.
-   While fewer than half are known a window is a **fit** day: it joins the reference with no
-   residual. Then each window is a **seed** day: forecast from the reference so far, its residual
-   recorded out of sample, and it joins unconditionally. When the burn-in completes, each seed day's
-   scores are computed against the other seed days (leave-one-out), which seeds the histories the
-   later scores are ranked in. A burn-in window has no score.
-2. **Scoring**, every window after: per forecaster (:mod:`.forecasters`) and feature, the
+- **dormant** from a ``known`` event (a record of the condition) to the day before the ``over`` that leaves no episode
+  open (:func:`frozen_intervals`). The other dormancy, a **silence** (``reset_after_days`` or more days in a row with
+  no valid day), holds no eligible window, so it shows only as the restart on the first valid day after it;
+- **burn-in**: the first ``min_history_days`` valid days after the detector starts, or restarts after a dormancy.
+  Window D counts the non-dormant valid days of its burn-in dated up to D − :data:`BURN_IN_LAG_DAYS` (D − 1): a noon
+  window's validity is known when it ends, at noon on its date, so every day counted is known when window D opens;
+- **ready** otherwise: from the day after the burn-in's last valid day.
+
+With ``min_history_days`` the labels' burn-in and ``reset_after_days`` the labels' silence days, an eligible window is
+ready exactly when the labels' detector states are ready on its date. A detector scores, joins and can raise an alarm
+only when ready.
+
+The life of a detector, window by window (each window an eligible one):
+
+1. **The burn-in**. While fewer than half of its days are known a window is a **fit** day: it joins the reference with
+   no residual. Then each window is a **seed** day: forecast from the reference so far, its residual recorded out of
+   sample, and it joins unconditionally. When the burn-in completes, each seed day's scores are computed against the
+   burn-in's other seed days (leave-one-out), which seeds the histories the later scores are ranked in. A burn-in
+   window has no score.
+2. **Scoring**, every ready window: per forecaster (:mod:`.forecasters`) and feature, the
    **forecast** from the reference days and the residual; the **feature score** *q*, the residual's
    mid-rank quantile among the residual history, ``(#{r < r_t} + ½ #{r = r_t} + ½) / (n + 1)``; for an
    ensemble the mean of its ready members' *q*. Each feature's **unusualness** in its direction
@@ -37,21 +42,23 @@ The life of a detector, window by window (each window an eligible one, ``StreamD
 3. **The update gate**: the day joins the reference unless it is unusual. ``vote``: a domain
    is unusual when its two-sided re-ranked score exceeds ``q_update``, and the day joins when at
    least ⌈*n*/2⌉ of its *n* present domains are not; ``none``: every scored day joins.
-4. **The reference**, counted in accepted days: ``expanding`` (every accepted day since the
-   burn-in began), ``sliding`` (the last ``window_days``), ``lagged`` (the last ``window_days``
-   dated before max(D − ``lag_days``, the day after the burn-in ended)). The **histories** (the
+4. **The reference**, counted in accepted days: ``expanding`` (every accepted day since the detector last learned
+   afresh), ``sliding`` (the last ``window_days``), ``lagged`` (the last ``window_days``
+   dated before max(D − ``lag_days``, the day after the latest burn-in ended)). The **histories** (the
    residuals, the domain raw scores, the daily scores) hold the reference days that have them: the
-   reference less the burn-in's fit days.
-5. **Freeze, resume, reset**: while any episode is open -- from an ``anchors``
-   event (an episode became known) to the day before the ``resumes`` event that leaves none open, the last day the
-   labels hold dormant (:func:`frozen_intervals`) -- the detector is **frozen**:
-   it scores each window with the frozen state, and nothing joins. The window dated with the ``resumes`` event
-   **resets** the detector: on noon days it lies wholly after the dormant stretch, so it is not frozen and is the
-   fresh burn-in's first day, counted from it as the labels count it, and it joins when it is a noon valid day. A
-   burn-in after a reset is then half fit and half seed days, as the first is.
-   A run of at least ``reset_after_days`` calendar days with no eligible
-   window also resets it, the burn-in counted from the next eligible window; a shorter gap is bridged, the
-   reference carried over.
+   reference less the burn-ins' fit days.
+5. **A restart after a record: learn afresh.** The first non-dormant eligible window after a dormant stretch starts a
+   new burn-in with nothing kept: a new reference and new histories, half fit and half seed days, as the first.
+6. **A restart after a silence: keep.** The first eligible window after ``reset_after_days`` or more days without one
+   starts a new burn-in too, and no window of it has a score, but the reference and the histories are kept. The
+   burn-in's fit days join the kept reference with no residual; its seed days are forecast from the kept reference
+   and the new days (all of them under ``expanding``, the last ``window_days`` otherwise), their scores ranked among
+   each other when the burn-in completes, and they then join the kept histories. No earlier day's score is ranked
+   again. The days of a burn-in that another silence interrupts stay in the reference, with the residuals they had,
+   and are never scored. A shorter gap is bridged: the detector stays ready and carries everything over.
+7. **A dormant window** (:data:`DORMANT`) learns nothing: nothing joins. Where the detector had completed its burn-in
+   when the record came, the window is still scored with the state the detector then held, **for diagnostics only**:
+   it is marked ``frozen`` 1, and no alarm policy reads a score so marked (``analysis.novelty.alarms.day_series``).
 
 **The directional contrast** (:class:`Contrast`): a rung whose
 configuration holds one scores, beside its features, the contrast *c* of their residuals on a direction declared in
@@ -65,7 +72,9 @@ from.
 What it returns (:func:`score_person`): two long tables, ``participant_id``, ``date`` (the window's
 date D), ``output``, ``value``, a row per output a window has (:data:`SCORE_OUTPUTS`,
 ``feature.<name>``, ``domain.<name>``, ``member.<model>.feature.<name>``). A window not eligible has
-no row; ``joined``, ``frozen`` and ``burn_in`` are written for every window the detector processed.
+no row; ``joined``, ``frozen`` and ``burn_in`` are written for every eligible window, and they say its state:
+dormant where ``frozen`` is 1, in burn-in where ``frozen`` is 0 and ``burn_in`` 1, ready where both are 0 (on a
+dormant window ``burn_in`` says whether the detector was still in burn-in when the record came).
 """
 
 from __future__ import annotations
@@ -100,10 +109,15 @@ __all__ = [
     "GATES",
     "MEMBER_PREFIX",
     "PersonEvents",
+    "RESTART_AFRESH",
+    "RESTART_KEEP",
+    "RESTART_NONE",
+    "RESTART_RULE",
     "SCORE_OUTPUTS",
     "ScorerConfig",
     "TOP_M",
     "WINDOWS",
+    "WindowStates",
     "burn_in_marks_differ",
     "daily_output",
     "domain_output",
@@ -113,6 +127,7 @@ __all__ = [
     "member_output",
     "midrank",
     "score_person",
+    "window_states",
     "z_output",
 ]
 
@@ -120,21 +135,27 @@ __all__ = [
 WINDOWS: tuple[str, ...] = ("expanding", "sliding", "lagged")
 #: The days the burn-in counts (module docstring, 1): the noon valid days, ``StreamDays.scored``.
 BURN_IN_DAYS: str = "noon_valid"
-#: **The burn-in rule**, the one definition: window D counts the noon valid days dated up to D − this. A day's
-#: validity is known when the day ends, at noon on its date, so counting up to D − 1 is causal; it is the count the
-#: labels' detector states make, so on a record without a silence, outside the frozen stretches and with
-#: ``reset_after_days`` at least the labels' silence days, the detector is ready on an eligible window exactly when the
-#: labels' states are ready on its date (module docstring, 1).
+#: **The burn-in rule**, the one definition: window D counts the noon valid days of its burn-in dated up to D − this.
+#: A day's validity is known when the day ends, at noon on its date, so counting up to D − 1 is causal; it is the count
+#: the labels' detector states make (module docstring, the states).
 BURN_IN_LAG_DAYS: int = 1
+#: **The restart rule** (module docstring, 5 and 6): after a silence a detector starts a new burn-in and keeps its
+#: reference and histories; after a record of the condition it learns afresh; a dormant window's score is marked
+#: ``frozen`` and read by no alarm policy.
+RESTART_RULE: str = "keep_after_silence"
 #: What a stream round's manifest (``models.novelty.rounds.ROUND_MARKS``) and a contrast target's record
-#: (``models.novelty.contrast``) record of how the burn-in was counted, compared whenever either is reused: one scored
-#: or fitted under another count does not pass as current.
-BURN_IN_MARKS: dict[str, t.Any] = {"burn_in_days": BURN_IN_DAYS, "burn_in_lag_days": BURN_IN_LAG_DAYS}
+#: (``models.novelty.contrast``) record of how the states were followed, compared whenever either is reused: one scored
+#: or fitted under another burn-in count or restart rule does not pass as current.
+BURN_IN_MARKS: dict[str, t.Any] = {"burn_in_days": BURN_IN_DAYS, "burn_in_lag_days": BURN_IN_LAG_DAYS,
+                                   "restart_rule": RESTART_RULE}
+#: :attr:`WindowStates.restart`: no restart on this window; a restart after a silence (the reference kept); a
+#: restart with nothing kept (the detector's first window, or the first after a record's dormancy).
+RESTART_NONE, RESTART_KEEP, RESTART_AFRESH = 0, 1, 2
 
 
 def burn_in_marks_differ(record: t.Mapping[str, t.Any]) -> str | None:
-    """How ``record`` (a stream round's manifest, a contrast target's record) records the burn-in count other than
-    :data:`BURN_IN_MARKS`, in words; ``None`` when it records every mark as this code counts. The one definition of
+    """How ``record`` (a stream round's manifest, a contrast target's record) records the burn-in count and the
+    restart rule other than :data:`BURN_IN_MARKS`, in words; ``None`` when it records every mark as this code does. The one definition of
     marks that differ, for the rounds (``rounds.check_reused``) and the contrast targets (``contrast.read``): a mark
     absent (a record made before they were recorded) or of another value."""
     absent = [k for k in BURN_IN_MARKS if k not in record]
@@ -144,6 +165,8 @@ def burn_in_marks_differ(record: t.Mapping[str, t.Any]) -> str | None:
     if not other:
         return f"records none of {absent} (it was made before they were recorded)"
     return f"records {other}" + (f" and none of {absent}" if absent else "")
+
+
 #: The update gates.
 GATES: tuple[str, ...] = ("vote", "none")
 #: A feature's one-sided directions; a feature named in none is two-sided.
@@ -218,7 +241,8 @@ class ScorerConfig:
     min_history_days : int
         The burn-in, in noon valid days (the task's ``min_history_days``; module docstring, 1); its first half fits.
     reset_after_days : int
-        A run of at least this many calendar days with no eligible window resets the detector.
+        The silence: after a run of at least this many calendar days with no eligible window the detector starts a
+        new burn-in, keeping its reference (module docstring, 6). The labels' silence days, for the labels' states.
     features : tuple of str
         Every feature scored, names of ``windowing/features/day.ALL_FEATURES``: the rung's list
         (``models.novelty.experiment.rung_features``), by default the first feature list.
@@ -343,6 +367,88 @@ def _day_numbers(index: pd.DatetimeIndex | t.Sequence) -> np.ndarray:
     return values.astype("int64")
 
 
+@dataclasses.dataclass(frozen=True)
+class WindowStates:
+    """Each window's state (module docstring, the states): :func:`window_states`' result, one entry per window.
+
+    Attributes
+    ----------
+    eligible : numpy.ndarray
+        bool: the window is a noon valid day. Every other array is false or 0 on a window that is not.
+    dormant : numpy.ndarray
+        bool: the window lies in a dormant stretch after a record (:func:`frozen_intervals`).
+    burn_in : numpy.ndarray
+        bool: fewer than ``min_history_days`` days of the window's burn-in are known when it opens. On a dormant
+        window, the count is the one the detector held when the record came.
+    counted : numpy.ndarray
+        int64: the burn-in's valid days known when the window opens.
+    restart : numpy.ndarray
+        int8: :data:`RESTART_KEEP` or :data:`RESTART_AFRESH` on the first window of a burn-in, :data:`RESTART_NONE`
+        on every other. Never on a dormant window.
+    """
+
+    eligible: np.ndarray
+    dormant: np.ndarray
+    burn_in: np.ndarray
+    counted: np.ndarray
+    restart: np.ndarray
+
+    @property
+    def ready(self) -> np.ndarray:
+        """bool: the detector is ready on the window, so it scores it and may raise an alarm on it."""
+        return self.eligible & ~self.dormant & ~self.burn_in
+
+
+def window_states(day_numbers: np.ndarray, eligible: np.ndarray, events: PersonEvents, *, min_history_days: int,
+                  silence_days: int) -> WindowStates:
+    """Each window's state: **the one definition** of when a detector is in burn-in, dormant or ready (module
+    docstring, the states), read by the per-person scorer and the population comparator alike.
+
+    Parameters
+    ----------
+    day_numbers : numpy.ndarray
+        The windows' dates as day numbers, ascending.
+    eligible : numpy.ndarray
+        bool: the noon valid days among them.
+    events : PersonEvents
+        The person's knowledge dates: the dormant stretches after a record.
+    min_history_days : int
+        The burn-in, in valid days.
+    silence_days : int
+        A run of at least this many days in a row with no valid day is a silence: the first valid day after it
+        starts a new burn-in. The run is counted over every valid day, those inside a dormant stretch included.
+    """
+    day_numbers = np.asarray(day_numbers, dtype="int64")
+    eligible = np.asarray(eligible, dtype=bool)
+    n = len(day_numbers)
+    dormant = np.zeros(n, dtype=bool)
+    burn_in = np.zeros(n, dtype=bool)
+    counted = np.zeros(n, dtype="int64")
+    restart = np.zeros(n, dtype="int8")
+    stretches = frozen_intervals(events)
+    count = 0                           # the current burn-in's non-dormant valid days dated before the window
+    last_valid: int | None = None       # the latest valid day, dormant or not: what a silence is counted from
+    last_awake: int | None = None       # the latest non-dormant valid day
+    for i in np.flatnonzero(eligible).tolist():
+        day = int(day_numbers[i])
+        if any(first <= day and (last is None or day <= last) for first, last in stretches):
+            dormant[i] = True
+        else:
+            # A dormant stretch since the latest non-dormant valid day, whether or not it held a valid day.
+            since = None if last_awake is None else last_awake + 1
+            if since is None or any(first < day and (last is None or last >= since) for first, last in stretches):
+                count, restart[i] = 0, RESTART_AFRESH
+            elif day - last_valid - 1 >= int(silence_days):
+                count, restart[i] = 0, RESTART_KEEP
+            last_awake = day
+        counted[i] = count
+        burn_in[i] = count < int(min_history_days)
+        if not dormant[i]:
+            count += 1
+        last_valid = day
+    return WindowStates(eligible=eligible, dormant=dormant, burn_in=burn_in, counted=counted, restart=restart)
+
+
 def midrank(value: float, history: np.ndarray) -> float:
     """``(#{h < v} + ½ #{h = v} + ½) / (n + 1)`` over the ``n`` non-missing values of ``history``; NaN for none."""
     h = history[~np.isnan(history)]
@@ -437,8 +543,8 @@ def score_person(
 def history_residuals(days: StreamDays, features: pd.DataFrame,
                       config: ScorerConfig) -> tuple[pd.DatetimeIndex, np.ndarray]:
     """The residuals one person's histories hold over their whole record, and nothing scored: the scorer's residual
-    path alone (module docstring, 1, 2 and 4), with no events, so nothing freezes, and every restart a gap of
-    ``reset_after_days`` makes.
+    path alone (module docstring, 1, 2, 4 and 6), with no events, so nothing is dormant, and a new burn-in after every
+    silence of ``reset_after_days``, the reference kept.
 
     What the directional contrast's peers' target is fitted from (``models.novelty.contrast``): the same forecasts and
     residuals a scored person's histories hold, at the same window setting. Under gate ``none`` which days join does
@@ -447,8 +553,8 @@ def history_residuals(days: StreamDays, features: pd.DataFrame,
     Returns
     -------
     (dates, residuals)
-        The windows whose residuals entered a history (the burn-in's seed days, and every scored day, since every one
-        joins), in window order; their residuals, ``(rows, len(config.features))`` float64, NaN where a feature has
+        The windows whose residuals entered a history (each burn-in's seed days, and every scored day, since every
+        one joins), in window order; their residuals, ``(rows, len(config.features))`` float64, NaN where a feature has
         no value or no forecast.
 
     Raises
@@ -496,8 +602,7 @@ def _run(days: StreamDays, features: pd.DataFrame, events: PersonEvents, config:
     X = features[names].to_numpy(dtype="float64") if n else np.zeros((0, len(names)))
     dnum = _day_numbers(days.dates)
     weekend = days.dates.dayofweek.to_numpy() >= 5
-    eligible = np.asarray(days.scored, dtype=bool)
-    valid_days = dnum[eligible]                 # the noon valid days the burn-in counts, ascending (module docstring)
+    eligible = np.asarray(days.scored, dtype=bool)      # the noon valid days the burn-in counts (module docstring)
     periods = np.array([day_features.CIRCULAR.get(f, np.nan) for f in names], dtype="float64")
     position = {f: j for j, f in enumerate(names)}
     sides = dict(config.direction)
@@ -535,23 +640,14 @@ def _run(days: StreamDays, features: pd.DataFrame, events: PersonEvents, config:
     in_burn_in = np.zeros(n, dtype=bool)
     has_history = np.zeros(n, dtype=bool)   # a day whose residuals and scores enter the histories
 
-    stretches = frozen_intervals(events)
-    # The window dated with an over (the day after a stretch's last frozen day) resets, its burn-in counted from it.
-    resets = {last + 1 for _, last in stretches if last is not None}
+    states = window_states(dnum, eligible, events, min_history_days=config.min_history_days,
+                           silence_days=config.reset_after_days)
 
-    def frozen_at(day: int) -> bool:
-        return any(first <= day and (last is None or day <= last) for first, last in stretches)
-
-    def valid_between(first: int, last: int) -> int:
-        if last < first:
-            return 0
-        return int(np.searchsorted(valid_days, last, side="right") - np.searchsorted(valid_days, first, side="left"))
-
-    accepted: list[int] = []
-    start_day = int(dnum[0]) if n else 0        # the burn-in counts the noon valid days dated on or after it
+    accepted: list[int] = []                    # the days that joined since the detector last learned afresh
+    burn_seeds: list[int] = []                  # the current burn-in's seed days
     burn_in_end: int | None = None
-    seeded = False
-    last_eligible: int | None = None
+    seeded = False                              # the current burn-in's seed days have been scored
+    kept = False                                # the current burn-in follows a silence: a reference was kept
 
     def residuals_of(i: int, reference: np.ndarray) -> np.ndarray:
         out = np.full((n_members, n_features), np.nan)
@@ -570,8 +666,9 @@ def _run(days: StreamDays, features: pd.DataFrame, events: PersonEvents, config:
             return np.nanmean(qs, axis=0)
 
     def seed() -> None:
-        """Each seed day scored against the other seed days, which seeds the histories (module docstring, 1)."""
-        seeds = np.array([a for a in accepted if has_history[a]], dtype="int64")
+        """Each seed day of the burn-in that completes scored against its other seed days, which seeds the histories
+        or, after a silence, adds to the kept ones (module docstring, 1 and 6). No earlier day is ranked again."""
+        seeds = np.array(burn_seeds, dtype="int64")
         if seeds.size == 0:
             return
         if contrast is not None:
@@ -589,7 +686,7 @@ def _run(days: StreamDays, features: pd.DataFrame, events: PersonEvents, config:
 
     def reference_at(day: int) -> np.ndarray:
         acc = np.asarray(accepted, dtype="int64")
-        if not seeded or config.window == "expanding":
+        if config.window == "expanding":
             return acc
         if config.window == "sliding":
             return acc[-config.window_days:]
@@ -597,27 +694,28 @@ def _run(days: StreamDays, features: pd.DataFrame, events: PersonEvents, config:
         before = acc[dnum[acc] < cutoff]
         return before[-config.window_days:]
 
-    for i in range(n):
+    def burn_in_reference() -> np.ndarray:
+        """What a seed day is forecast from: every day joined so far, the kept ones included; after a silence a
+        sliding or lagged reference holds its last ``window_days`` of them (module docstring, 6)."""
+        acc = np.asarray(accepted, dtype="int64")
+        return acc if not kept or config.window == "expanding" else acc[-config.window_days:]
+
+    for i in np.flatnonzero(eligible).tolist():
         day = int(dnum[i])
-        # Read before the eligibility check: the window dated with an over resets even when it is not eligible (the
-        # stream's windows run over every date), so a gap across the over day still counts the burn-in from it.
-        if day in resets:
-            accepted, seeded, burn_in_end, start_day = [], False, None, day
-        frozen = frozen_at(day)
-        if not eligible[i]:
-            continue
-        if not frozen and last_eligible is not None and day - last_eligible - 1 >= config.reset_after_days:
-            accepted, seeded, burn_in_end, start_day = [], False, None, day
-        last_eligible = day
+        frozen = bool(states.dormant[i])
+        if states.restart[i] == RESTART_AFRESH:
+            accepted, burn_seeds, seeded, burn_in_end, kept = [], [], False, None, False
+        elif states.restart[i] == RESTART_KEEP:
+            burn_seeds, seeded, burn_in_end, kept = [], False, None, True
         processed[i], is_frozen[i] = True, frozen
-        known = valid_between(start_day, day - BURN_IN_LAG_DAYS)
-        if known < config.min_history_days:
+        if states.burn_in[i]:
             in_burn_in[i] = True
             if frozen:
                 continue
-            if known >= half:  # a seed day: forecast out of sample from the reference so far, joins
-                residual[:, i, :n_features] = residuals_of(i, np.asarray(accepted, dtype="int64"))
+            if states.counted[i] >= half:  # a seed day: forecast out of sample from the reference so far, joins
+                residual[:, i, :n_features] = residuals_of(i, burn_in_reference())
                 has_history[i] = True
+                burn_seeds.append(i)
             accepted.append(i)
             joined[i] = True
             continue

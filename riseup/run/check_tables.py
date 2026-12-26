@@ -1,39 +1,68 @@
-"""Check a canonical store someone brought: are the tables finished and conformant?
+"""Check that a dataset folder's tables are finished and meet the standard.
 
-The "bring your own canonical tables" route: a
-dataset with no RISE UP adapter reaches every downstream tool by supplying the
-three canonical tables and a participants file. Nothing is built; this reads
-the store's build record first (``wearables/_BUILD.json``: a build that did not
-finish fails, since its tables may be an earlier build's), then runs
-the same conformance gates every adapter's output passes
-(``schema.assert_canonical_{epochs,intervals,daily}``) over the tables as they
-stand, the participants-file check, the participants column dictionary
-(``participants.json``, checked against the file by
-``tables/participants.check_dictionary``: an entry naming no column, a value
-outside its ``Levels`` or its range), the store's optional sessions table
-when it holds one (``tables/sessions.check_sessions``: every session of the
-coverage table listed, each row naming exactly one participants row) and, when
-the root supplies them, the covariates-table check (``tables/covariates``), every label file under
-``labels/`` (read as a task reads it, and one built from participants columns
-held to the columns it was built from, ``outcomes.labels.participants_fingerprint``)
-and every frozen split under ``splits/`` (read as a run reads it), and reports
-every problem in the input gate's pass / warn / fail shape.
+For tables you saved yourself, and for any dataset folder. Checks each
+canonical table there is (epochs, coverage, intervals, daily), the sessions
+table, the participants file and its description, and the covariates, label
+files and splits. It only reads: nothing in the folder changes.
 
-**It samples, and prices what it reads.** A cohort-scale store is read shard
-by shard; by default only a few shards spread across the store (``--shards``),
-and the read is priced first (``io/budget``) and refused above the budget
-unless ``--force-full-read`` -- the same rule every cohort-scale read in this
-package follows. A single-file store is one shard and is read whole.
+One line is printed for each check: [ok  ] passed; [WARN] for something
+missing or unusable that only some later steps need; [FAIL] for a problem that
+stops later steps, with the reason. The command exits with 1 if anything
+failed.
 
-Read-only: it holds no run marker and writes nothing.
+Of a table saved as several files, three are read, spread across it; --shards
+changes how many.
 
-Usage::
+examples:
+  # Check a folder.
+  python -m riseup.run.check_tables --data-root my-study
 
-    python -m riseup.run.check_tables --data-root <root>
-    python -m riseup.run.check_tables --data-root <root> --shards 0     # every shard
-
-Exit codes: 0 conformant, 1 a table failed, 2 bad arguments or a refused read.
+  # Read every file of every table.
+  python -m riseup.run.check_tables --data-root my-study --shards 0
 """
+
+# For developers (the docstring above is the command's --help description, shown as written):
+#
+# Check the canonical tables of a dataset folder: are they finished, and do they meet the standard?
+#
+# For a study that brings its own tables, and for any dataset folder. The check
+# reads the folder's build record (``wearables/_BUILD.json``) when it has one: a
+# build that did not finish fails, since its tables may be an earlier build's.
+# Then it checks each canonical table (``epochs`` at each epoch length,
+# ``coverage``, ``intervals``, ``daily``) with the rules RISE UP's own commands
+# apply to the tables they write, and that the rows of ``epochs`` and
+# ``coverage`` hold the epoch length their file is named for; then the
+# participants file and its column dictionary (``participants.json``), and, when
+# the folder holds them, the ``sessions`` table, the covariates file, the label
+# files under ``labels/`` and the splits under ``splits/``.
+#
+# It prints one line per check: ``[ok  ]``, ``[WARN]`` for something only some
+# later steps need, or ``[FAIL]`` for a problem that stops later steps. For each
+# table it names the first rule the table breaks. A table that cannot be read
+# as its column types (text in a column of numbers, a time with a time zone, an
+# empty cell in ``is_valid_day``) is a ``[FAIL]`` line with the reason.
+#
+# A table saved as several shards is sampled: three shards spread across it by
+# default (``--shards``; ``0`` reads every shard). The read is priced first and
+# refused above the byte budget unless ``--force-full-read``. It only reads:
+# nothing in the dataset folder is changed.
+#
+# Exit codes: 0 nothing failed (warnings do not count); 1 a check failed; 2 bad
+# options, a folder that does not exist, a read over the byte budget, or
+# ``--unit-lengths`` with nothing to count on; 6 out of memory (read fewer shards with ``--shards``); 130
+# interrupted with Ctrl-C; 143 stopped. After 130 or 143, run it again.
+
+# For the developer. The route is "bring your own canonical tables": a dataset with no RISE UP adapter reaches every
+# downstream tool by supplying the three computed tables and a participants file, and this runs the same gates every
+# adapter's output passes (`schema.assert_canonical_*`, through `canonical.read_canonical_tables(validate=True)`)
+# over the tables as they stand. The participants file's check is `tables/participants.validate_participants_file`,
+# its dictionary's `tables/participants.check_dictionary`; the sessions table's `tables/sessions.check_sessions`
+# (every session of the coverage table listed, each row naming exactly one participants row); the covariates'
+# `tables/covariates`; a label file is read as a task reads it (one built from participants columns held to them,
+# `outcomes.labels.participants_fingerprint`), a split as a run reads it. A cohort-scale table is read shard by
+# shard and priced first (`io/budget`), as every cohort-scale read in this package is; a single file is one shard.
+# Read-only: it holds no run marker. A read that fails (`schema.SchemaError` from the strict text reader, or any
+# reader error) is a FAIL line, never a traceback.
 
 from __future__ import annotations
 
@@ -55,15 +84,8 @@ from riseup.preprocessing.tables import covariates as covariates_table
 from riseup.preprocessing.tables import participants as participants_table
 from riseup.run import _entry
 
-#: Shards read by default, spread across the store.
+#: Shards read by default, spread across each table.
 DEFAULT_SHARDS: int = 3
-
-_GATES = {
-    "epochs": schema.assert_canonical_epochs,
-    "coverage": schema.assert_canonical_coverage,
-    "intervals": schema.assert_canonical_intervals,
-    "daily": schema.assert_canonical_daily,
-}
 
 
 def _count(n: int, word: str, many: str | None = None) -> str:
@@ -71,8 +93,20 @@ def _count(n: int, word: str, many: str | None = None) -> str:
     return f"{n:,} {word if n == 1 else (many or word + 's')}"
 
 
+def _command(runner: str, argv: list[str]) -> str:
+    """``python -m riseup.run.<runner> argv`` as the report names a command: as the documentation spells it,
+    ``python``, never this machine's interpreter path, which a report pasted elsewhere should not carry
+    (``processes.runner_command`` names that path, for a command the dashboard shows to copy on this machine)."""
+    return processes.join_for_shell(["python", "-m", f"riseup.run.{runner}", *argv])
+
+
+def _coverage_command(root: paths.StorePath) -> str:
+    """The command that derives a missing coverage table (``canonical.derive_coverage_argv``)."""
+    return _command(canonical.COVERAGE_RUNNER, canonical.derive_coverage_argv(root))
+
+
 def _tables(root, filesystem) -> list[tuple[str, int | None]]:
-    """Every ``(table, epoch_length_s)`` the store should hold."""
+    """Every ``(table, epoch_length_s)`` the dataset folder should hold."""
     lengths = canonical.available_epoch_lengths(root, filesystem=filesystem)
     return [
         (table, length if table in canonical.PER_RESOLUTION_TABLES else None)
@@ -89,7 +123,7 @@ def check_store(
     force_full_read: bool = False,
     byte_budget: int | None = None,
 ) -> tuple[ComplianceReport | None, str | None]:
-    """Check the store at ``root``; the runner and the dashboard both call this.
+    """Check the dataset folder at ``root``; the runner and the dashboard both call this.
 
     Returns
     -------
@@ -109,7 +143,7 @@ def check_store(
         tables = _tables(root, filesystem)
     except (FileNotFoundError, ValueError) as exc:
         tables = []
-        checks.append(Check("canonical store", FAIL, str(exc)))
+        checks.append(Check("dataset folder", FAIL, _entry.description_refusal(root, filesystem) or str(exc)))
     if not any(t == "epochs" for t, _ in tables):
         checks.append(Check("epochs", FAIL, "There is no epochs table: nothing downstream can "
                             "read this dataset without one."))
@@ -125,7 +159,7 @@ def check_store(
             checks.append(Check(label, WARN,
                                 "Not present: the tables were written outside RISE UP's writers. "
                                 "It is derived from the epochs, without recomputing anything: "
-                                + canonical.derive_coverage_command(root)))
+                                + _coverage_command(root)))
         elif state == canonical.STATE_ABSENT:
             checks.append(Check(label, WARN if table != "epochs" else FAIL,
                                 "Not present." + (" Optional: sleep and day-level views need it."
@@ -156,17 +190,25 @@ def check_store(
             label = table if length is None else f"{table} at {length} s"
             problems: list[str] = []
             n_rows = 0
+            # A table in one file has no shards to name: its lines say what is wrong, with no "shard 0:".
+            single = paths.exists(canonical.canonical_path(root, table, epoch_length_s=length, filesystem=filesystem),
+                                  filesystem)
             for shard in chosen:
                 ids = list(cohort.loc[cohort["shard_idx"] == shard, "participant_id"])
-                frame = canonical.read_canonical_tables(
-                    root, tables=[table], epoch_length_s=length, participant_ids=ids,
-                    require_complete=True, filesystem=filesystem, progress=False,
-                )[table]
-                n_rows += len(frame)
+                # The read is the check: validate=True runs the table's gate, and a value the reader cannot cast
+                # (a text table read strictly, a parquet column of another type) is refused with its reason. Either
+                # is this table's FAIL line, never a traceback.
                 try:
-                    _GATES[table](frame)
-                except schema.SchemaError as exc:
-                    problems.append(f"shard {shard}: {exc}")
+                    frame = canonical.read_canonical_tables(
+                        root, tables=[table], epoch_length_s=length, participant_ids=ids,
+                        require_complete=True, validate=True, filesystem=filesystem, progress=False,
+                    )[table]
+                except (ValueError, TypeError) as exc:  # schema.SchemaError is a ValueError
+                    problem = str(exc) if single else f"shard {shard}: {exc}"
+                    if problem not in problems:
+                        problems.append(problem)
+                    continue
+                n_rows += len(frame)
             checks.append(
                 Check(label, FAIL, "Does not conform to the canonical schema.", tuple(problems))
                 if problems else
@@ -202,8 +244,8 @@ def check_store(
         checks.append(covariates)
     checks += check_label_files(root, filesystem=filesystem, force_full_read=force_full_read,
                                 byte_budget=byte_budget, participants_conform=participants_conform)
-    checks += check_split_files(root, filesystem=filesystem, byte_budget=byte_budget)
-    return ComplianceReport("canonical tables", str(root), tuple(checks)), None
+    checks += check_split_files(root, filesystem=filesystem, byte_budget=byte_budget, force_full_read=force_full_read)
+    return ComplianceReport("canonical tables", str(root), tuple(checks), adapter=False), None
 
 
 def check_build_record(root: paths.StorePath, *, filesystem=None) -> Check | None:
@@ -216,7 +258,8 @@ def check_build_record(root: paths.StorePath, *, filesystem=None) -> Check | Non
     ``canonical.last_build``, the one reading the dashboard's Dataset and
     Preprocess tabs share. A record that is not complete is a ``FAIL``: with no
     live run on the dataset (``io/run_marker``; a marker whose process is dead
-    does not count), the build stopped, and the next step is to rerun it; with
+    does not count), the build stopped, and the next step is to rerun it (it
+    resumes, or ``canonical.close_written_build`` closes its record); with
     one (the build itself, or another run the dataset's marker names), the
     report says a run is writing the dataset now and to check again when it
     ends. A finished build passes, naming when it finished. A store with no
@@ -232,11 +275,17 @@ def check_build_record(root: paths.StorePath, *, filesystem=None) -> Check | Non
                      f"(build {str(record.get('build_id'))[:12]}).")
     started = f"started {record.get('started_utc') or 'at an unrecorded time'}: {record.get('command') or '?'}"
     if last.state == canonical.BUILD_RUNNING:
+        now = ("and a run is writing this dataset now: check again when it ends."
+               if last.marker_state == run_marker.LIVE else
+               "and a run on another machine may be writing this dataset: check again when it ends, or clear its "
+               "marker if it has stopped.")
         running = str(run_marker.RunInProgress(last.marker, last.marker_state, run_marker.marker_path(root)))
-        return Check("last build", FAIL, "The last build of this store has not finished, and a run is writing this "
-                     "dataset now: check again when it ends.", (running, f"the build {started}"))
-    return Check("last build", FAIL, "The last build of this store did not finish; its tables may be from an "
-                 "earlier build. Rerun the build: without --overwrite it resumes where it stopped.", (f"the build {started}",))
+        return Check("last build", FAIL, f"The last build of this dataset folder has not finished, {now}",
+                     (running, f"the build {started}"))
+    return Check("last build", FAIL, "The last build of this dataset folder did not finish; its tables may be from an "
+                 "earlier build. Rerun the build without --overwrite: it resumes where it stopped, records the build "
+                 "as finished where it had written every table, or says why it cannot.",
+                 (f"the build {started}",))
 
 
 def check_participants_dictionary(
@@ -307,8 +356,8 @@ def check_sessions_table(
     that does not pass its own gate (``participants_conform``, run once by
     :func:`check_store`) it is not checked, and says so. A store whose tables
     cannot be located (no ``dataset_description.json``, or no declared
-    ``TabularFileFormat``) is a ``FAIL`` carrying the reason, as the canonical
-    store's own check reports it, and the report goes on.
+    ``TabularFileFormat``) is a ``FAIL`` carrying the reason, as the dataset
+    folder's own check reports it, and the report goes on.
     """
     from riseup.preprocessing.tables import sessions as sessions_table
 
@@ -316,7 +365,8 @@ def check_sessions_table(
     try:
         state = sessions_table.sessions_state(root, filesystem=filesystem)
     except (FileNotFoundError, ValueError) as exc:
-        return Check(name, FAIL, "Not checked: where the store's tables are cannot be resolved.", (str(exc),))
+        return Check(name, FAIL, "Not checked: the dataset folder's tables cannot be located.",
+                     (_entry.description_refusal(root, filesystem) or str(exc),))
     if state == canonical.STATE_ABSENT:
         return None
     if state != canonical.STATE_COMPLETE:
@@ -327,25 +377,25 @@ def check_sessions_table(
         store = sessions_table.read_store_sessions(root, filesystem=filesystem, byte_budget=byte_budget,
                                                    force_full_read=force_full_read)
     except sessions_table.CoverageNotComplete as exc:
-        return Check(name, WARN, "Not checked: the store's sessions are read only from a store whose every "
-                     "coverage table is complete.", (str(exc),))
+        return Check(name, WARN, "Not checked: the sessions of the canonical tables are read only from a dataset "
+                     "folder whose every coverage table is complete.", (str(exc),))
     except (ValueError, schema.SchemaError) as exc:
         return Check(name, FAIL, "Not usable as it stands.", (str(exc),))
     own = sessions_table.check_against_store(frame, coverage=store)
     if own:
-        return Check(name, FAIL, "Does not describe the store's sessions.", tuple(own))
+        return Check(name, FAIL, "Does not describe the sessions of the canonical tables.", tuple(own))
     if not participants_conform:
-        return Check(name, WARN, "Agrees with the store; not checked against the participants file, which does "
-                     "not conform (see above).")
+        return Check(name, WARN, "Agrees with the canonical tables; not checked against the participants file, "
+                     "which does not conform (see above).")
     try:
         people = participants_table.read_participants(root, filesystem=filesystem)
     except (FileNotFoundError, ValueError):
-        return Check(name, WARN, "Agrees with the store; not checked against the participants file, which "
-                     "cannot be read (see above).")
+        return Check(name, WARN, "Agrees with the canonical tables; not checked against the participants file, "
+                     "which cannot be read (see above).")
     against = sessions_table.check_against_participants(frame, participants=people)
     if against:
-        return Check(name, WARN, "Agrees with the store, not with the participants file: the label command "
-                     "refuses it until the store is rebuilt against this file.", tuple(against))
+        return Check(name, WARN, "Agrees with the canonical tables, not with the participants file: the label "
+                     "command refuses it until the tables are rebuilt against this file.", tuple(against))
     return Check(name, PASS, f"Present and meets the standard ({_count(len(frame), 'session')}, each listed in "
                  "the coverage table and naming one participants row).")
 
@@ -449,8 +499,8 @@ def check_label_files(
                          _count(len(read.kept_states), "category", "categories"))
                       + (f", selections {', '.join(selections)}" if selections else "")
                       + ("" if read.entry is not None else "; no catalogue"))
-        built = (read.entry or {}).get("built_from") or {}
-        if "column" not in built:
+        built = (read.entry or {}).get("built_from")
+        if not isinstance(built, dict) or "column" not in built:
             checks.append(Check(label, PASS, conformant + ")."))
             continue
         recorded = built.get("participants_fingerprint")
@@ -479,7 +529,7 @@ def check_label_files(
             continue
         bands = ([labels.format_bands([labels.Band(b["state"], b["low"], b["high"]) for b in built["bands"]])]
                  if built.get("bands") else [])
-        command = processes.runner_command("labels", [
+        command = _command("labels", [
             "--data-root", str(root), "--labelling", name, "--column", built["column"],
             *(["--bands", *bands] if bands else []),
             *[word for q in built.get("qualifiers", []) for word in ("--qualifier", q)],
@@ -504,6 +554,7 @@ def check_split_files(
     *,
     filesystem=None,
     byte_budget: int | None = None,
+    force_full_read: bool = False,
 ) -> list[Check]:
     """One check per frozen split under ``splits/``; none when the root has no splits.
 
@@ -512,9 +563,11 @@ def check_split_files(
     task sets checked, and its assignment, folds, task sets and matched
     sets (``<name>_matching.parquet``, when present) held to the freeze record
     (``<name>.frozen.json``, or the legacy ``_FROZEN.json`` naming it). A failure is a ``WARN``: only the runs that read that split
-    need it.
+    need it. Each optional table beside a split that is present gets a check of its own, through its own gate: the
+    table of its controls' care (``<name>_control_care.parquet``, ``outcomes.control_care.read_control_care``) and
+    that of their windows (``<name>_control_windows.parquet``, ``outcomes.control_windows.read_control_windows``).
     """
-    from riseup.preprocessing.outcomes import split_files
+    from riseup.preprocessing.outcomes import control_care, control_windows, split_files
 
     directory = paths.join(root, split_files.SPLITS_DIRNAME)
     if not paths.exists(directory, filesystem):
@@ -525,23 +578,41 @@ def check_split_files(
     for name in names:
         label = f"{split_files.SPLITS_DIRNAME}/{name}"
         try:
-            frozen = split_files.read_frozen_split(root, name, filesystem=filesystem, byte_budget=byte_budget)
+            frozen = split_files.read_frozen_split(root, name, filesystem=filesystem, byte_budget=byte_budget,
+                                                   force_full_read=force_full_read)
             has_sets = split_files.matching_file(name) in files
             if has_sets:
-                split_files.read_matched_sets(frozen, root, filesystem=filesystem, byte_budget=byte_budget)
+                split_files.read_matched_sets(frozen, root, filesystem=filesystem, byte_budget=byte_budget,
+                                              force_full_read=force_full_read)
         except (FileNotFoundError, KeyError, ValueError) as exc:
             checks.append(Check(label, WARN, "Not usable as it stands; the runs that read this split "
                                 "cannot run.", (str(exc),)))
             continue
         if frozen.subset_assignment_hash is not None and not frozen.subsets_frozen:
             checks.append(Check(label, WARN, "Its task sets are not in its freeze record, so no task reads "
-                                "this split until they are frozen (python -m riseup.run.split --data-root <root> --name <split> "
+                                "this split until they are frozen (python -m riseup.run.split --data-root <folder> --name <split> "
                                 "--add-subsets)."))
             continue
         frozen_parts = ["assignment"] + (["folds"] if frozen.folds_frozen else []) + (
             ["matched sets"] if frozen.matching_frozen else []) + (["task sets"] if frozen.subsets_frozen else [])
         checks.append(Check(label, PASS, f"Present and frozen ({', '.join(frozen_parts)} "
                             "agree with the freeze record)."))
+        for file, read, held, needed_by in (
+                (split_files.care_file(name), control_care.read_control_care, "characteristics",
+                 "the experiments that split the controls by their care (control_groups)"),
+                (split_files.windows_file(name), control_windows.read_control_windows, "windows",
+                 "the experiments that read the alarms in the controls' windows (control_windows)")):
+            if file not in files:
+                continue
+            label = f"{split_files.SPLITS_DIRNAME}/{file}"
+            try:
+                table = read(root, frozen, filesystem=filesystem, byte_budget=byte_budget,
+                             force_full_read=force_full_read)
+            except (FileNotFoundError, KeyError, ValueError) as exc:
+                checks.append(Check(label, WARN, f"Not usable as it stands; {needed_by} cannot run.", (str(exc),)))
+                continue
+            checks.append(Check(label, PASS, "Present, and of this split's matched sets "
+                                             f"({', '.join(getattr(table, held))})."))
     return checks
 
 
@@ -550,6 +621,10 @@ def run(args: argparse.Namespace) -> int:
         print(f"--shards must be 0 (every shard) or more, got {args.shards}", file=sys.stderr)
         return 2
     root, filesystem = paths.resolve(args.data_root)
+    # A local folder only: a gs:// folder is checked from its listing.
+    missing = _entry.refuse_missing_folder(root, filesystem)
+    if missing is not None:
+        return missing
     report, refused = check_store(root, filesystem=filesystem, shards=args.shards,
                                   force_full_read=args.force_full_read,
                                   byte_budget=budget.budget_from_args(args))
@@ -591,7 +666,7 @@ def print_units_per_length(root, args: argparse.Namespace, *, filesystem=None) -
                    else sorted(e for e, state in states.items() if state == canonical.STATE_COMPLETE))
     if not resolutions:
         print("\nunits per length: no complete coverage table to place units on: "
-              + canonical.derive_coverage_command(root), file=sys.stderr)
+              + _coverage_command(root), file=sys.stderr)
         return 2
     print(f"\nunits per length (non-overlapping, max_gap_days={args.max_gap_days}; "
           "units lie on whole calendar days of one session)")
@@ -616,23 +691,23 @@ def print_units_per_length(root, args: argparse.Namespace, *, filesystem=None) -
 def build_parser() -> argparse.ArgumentParser:
     """The runner's command line, one definition: the dashboard composes from it too."""
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=_entry.help_description(__doc__, "check_tables"), formatter_class=_entry.CommandHelpFormatter
     )
     parser.add_argument("--data-root", required=True, type=_entry.dataset_root,
-                        help="The dataset root holding wearables/, or a gs:// bucket.")
-    parser.add_argument("--shards", type=int, default=DEFAULT_SHARDS,
-                        help=f"Shards to read, spread across the store (default {DEFAULT_SHARDS}); "
-                        "0 reads every shard.")
-    lengths = parser.add_argument_group("unit lengths (optional)")
+                        help="The dataset folder: a local path or a gs:// address.")
+    parser.add_argument("--shards", type=int, default=DEFAULT_SHARDS, metavar="N",
+                        help="How many shards of each table to read, spread across it (a shard is one of the files a "
+                             "large table is saved in); 0 reads every one. A table saved as one file is read whole.")
+    lengths = parser.add_argument_group("counting windows (optional)")
     lengths.add_argument("--unit-lengths", type=_lengths, default=None, metavar="L,L",
-                         help="Also report how many units the coverage table holds at each unit length "
-                              "(whole days, e.g. 1,2,7), non-overlapping. Reads the coverage table, priced.")
-    lengths.add_argument("--max-gap-days", type=int, default=None,
-                         help="The gap budget for --unit-lengths; required with it (it decides which "
-                              "units exist).")
-    lengths.add_argument("--epoch-length-s", type=int, default=None,
-                         help="The resolution for --unit-lengths. Default: every resolution with a complete "
-                              "coverage table, so the calendar-day clip's dependence on it shows.")
+                         help="Also count the windows the recorded days can hold, side by side, at each of these "
+                              "lengths in whole days (1,7,28).")
+    lengths.add_argument("--max-gap-days", type=int, default=None, metavar="N",
+                         help="The longest run of days with no data that a window may span; required with "
+                              "--unit-lengths.")
+    lengths.add_argument("--epoch-length-s", type=int, default=None, metavar="S",
+                         help="Count windows for the tables of this epoch length only, in seconds (default: every "
+                              "epoch length with a complete coverage table).")
     budget.add_budget_arguments(parser)
     return parser
 

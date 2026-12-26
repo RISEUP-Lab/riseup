@@ -213,6 +213,32 @@ def test_prevalence_dependent_metrics_are_reported_on_the_representative_stratum
     assert _value(results, stratum="representative", metric="auprc")["n_participants"] == 12
 
 
+@pytest.mark.parametrize("representative", [SCORING["representative"], "all"], ids=["column form", "everyone"])
+def test_the_prevalence_rows_are_the_stratum_the_prevalence_dependent_metrics_are_reported_on(representative):
+    """``prevalence_stratum`` names the stratum ``evaluate`` reports the Brier score on, and ``prevalence_rows`` holds
+    its people: the one rule any other reading that depends on how common a class is (a calibration curve) reads."""
+    rows = people(6, 2, score=lambda case, rng: 0.8 if case else 0.3)
+    rows["representative"] = pd.array(rows["participant_id"].str.endswith(("-0", "-1", "-2")), dtype="boolean")
+    results, _ = _evaluate(rows, ("auroc", "brier"), representative=representative)
+    stratum = experiment.prevalence_stratum(representative)
+    assert set(results.loc[results["metric"] == "brier", "stratum"]) == {stratum}
+    drawn = experiment.prevalence_rows(rows, representative)
+    assert _value(results, stratum=stratum, metric="brier")["n_participants"] == drawn["participant_id"].nunique()
+    if representative == "all":
+        assert len(drawn) == len(rows)
+    else:
+        assert drawn["representative"].all() and len(drawn) == int(rows["representative"].sum())
+
+
+def test_with_no_representative_sample_there_are_no_prevalence_rows():
+    """Under case-control (``representative`` ``None``) nobody is drawn from the population, as where the column form
+    marks no row scored: no rows, as no prevalence-dependent metric is reported."""
+    rows = people(4, 2, score=lambda case, rng: rng.random())
+    assert experiment.prevalence_stratum(None) is None
+    assert experiment.prevalence_rows(rows, None) is None
+    assert experiment.prevalence_rows(rows, SCORING["representative"]) is None
+
+
 def test_a_prevalence_dependent_metric_with_no_representative_row_is_refused():
     rows = people(4, 2, score=lambda case, rng: rng.random())
     with pytest.raises(schema.SchemaError, match="representative subsample only"):
@@ -375,6 +401,30 @@ def test_what_evaluate_refuses(metrics, kwargs, match):
     rows = people(4, 2, score=lambda case, rng: rng.random())
     with pytest.raises(schema.SchemaError, match=match):
         _evaluate(rows, metrics, **kwargs)
+
+
+@pytest.mark.parametrize("metrics, policy, aggregation, match", [
+    ([], None, "mean_probability", "no metric"),
+    (["auroc", "auroc"], None, "mean_probability", "named twice"),
+    (["auroc", experiment.MATCHED_CONCORDANCE], None, "mean_probability", "not asked for"),
+    (["auroc", "accuracy"], {"policy": "fixed", "value": 0.5}, "mean_probability", "balanced_accuracy"),
+    (["auroc", "recall"], None, "mean_probability", r"no threshold_policy \(\['recall'\]\)"),
+    (["auroc"], None, "majority_vote", "no threshold_policy"),
+])
+def test_the_rules_on_names_and_policy_read_no_row(metrics, policy, aggregation, match):
+    """One definition, which evaluate applies before scoring and the experiment's gate before fitting."""
+    with pytest.raises(schema.SchemaError, match=match):
+        experiment.check_metrics(metrics, schema.BINARY, threshold_policy=policy, aggregation=aggregation)
+
+
+def test_where_no_policy_applies_a_threshold_metric_is_refused_with_the_reason():
+    with pytest.raises(schema.SchemaError, match=r"\['recall'\].*no threshold policy applies here: kept rules"):
+        experiment.check_metrics(["auroc", "recall"], schema.BINARY, threshold_policy=None,
+                                 aggregation="mean_probability", no_policy_because="kept rules")
+    experiment.check_metrics(["auroc", "brier"], schema.BINARY, threshold_policy=None,
+                             aggregation="mean_probability", no_policy_because="kept rules")
+    experiment.check_metrics(["auroc", "recall", "accuracy", "balanced_accuracy"], schema.BINARY,
+                             threshold_policy={"policy": "fixed", "value": 0.5}, aggregation="mean_probability")
 
 
 def test_a_fold_with_one_class_is_refused():

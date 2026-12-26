@@ -52,7 +52,9 @@ What is checked
 ---------------
 Structure, never meaning: the columns and their types, identifiers, dates at
 midnight, finite values, the key, every name in the dictionary, the dictionary's
-own shape, and value 1 on event and count rows. Cleaning (bounds, units) is the
+own shape, and value 1 on event and count rows. A date written as text is read
+only in ISO 8601 (``2025-02-18`` or ``20250218``); one in another form is named by
+its rows. Cleaning (bounds, units) is the
 writer's, stated in ``description``; the reader trusts the values, as it trusts
 ``participants``. Messages carry counts and names, never a participant id.
 """
@@ -169,46 +171,175 @@ def read_covariates(
     byte_budget: int | None = None,
     force_full_read: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
-    """Read the root's covariates table and its dictionary, priced first.
+    """Read the covariates table of a dataset folder, with its dictionary.
 
-    Nothing is renamed, dropped or re-valued. As ``participants.read_participants``
-    does, a type the format could not carry is restored and nothing else: for
-    ``csv``/``tsv`` the ``date`` column is parsed, and a text column that came
-    back as ``object`` becomes ``string``. A malformed file is left for
-    :func:`check_covariates` to report.
+    A *covariate* is a dated fact about a participant from outside the
+    wearable recording: a weight measured on a day, the first record of a
+    condition, a day with a contact with a clinic. A study supplies its
+    covariates, as it supplies its participants file, and RISE UP only reads
+    them. They sit in the dataset folder as one table,
+    ``covariates.tsv``, ``covariates.csv`` or ``covariates.parquet``, with one
+    row per fact and four columns: ``participant_id``, ``date``, ``name``
+    (which covariate) and ``value``. Beside it, the dictionary
+    ``covariates.json`` says what each name is.
+
+    Use this function to look at a study's covariates. It returns the table
+    and the dictionary as they are, and checks neither:
+    ``riseup.preprocessing.check_covariates`` says what is wrong with them.
+    It restores the types that the file did not keep, by the rules
+    ``riseup.preprocessing.read_labelling`` reads a label file with, and
+    changes nothing else: no column is
+    renamed, dropped or added, and no value is repaired, so a mistake in the
+    file is still there to be seen.
 
     Parameters
     ----------
-    root : Path or str
-        Dataset root, or a bucket URI (with ``filesystem``).
+    root : str or pathlib.Path
+        The dataset folder: the one holding the covariates table. A cloud
+        location such as ``"gs://bucket/study"`` is accepted when
+        ``filesystem`` is given.
     filesystem : pyarrow.fs.FileSystem, optional
-        Required for a ``gs://`` root.
-    names : sequence of str, optional
-        Read only the rows of these names (``None``, the default: every name).
-        Pushed down to the parquet reader as a filter on ``name``; a ``csv`` or
-        ``tsv`` file is read whole and filtered after. The dictionary is always
-        returned whole. The price stays the whole file's
-        (:func:`covariates_bytes`), an upper bound.
+        The filesystem holding ``root``, for a folder in cloud storage. By
+        default, the local disk. All three file formats can be read from
+        cloud storage.
+    names : list of str, optional
+        Read only the rows of these covariates, such as ``["weight"]``. A
+        Parquet file is filtered as it is read, and a CSV or TSV file is read
+        whole and then filtered. The dictionary is returned whole either way.
+        By default, every row.
     byte_budget : int, optional
-        Bytes above which the read is refused; ``None`` is
-        ``io.budget.BYTE_BUDGET_WARN``, read at call time.
-    force_full_read : bool, optional
-        Read whatever the size.
+        The most bytes the table and the dictionary together may hold: a
+        larger read is refused before either file is opened, unless
+        ``force_full_read`` is set. The whole files are measured, even when
+        ``names`` asks for some rows only. By default, 3 GiB.
+    force_full_read : bool, default False
+        Read the files whatever their size.
 
     Returns
     -------
-    (pandas.DataFrame, dict)
-        The table as read, and the dictionary as parsed. Neither is gated: call
-        :func:`assert_covariates` on the pair.
+    table : pandas.DataFrame
+        One row per row of the file, with the file's columns in the file's
+        order. ``participant_id`` and ``name`` come back as pandas strings
+        where they hold text, ``date`` as ``datetime64[ns]`` where every
+        value is a date (Notes), and ``value`` as ``float64`` where it holds
+        numbers, whole ones included. A column that holds anything else, and
+        any other column, has the type that pandas gave it on reading, which
+        for a Parquet file is the type stored in the file.
+    dictionary : dict
+        ``covariates.json`` as parsed: each covariate's name mapped to an
+        entry with four keys. ``kind`` says what a row of it means: a
+        ``"measurement"`` is a number read on a date, such as a weight; an
+        ``"event"`` is the first record of something, on its date, with the
+        value 1; a ``"count"`` is one occurrence on a date, with the value 1.
+        ``unit`` is the measurement's unit, or ``None``. ``derived_from``
+        lists the records the covariate was made from, so that an analysis
+        can refuse a covariate made from the records that decide who is in
+        each of its groups. ``description`` says in words what the covariate
+        is, and how it was cleaned.
 
     Raises
     ------
     FileNotFoundError
-        When the root holds no covariates table, or the table without its
-        dictionary.
+        If the folder holds no covariates table, or does not exist; if it
+        holds the table without ``covariates.json``.
     ValueError
-        When the read is over the byte budget, the dictionary is not a JSON
-        object, or several table formats are present.
+        If the folder holds more than one covariates table; if the files
+        hold more than ``byte_budget`` bytes; if ``covariates.json`` is not
+        a JSON object; if the table cannot be read as a table (a CSV or TSV
+        file that is not saved as UTF-8 text, or is empty); if ``names`` is
+        a single name given as text rather than a list; if ``root`` is a
+        cloud location and no ``filesystem`` is given.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.check_covariates``: check the table and the
+      dictionary, and say what is wrong with them.
+    - ``riseup.preprocessing.read_participants``: read the participants
+      file, whose ``participant_id`` the covariates share.
+
+    Notes
+    -----
+    A CSV or TSV file is read as the participants file is. Only an empty
+    cell and ``n/a`` are read as missing: any other text, ``NA`` and
+    ``None`` included, is read as it is written. ``participant_id`` is read
+    as text, so that ``001`` keeps its zeros. The file must be saved as
+    UTF-8. A Parquet file keeps its own types and its own missing values.
+
+    Dates written as text, in any of the three formats, are taken as dates
+    only when every value is a full calendar date in ISO 8601 without a time
+    zone: ``2025-02-18``, or ``20250218``, ISO 8601's form without hyphens. A
+    column holding any other value, such as ``03/04/2025``, ``2025`` or a
+    date with a time zone, is left as the text it was read as, whichever row
+    holds it, and ``check_covariates`` names the rows that hold one. A
+    Parquet file may also store its dates as calendar dates or as times
+    without a time zone, whatever their precision; times with a time zone
+    and numbers are never read as dates. A date with a time of day, such as
+    ``2025-02-18 09:30``, is read, and ``check_covariates`` reports it, since
+    a covariate's date is a calendar day.
+
+    Numbers in ``value`` are read as ``float64`` where nothing is lost, so
+    the ``1`` of a table of events may be written ``1`` or ``1.0``. Text and
+    true-or-false values are left as they are, and ``check_covariates``
+    refuses their type.
+
+    Examples
+    --------
+    The demo datasets hold no covariates, so the examples write a small
+    invented table and its dictionary into the folder
+    ``my-read_covariates``. A folder holding only these two files is enough
+    for this function. Delete the folder before you run the examples again:
+    ``folder.mkdir()`` refuses a folder that exists.
+
+    >>> import json
+    >>> from pathlib import Path
+    >>> import pandas as pd
+    >>> from riseup.preprocessing import read_covariates
+    >>> folder = Path("my-read_covariates")
+    >>> folder.mkdir()
+    >>> pd.DataFrame({
+    ...     "participant_id": ["sub-001", "sub-001", "sub-001", "sub-002"],
+    ...     "date": ["2025-01-10", "2025-02-14", "2025-03-02", "2025-01-20"],
+    ...     "name": ["weight", "condition_a", "weight", "clinic_contact"],
+    ...     "value": [70.5, 1.0, 71.0, 1.0],
+    ... }).to_csv(folder / "covariates.csv", index=False)
+    >>> dictionary = {
+    ...     "weight": {"kind": "measurement", "unit": "kg", "derived_from": [],
+    ...                "description": "Body weight, measured at the clinic"},
+    ...     "condition_a": {"kind": "event", "unit": None, "derived_from": ["condition_a"],
+    ...                     "description": "First record of condition A"},
+    ...     "clinic_contact": {"kind": "count", "unit": None, "derived_from": [],
+    ...                        "description": "A day with a contact with the clinic"},
+    ... }
+    >>> with open(folder / "covariates.json", "w", encoding="utf-8") as file:
+    ...     json.dump(dictionary, file, indent=2)
+
+    The CSV file holds only text, and the dates came back as dates:
+
+    >>> table, dictionary = read_covariates(folder)
+    >>> table
+      participant_id       date            name  value
+    0        sub-001 2025-01-10          weight   70.5
+    1        sub-001 2025-02-14     condition_a    1.0
+    2        sub-001 2025-03-02          weight   71.0
+    3        sub-002 2025-01-20  clinic_contact    1.0
+    >>> str(table["participant_id"].dtype), str(table["date"].dtype)
+    ('string', 'datetime64[ns]')
+    >>> dictionary["condition_a"]["kind"]
+    'event'
+
+    Read one covariate's rows only:
+
+    >>> read_covariates(folder, names=["weight"])[0]
+      participant_id       date    name  value
+    0        sub-001 2025-01-10  weight   70.5
+    1        sub-001 2025-03-02  weight   71.0
+
+    A dataset folder with no covariates table is told so:
+
+    >>> read_covariates("riseup-demo-study")
+    Traceback (most recent call last):
+    ...
+    FileNotFoundError: no covariates.{parquet,csv,tsv} at riseup-demo-study. …
     """
     path = find_covariates_file(root, filesystem=filesystem)
     location = paths.location(root, filesystem)
@@ -244,15 +375,21 @@ def read_covariates(
             frame = frame.iloc[0:0]
     else:
         # The participants reader's own deserialiser: one definition of how a
-        # supplied table is read in each format, local or remote.
-        frame = participants_table._read_file(path, fmt, filesystem)
+        # supplied table is read in each format, local or remote. A tsv or csv
+        # date is read as text, so that it is read from what is written rather
+        # than from the number pandas would make of `20250218`.
+        frame = participants_table._read_file(path, fmt, filesystem, text_columns=("date",))
         if wanted is not None and "name" in frame.columns:
             frame = frame.loc[frame["name"].isin(wanted).to_numpy(dtype=bool)].reset_index(drop=True)
-    if fmt != "parquet" and "date" in frame.columns:
-        try:
-            frame["date"] = pd.to_datetime(frame["date"]).astype(schema.COVARIATES_DTYPES["date"])
-        except (ValueError, TypeError):
-            pass  # left as read: the gate reports it
+    if "date" in frame.columns and str(frame["date"].dtype) != schema.COVARIATES_DTYPES["date"]:
+        # The label reader's rule, in every format: a date type (`date32`, `timestamp[us]`), or text where every one
+        # is a full calendar date in ISO 8601 with no time zone; anything else is left as it was read, and
+        # `check_covariates` names its rows.
+        dates = participants_table.dates_as_written(frame["date"])
+        if dates is not None:
+            frame["date"] = dates.astype(schema.COVARIATES_DTYPES["date"])
+    if "value" in frame.columns:
+        frame["value"] = participants_table.numbers_as_float64(frame["value"])
     for column, dtype in schema.COVARIATES_DTYPES.items():
         if dtype == schema.ID_DTYPE and column in frame.columns and frame[column].dtype == object:
             frame[column] = frame[column].astype(dtype)
@@ -281,14 +418,14 @@ def _check_dictionary(dictionary: t.Any) -> list[str]:
             issues.append(f"{where}: a name may not end in {MISSING_SUFFIX!r}, which marks a "
                           "measurement's missingness column")
         if not isinstance(entry, Mapping):
-            issues.append(f"{where}: must be a mapping with keys {list(DICTIONARY_KEYS)}")
+            issues.append(f"{where}: must be a mapping with keys {schema.listed(DICTIONARY_KEYS)}")
             continue
         if set(entry) != set(DICTIONARY_KEYS):
-            issues.append(f"{where}: keys must be exactly {list(DICTIONARY_KEYS)}, "
-                          f"got {sorted(entry)}")
+            issues.append(f"{where}: keys must be exactly {schema.listed(DICTIONARY_KEYS)}, "
+                          f"got {schema.listed(sorted(entry))}")
             continue
         if entry["kind"] not in KINDS:
-            issues.append(f"{where}: kind must be one of {list(KINDS)}, got {entry['kind']!r}")
+            issues.append(f"{where}: kind must be one of {schema.listed(KINDS)}, got {entry['kind']!r}")
         if entry["unit"] is not None and not isinstance(entry["unit"], str):
             issues.append(f"{where}: unit must be a string or null")
         derived = entry["derived_from"]
@@ -317,46 +454,193 @@ def _token_values(table: pd.DataFrame) -> list[str]:
     if not token.any():
         return []
     people = int(table.loc[token, "participant_id"].nunique())
-    return [f"{_TABLE}: 'value' holds {sorted(set(text[token].astype(str)))} on {int(token.sum())} row(s) of "
+    return [f"{_TABLE}: 'value' holds {schema.listed(sorted(set(text[token].astype(str))), quote=True)} on "
+            f"{int(token.sum())} row(s) of "
             f"{people} participant(s): {participants_table.MISSING_RULE}. A covariate's value is a finite number, "
             "so a fact with no value has no row: delete those rows"]
 
 
+def _unread_dates(table: pd.DataFrame) -> str | None:
+    """``date`` left as read because a value in it is not a date (:func:`read_covariates`), with its rows, or ``None``.
+
+    A date is read by the participants file's rule (``tables/participants.dates_as_written``): a date type, or text
+    that is a full calendar date in ISO 8601 without a time zone, never a number. The rows are the table's as given,
+    the first being row 1: the file's rows of values when :func:`read_covariates` read every name, but not when it
+    read some (``names=``), and the table does not say which. The advice is true of every format, since
+    :func:`read_covariates` reads dates by one rule in all three.
+    """
+    if pd.api.types.is_datetime64_dtype(table["date"].dtype):
+        return None
+    words = participants_table.unread_dates_named(table["date"], "date")
+    if words is None:
+        return None
+    return (f"{_TABLE}: {words}, counting the table's first row as row 1 (the file's first row of values, when every "
+            "name was read). Write each date in full, as 2025-02-18 or 20250218 with no time of day; a parquet file "
+            "may store it as a date or a timestamp instead. A number is never read as a date, nor a date with a "
+            "time zone")
+
+
 def check_covariates(table: pd.DataFrame, dictionary: Mapping) -> list[str]:
-    """Check a covariates table and its dictionary. **Pure.**
+    """Check a covariates table and its dictionary, and say what is wrong with them.
+
+    A *covariate* is a dated fact about a participant from outside the
+    wearable recording, such as a weight measured on a day; a study supplies
+    its covariates as a table, ``covariates.{tsv,csv,parquet}``, and a
+    dictionary, ``covariates.json``, which
+    ``riseup.preprocessing.read_covariates`` reads. Use this function on what
+    it returns, before an analysis reads the covariates, to learn whether
+    RISE UP can use them and, if not, what to change. A problem is returned
+    as a message that you can print, not raised as an error, and an empty
+    list means that the table and the dictionary pass. An experiment that
+    reads covariates refuses any of these problems in what it reads (the
+    rows of the covariates it uses, and the whole dictionary), and
+    ``python -m riseup.run.check_tables`` reports them.
+
+    The checks:
+
+    - the dictionary maps each covariate's name to an entry with exactly
+      four keys: ``kind``, one of ``"measurement"``, ``"event"`` and
+      ``"count"``; ``unit``, text or ``None``; ``derived_from``, a list of
+      names, which may be empty; and ``description``, text that is not
+      empty. A name may not end in ``__missing``, which RISE UP keeps for a
+      column it adds when it reads a measurement;
+    - the table has the columns ``participant_id``, ``date``, ``name`` and
+      ``value``;
+    - ``value`` holds no text that some other program writes for a missing
+      value, such as ``NA`` or ``None``: in a CSV or TSV file a missing
+      value is an empty cell or ``n/a``, and a fact with no value has no
+      row;
+    - ``date`` holds dates: a value that ``read_covariates`` could not read
+      as a date is named with its row;
+    - each column has its type: ``participant_id`` and ``name`` pandas
+      strings, ``date`` ``datetime64[ns]``, and ``value`` ``float64``;
+    - ``participant_id`` is filled on every row and holds only letters,
+      digits, ``.``, ``_`` and ``-``, ``name`` is filled on every row, and
+      no two rows have the same participant, date and name;
+    - ``date`` is filled on every row, with no time of day;
+    - ``value`` is a finite number on every row;
+    - every name in the table is in the dictionary;
+    - a row of an event or of a count has the value 1.
+
+    When a column is missing, or has the wrong type, the checks after it
+    cannot run, and only the problems found so far are returned: correct the
+    table and call again. So too, while a date cannot be read, the checks
+    that need it (no time of day, and the participant, date and name
+    together) wait until it can.
 
     Parameters
     ----------
     table : pandas.DataFrame
-        As :func:`read_covariates` returns it.
-    dictionary : Mapping
-        ``{name: {"kind", "unit", "derived_from", "description"}}``.
+        The covariates table, as ``read_covariates`` returns it. A table
+        built in Python must carry the types above itself, since this
+        function converts nothing.
+    dictionary : dict
+        The dictionary, as ``read_covariates`` returns it: each covariate's
+        name mapped to its entry.
 
     Returns
     -------
     list of str
-        Every problem found; empty when the pair conforms. Messages give counts
-        and covariate names, never a participant id.
+        Empty when the table and the dictionary pass every check; otherwise
+        one message per problem. A message about rows counts them, and
+        never names a participant. Only one about dates also shows rows:
+        the first five, each with its value, counting the table's first row
+        as row 1, which is the file's first row of values when
+        ``read_covariates`` read every name.
+
+    Raises
+    ------
+    AttributeError
+        If ``table`` is not a pandas DataFrame. The problems of a table and
+        its dictionary are returned in the list, not raised.
+
+    See Also
+    --------
+    - ``riseup.preprocessing.read_covariates``: read the table and the
+      dictionary from a dataset folder.
+    - ``riseup.preprocessing.validate_participants_file``: the same kind of
+      check for the participants file.
+
+    Notes
+    -----
+    The checks are of form, not of meaning: no value is held to a range or
+    a unit. Cleaning the values (dropping a weight that no one could weigh,
+    say) is the study's, and the dictionary's ``description`` is where a
+    study says how it was done.
+
+    Examples
+    --------
+    The demo datasets hold no covariates, so the examples write a small
+    invented table and its dictionary into the folder
+    ``my-check_covariates``. Delete the folder before you run the examples
+    again: ``folder.mkdir()`` refuses a folder that exists.
+
+    >>> import json
+    >>> from pathlib import Path
+    >>> import pandas as pd
+    >>> from riseup.preprocessing import check_covariates, read_covariates
+    >>> folder = Path("my-check_covariates")
+    >>> folder.mkdir()
+    >>> dictionary = {
+    ...     "weight": {"kind": "measurement", "unit": "kg", "derived_from": [],
+    ...                "description": "Body weight, measured at the clinic"},
+    ...     "condition_a": {"kind": "event", "unit": None, "derived_from": ["condition_a"],
+    ...                     "description": "First record of condition A"},
+    ... }
+    >>> with open(folder / "covariates.json", "w", encoding="utf-8") as file:
+    ...     json.dump(dictionary, file, indent=2)
+    >>> rows = pd.DataFrame({
+    ...     "participant_id": ["sub-001", "sub-001", "sub-002"],
+    ...     "date": ["2025-01-10", "2025-02-14", "2025-01-20"],
+    ...     "name": ["weight", "condition_a", "weight"],
+    ...     "value": [70.5, 1.0, 82.0],
+    ... })
+    >>> rows.to_csv(folder / "covariates.csv", index=False)
+
+    The table and its dictionary pass:
+
+    >>> table, dictionary = read_covariates(folder)
+    >>> check_covariates(table, dictionary)
+    []
+
+    A date written with slashes, which could be the 3rd of February or the
+    2nd of March, is not read as a date, and its row is named; and an event
+    is recorded with the value 2, where an event's row has the value 1:
+
+    >>> rows.loc[1, "date"] = "03/02/2025"
+    >>> rows.loc[1, "value"] = 2.0
+    >>> rows.to_csv(folder / "covariates.csv", index=False)
+    >>> for problem in check_covariates(*read_covariates(folder)):
+    ...     print(problem)
+    covariates: 'date' holds a value that is not a calendar date in ISO 8601 without a time zone on 1 row(s): row 2 ('03/02/2025'), counting the table's first row as row 1 …
+    covariates: an event or count row has value 1.0; 1 row(s) of condition_a do not
     """
+    # Pure: it reads no file and changes neither argument.
     issues = _check_dictionary(dictionary)
     missing = [c for c in schema.COVARIATES_COLUMNS if c not in table.columns]
     if missing:
-        return issues + [f"{_TABLE}: missing required column(s) {missing}. Required: "
-                         f"{schema.COVARIATES_COLUMNS}."]
+        return issues + [f"{_TABLE}: missing required column(s) {schema.listed(missing)}. Required: "
+                         f"{schema.listed(schema.COVARIATES_COLUMNS)}."]
     issues += _token_values(table)
+    unread = _unread_dates(table)
+    dtypes = schema.COVARIATES_DTYPES
+    if unread:
+        # Named by its rows rather than by its type; the other columns' types are still checked.
+        issues.append(unread)
+        dtypes = {column: dtype for column, dtype in dtypes.items() if column != "date"}
     try:
-        schema._assert_columns_and_dtypes(
-            table, schema.COVARIATES_COLUMNS, schema.COVARIATES_DTYPES, _TABLE
-        )
+        schema._assert_columns_and_dtypes(table, schema.COVARIATES_COLUMNS, dtypes, _TABLE)
     except schema.SchemaError as exc:
         # Every later check assumes the declared types.
         return issues + [str(exc)]
 
-    for check in (
+    checks = [
         lambda: schema._assert_identifier(table, "participant_id", _TABLE, required=True),
         lambda: schema._assert_populated(table, "name", _TABLE),
-        lambda: schema._assert_unique_key(table, KEY, _TABLE),
-    ):
+    ]
+    if not unread:  # the key holds the date, which is judged once it is read as one
+        checks.append(lambda: schema._assert_unique_key(table, KEY, _TABLE))
+    for check in checks:
         try:
             check()
         except schema.SchemaError as exc:
@@ -365,10 +649,11 @@ def check_covariates(table: pd.DataFrame, dictionary: Mapping) -> list[str]:
     dates = table["date"]
     if dates.isna().any():
         issues.append(f"{_TABLE}: 'date' must be populated, found {int(dates.isna().sum())} null(s)")
-    off_midnight = dates.notna() & (dates != dates.dt.normalize())
-    if off_midnight.any():
-        issues.append(f"{_TABLE}: 'date' must be at midnight (a calendar date), "
-                      f"{int(off_midnight.sum())} row(s) carry a time of day")
+    if not unread:  # a time of day is read only from dates
+        off_midnight = dates.notna() & (dates != dates.dt.normalize())
+        if off_midnight.any():
+            issues.append(f"{_TABLE}: 'date' must be at midnight (a calendar date), "
+                          f"{int(off_midnight.sum())} row(s) carry a time of day")
 
     values = table["value"].to_numpy(dtype="float64", na_value=np.nan)
     not_finite = ~np.isfinite(values)
@@ -382,7 +667,7 @@ def check_covariates(table: pd.DataFrame, dictionary: Mapping) -> list[str]:
         if unknown:
             shown = unknown[:10]
             issues.append(f"{_TABLE}: {len(unknown)} name(s) not in {DICTIONARY_FILENAME}: "
-                          f"{shown}{' ...' if len(unknown) > len(shown) else ''}")
+                          f"{schema.listed(shown)}{' ...' if len(unknown) > len(shown) else ''}")
         one_valued = [n for n, e in dictionary.items()
                       if isinstance(e, Mapping) and e.get("kind") in (_EVENT, _COUNT)]
         rows = table["name"].isin(one_valued).fillna(False).to_numpy(dtype=bool)
@@ -390,7 +675,7 @@ def check_covariates(table: pd.DataFrame, dictionary: Mapping) -> list[str]:
         if not_one.any():
             bad = sorted(table.loc[not_one, "name"].unique())
             issues.append(f"{_TABLE}: an event or count row has value 1.0; "
-                          f"{int(not_one.sum())} row(s) of {bad} do not")
+                          f"{int(not_one.sum())} row(s) of {schema.listed(bad)} do not")
     return issues
 
 
@@ -500,7 +785,7 @@ def set_conflicts(
     families = set(_strings(defined_by, "defined_by"))
     unknown = [n for n in names if n not in dictionary]
     if unknown:
-        raise CovariateSetError(f"not in {DICTIONARY_FILENAME}: {unknown}")
+        raise CovariateSetError(f"not in {DICTIONARY_FILENAME}: {schema.listed(unknown)}")
     out: dict[str, list[str]] = {}
     for name in names:
         shared = sorted(set(dictionary[name]["derived_from"]) & families)
@@ -544,19 +829,19 @@ def check_set(
     problems: list[str] = []
     unknown = [n for n in names if n not in dictionary]
     if unknown:
-        problems.append(f"not in {DICTIONARY_FILENAME}: {unknown}")
+        problems.append(f"not in {DICTIONARY_FILENAME}: {schema.listed(unknown)}")
     stray = [n for n in exempt if n not in names]
     if stray:
-        problems.append(f"exempt names the set does not read: {stray}")
+        problems.append(f"exempt names the set does not read: {schema.listed(stray)}")
     if exempt:
         riders = [n for n in names if n not in exempt]
         if riders:
             problems.append(f"a set declaring an exemption holds only exempt names; "
-                            f"not exempt: {riders}")
+                            f"not exempt: {schema.listed(riders)}")
     known = [n for n in names if n in dictionary]
     for name, families in set_conflicts(dictionary, known, defined_by).items():
         if name not in exempt:
-            problems.append(f"{name!r} is derived from {families}, which decide who is a case or a "
+            problems.append(f"{name!r} is derived from {schema.listed(families)}, which decide who is a case or a "
                             "control here: reading it would carry the label into the prediction")
     if problems:
         raise CovariateSetError("covariate set refused:\n  - " + "\n  - ".join(problems))
@@ -711,7 +996,7 @@ def source_version(table: pd.DataFrame, dictionary: Mapping, names: Sequence[str
     chosen = sorted(set(_strings(names, "names")))
     unknown = [n for n in chosen if n not in dictionary]
     if unknown:
-        raise CovariateSetError(f"not in {DICTIONARY_FILENAME}: {unknown}")
+        raise CovariateSetError(f"not in {DICTIONARY_FILENAME}: {schema.listed(unknown)}")
     rows = table.loc[table["name"].isin(chosen).fillna(False).to_numpy(dtype=bool),
                      ["name", "participant_id", "date", "value"]]
     rows = rows.sort_values(["name", "participant_id", "date"], kind="stable")

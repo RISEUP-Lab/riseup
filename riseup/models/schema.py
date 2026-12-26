@@ -18,6 +18,11 @@ look like data*, here as in preprocessing. So every column is populated on
 every row, and what the number **means** is declared once per run, in the
 manifest, as :data:`OUTPUT_KINDS`.
 
+One rule both sides compare scores by lives here too, since ``analysis`` may
+import nothing else from ``models``: when two scores are one score
+(:data:`SCORE_TIE_TOLERANCE`, :func:`scores_tie`), read by a search's tie and
+the overall choice in ``models`` and by a permutation p-value in ``analysis``.
+
 What is deliberately absent
 ---------------------------
 
@@ -50,6 +55,7 @@ from riseup.preprocessing.outcomes import splits as split_rules
 
 __all__ = [
     "DISCLOSURE_FLOOR",
+    "SCORE_TIE_TOLERANCE",
     "ID_PATTERN",
     "OCCASION_COLUMN",
     "SchemaError",
@@ -93,6 +99,7 @@ __all__ = [
     "embedding_columns",
     "empty_embeddings",
     "metrics_apply_to",
+    "scores_tie",
     "BINARY",
     "MULTICLASS",
     "REGRESSION",
@@ -183,8 +190,12 @@ class UndefinedOnData(SchemaError):
 
 #: The run verbs: ``pretrain``, ``fit`` and ``predict``, ``apply`` (a kept model scoring a root,
 #: ``models.apply``) and ``explain`` (a kept model explained on some people,
-#: ``models.explanations``). A ``run_id`` is prefixed with one of these, so
-#: a directory listing says what each run was without opening a manifest.
+#: ``models.explain.explanations``). A flat run id (:data:`RUN_ID_PATTERN`: a
+#: pre-training, prediction, application or explanation run, an embedding
+#: run being a prediction) is prefixed with its verb, so a directory listing
+#: says what each run was without opening a manifest. A ``fit`` round carries
+#: no verb prefix: it is named by its path in the run tree
+#: (:data:`ROUND_ID_PATTERN`, ``task-…/learner-…/setting-…/round-…``).
 VERBS: tuple[str, ...] = ("pretrain", "fit", "predict", "apply", "explain")
 
 #: A run id: ``<verb>-<16 hex characters>`` (``models.io.runs.RunSpec`` says what is
@@ -233,6 +244,36 @@ OUTPUT_KINDS: dict[str, str] = {
 #: The metric families (``analysis.metrics.registry.Metric.family``): the words
 #: :data:`_METRIC_FAMILIES` draws from, so a metric's family is checked against one list.
 METRIC_FAMILIES: tuple[str, ...] = ("discrimination", "calibration", "regression", "clustering", "novelty")
+
+#: How close two scores must be to be one score (:func:`scores_tie`): a search's tie and the overall choice
+#: (``models.search.choose``), and a permutation draw reaching the real model's score
+#: (``analysis.permutation.permutation_p_value``). The same exact score can be stored as two floats a unit in the
+#: last place apart, by the order its sums were taken in (an AUROC of 21/36 as both 0.5833333333333333 and
+#: 0.5833333333333334), so exact equality misses a tie. 1e-12 is far above that rounding, about 1e-16 of the score,
+#: and far below a difference that means anything (an AUROC over a thousand units of each group moves in steps of
+#: 5e-7, a tied pair counting half). It is absolute for a score near 0 and relative for a large one, since a search may rank by a loss with no bound, as ``math.isclose``
+#: takes both.
+SCORE_TIE_TOLERANCE: float = 1e-12
+
+
+def scores_tie(a: t.Any, b: t.Any) -> t.Any:
+    """Whether two scores are one score: equal, or within :data:`SCORE_TIE_TOLERANCE` of each other, absolutely or
+    relative to the larger (``math.isclose(a, b, rel_tol=..., abs_tol=...)``, elementwise over arrays).
+
+    Examples
+    --------
+    >>> bool(scores_tie(0.5833333333333333, 0.5833333333333334)), bool(scores_tie(0.58, 0.59))
+    (True, False)
+    >>> bool(scores_tie(float("inf"), 1.0)), bool(scores_tie(float("inf"), float("inf")))
+    (False, True)
+    """
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    with np.errstate(invalid="ignore"):
+        close = np.abs(a - b) <= np.maximum(SCORE_TIE_TOLERANCE * np.maximum(np.abs(a), np.abs(b)),
+                                            SCORE_TIE_TOLERANCE)
+    # An infinity ties only itself (inf <= 1e-12 * inf would tie it with anything), as math.isclose has it.
+    return (a == b) | (close & np.isfinite(a) & np.isfinite(b))
+
 
 #: Which metric families each output kind admits. Consulted by
 #: :func:`metrics_apply_to`; ``analysis`` owns the metrics themselves.

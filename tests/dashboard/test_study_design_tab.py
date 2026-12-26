@@ -62,8 +62,7 @@ def test_the_stranger_root_opens_and_says_it_has_no_label_file_and_no_split(tmp_
         "Make a label file from a column", "Use your own file"]
     assert "None yet. Make one below" not in texts
     assert not any(e.label.startswith("See this dataset's label files") for e in app.expander)
-    # No docs site, so no page the reader cannot open is named.
-    assert model_view.OWN_LABEL_FILE_WORDS in texts and "Label files, in full" not in texts
+    assert model_view.OWN_LABEL_FILE_WORDS in texts and "[Label files, in full](" in texts
     assert "Still to choose: the label file (② Which labels do you want to use?);" in _still(app, root)
     assert "Still to choose: the label file." in [c.value for c in app.caption]  # at the foot of the step
     assert [step["open"] for step in j.design_steps(app, root)] == [True, True, False, False, False, False, False]
@@ -214,7 +213,7 @@ def test_the_windows_pane_explains_itself_and_with_no_feature_set_asks_for_the_f
     assert view.SEGMENTATION_INTRO in texts
     # with no feature set, no answer is offered, so what a feature set is goes unsaid
     assert view.FEATURE_SET_EXPLAINED not in texts
-    assert "More: Segmentation and windowing" not in texts  # no docs site: no page named
+    assert f"More: [{view.SEGMENTATION_LINK}](" in texts
     assert view.NO_FEATURE_SET_WORDS in texts and not j.has_key(app.radio, d("unit_source"))
     labels = {e.key: e.label for e in [*app.selectbox, *app.number_input]}
     assert [labels[d(f"unit.{k}")] for k in view.UNIT_KEYS] == [
@@ -267,6 +266,43 @@ def test_a_feature_sets_windows_or_the_same_windows_by_hand_name_the_set(visits)
     assert f"The feature set `{kr.STORE}` has these windows: models can read it." in j.texts(app)
     j.by_key(app.number_input, d("unit.max_gap_days")).set_value(0).run()
     assert view.NO_SET_MATCHES_WORDS in j.texts(j.ok(app))
+
+
+def test_a_feature_set_from_an_earlier_build_is_listed_marked_and_refused_once_chosen(tmp_path):
+    """Marked, not hidden: a set a model refuses (``compose.refused_feature_sets``) is listed with why; chosen, it
+    stays chosen, says why and what to do, and gives no windows; by hand, the same windows name it with why."""
+    import json
+    import pathlib
+
+    from riseup.experiments import compose
+    from riseup.preprocessing.io import canonical
+    from riseup.preprocessing.io import features as features_io
+    from riseup.run import labels as labels_runner
+    from riseup.viz.views import model as model_view
+    from riseup.viz.views import study_design as view
+    from tests.models import _kept_root as kr
+
+    root = j.e4_shaped_root(tmp_path / "visits")
+    assert labels_runner.main(model_view.labels_argv(root, labelling="bands", column="punkte", mode="session",
+                                                     bands="lo=:15,hi=15:")) == 0
+    path = pathlib.Path(features_io.config_path(root, kr.STORE))
+    config = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**config, "canonical_build_id": "older"}), encoding="utf-8", newline="\n")
+    canonical.finish_build(root, canonical.start_build(root, command="test", overwrite=True))
+    d = lambda name: j.design_key(name, root)  # noqa: E731
+    app = j.design_up_to(j.run(root, "Study design"), root, 3, labelling="bands", categories=("hi", "lo"),
+                         positive="hi")
+    j.use_feature_set(app, root, kr.STORE)
+    picker = j.by_key(app.selectbox, d("unit_set"))
+    assert list(picker.options) == [f"{kr.STORE}: Steps · 7-day windows, starting 7 days apart · at 1-hour resolution "
+                                    "(can't be used: it was computed from an earlier build of the tables)"]
+    assert picker.value == kr.STORE
+    assert view.refused_set_words(compose.REFUSED_EARLIER_BUILD) in [w.value for w in app.warning]
+    assert view.FEATURE_SET_READ_WORDS not in j.texts(app)
+    assert "the windows (③ Segmentation and windowing)" in _still(app, root)
+
+    j.set_windows_by_hand(app, root, epoch_length_s=3600, length=7, step_size=7, max_gap_days=1)
+    assert view.feature_set_match_words([], {kr.STORE: compose.REFUSED_EARLIER_BUILD}) in j.texts(j.ok(app))
 
 
 def test_results_per_session_are_offered_only_where_each_label_describes_a_session(tmp_path):
@@ -677,7 +713,7 @@ def test_per_person_the_refusal_comes_at_once_in_the_level_pane_with_its_ways_ou
     ways = view.ways_out(mode="session", clustering=False)
     texts = j.texts(app)
     assert ways["merge"] in texts and ways["curated"] in texts
-    assert "How a label file is made and supplied" not in texts  # no docs site: no page named
+    assert f"[{view.CURATED_LABELS_LINK}](" in texts
     assert j.by_key(app.button, f"riseup.design.do.per_session.{visits}").label == ways["per_session"]
     # ④'s refusal stands, so ④ is still to choose: the steps after it stay closed, nothing is composed, and the
     # study is never called designed.
@@ -827,7 +863,8 @@ def test_no_tab_of_the_journey_says_outcome_state_target_or_class(tmp_path):
         *(s.value for s in app.subheader)])
     flat = "\n".join(str(x) for part in shown for x in (part if isinstance(part, list) else [part]))
     flat = re.sub(r"<[^>]*>", "", re.sub(r"<style>.*?</style>", "", flat, flags=re.S))  # the page's own markup
-    flat = flat.replace("symptom state", "").replace("a clinical state", "")
+    flat = re.sub(r"\]\([^)]*\)", "]", flat)  # a link's words are read; its address is not
+    flat = flat.replace("symptom state", "")
     found = [flat[max(0, m.start() - 60):m.end() + 20]
              for m in re.finditer(r"\b(outcomes?|targets?|class|classes|states?)\b", flat, flags=re.I)]
     assert not found, found
@@ -1150,9 +1187,13 @@ def test_the_groups_spread_over_the_split_with_a_warning_where_one_misses_a_fold
     folds = next(f.value for f in j.ok(app).dataframe if list(f.value.columns) == ["Fold 0", "Fold 1", "Fold 2"])
     zero = [(g, c) for g in folds.index for c in folds.columns if folds.at[g, c] == 0]
     assert len([w for w in app.warning if " has nobody in fold " in w.value]) == len(zero)
-    # a group with some people but fewer than split_use.FEW_PEOPLE in a fold: one warning per group
+    # a group with some people but fewer than split_use.FEW_PEOPLE in a fold: one warning per group, saying only the
+    # count and pointing to step ① of the Models tab, advising nothing (10 is a rule of thumb, not a threshold)
     few = {g for g in folds.index for c in folds.columns if 0 < folds.at[g, c] < split_use.FEW_PEOPLE}
-    assert len([w for w in app.warning if " has fewer than 10 people in " in w.value]) == len(few)
+    few_warned = [w.value for w in app.warning if " has fewer than 10 people in " in w.value]
+    assert few and len(few_warned) == len(few)
+    assert all("Step ① of the Models tab" in w and "cross-validation" not in w and "fewer folds" not in w
+               for w in few_warned)
     j.by_key(app.multiselect, d("spread_columns")).set_value(["zustand"]).run()
     by_column = next(f.value for f in j.ok(app).dataframe if f.value.index.name == "zustand")
     assert list(by_column.index) == ["a", "b"] and int(by_column.to_numpy().sum()) == 12

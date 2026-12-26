@@ -33,10 +33,13 @@ import typing as t
 
 import pandas as pd
 
+from riseup.preprocessing import provenance
 from riseup.preprocessing import rawsignal
 from riseup.preprocessing import schema
+from riseup.preprocessing.datasets import compliance
 from riseup.preprocessing.datasets import layout
 from riseup.preprocessing.io import canonical
+from riseup.preprocessing.io import features as features_io
 from riseup.preprocessing.io import paths
 from riseup.preprocessing.io import run_marker
 from riseup.preprocessing.io import tree
@@ -46,6 +49,7 @@ from riseup.preprocessing.sensors.bvp import epoching as bvp_epoching
 from riseup.preprocessing.sensors.eda import epoching as eda_epoching
 from riseup.preprocessing.tables import covariates as covariates_table
 from riseup.preprocessing.tables import participants as participants_table
+from riseup.viz import extracts
 from riseup.viz import figures
 from riseup.viz.views import cohort
 from riseup.viz.words import plural
@@ -83,13 +87,16 @@ KNOWN_ROOT_ENTRIES: frozenset[str] = frozenset(
         paths.ANALYSIS_DIRNAME,
         paths.SPECS_DIRNAME,
         figures.FIGURES_DIRNAME,
+        extracts.EXTRACTS_DIRNAME,
         run_marker.MARKER,
+        run_marker.READING,
     }
 )
 
 #: The keys ``dataset_description.json`` is expected to carry.
 #:
-#: Absent keys are reported, not refused: ``DeploymentRegime`` is
+#: Absent keys are reported, not refused here; those RISE UP needs
+#: (:data:`NEEDED_KEYS`) are reported apart. ``DeploymentRegime`` is
 #: *deliberately* optional, because a regime has to be earned by observing the
 #: files rather than read off a datasheet.
 DESCRIPTION_KEYS: tuple[str, ...] = (
@@ -155,14 +162,15 @@ REMEDIES: dict[str, str] = {
         "recordings in `sourcedata/`."
     ),
     CAUSE_REBUILD: (
-        "Let the rebuild of the canonical tables finish, or start it again from "
-        "the **Preprocess** tab. Until then a read returns the previous version."
+        "Finish the build of the canonical tables on the **Preprocess** tab, or let it finish if it is "
+        "running. Until then a read may miss participants or return the previous version."
     ),
     # Every table reads as finished here (a part-written one is CAUSE_REBUILD's), so running the same build
     # again without replacing them stops at once, saying they are already there: a rebuild is what works.
+    # Viewing alone waits on it: features are computed all the same (UNFINISHED_BUILD_CAVEAT).
     CAUSE_BUILD_STOPPED: (
         "Rebuild the canonical tables on the **Preprocess** tab. Their last build did not finish, so the "
-        "tables here, though each reads as finished, may be from an earlier build."
+        "recordings you would view, though each table reads as finished, may be from an earlier build."
     ),
     CAUSE_BUILD_RUNNING: (
         "Wait for the run writing this dataset to end: the **Preprocess** tab follows it. Until then the "
@@ -229,6 +237,14 @@ CAVEATS: dict[str, str] = {
         "mean and its variability."
     ),
 }
+
+#: Said beside computing features where the last build of the canonical tables left a whole epochs table and never
+#: recorded itself as finished: here and above the Features pane's button. The sweep reads the table and records the
+#: unfinished build (``features.UNFINISHED_BUILD_KEY``), so the set is known to be out of date after a rebuild.
+UNFINISHED_BUILD_CAVEAT: str = (
+    "The last build of the canonical tables did not finish. If the tables are rebuilt, features computed now have "
+    "to be computed again."
+)
 
 #: File extensions RISE UP can actually read, and what reads them.
 #:
@@ -298,10 +314,16 @@ DESCRIPTION_KEY_WORDS: dict[str, str] = {
 #: says which RISE UP wrote the description; a hand-written one has none.
 NOT_SAID_WHEN_MISSING: tuple[str, ...] = ("RISEUPVersion",)
 
-#: The keys without which RISE UP cannot write tables into the folder:
-#: ``canonical.dataset_tabular_format`` refuses a description that does not
-#: declare one, rather than guessing how the tables are stored.
-NEEDED_TO_WRITE: tuple[str, ...] = ("TabularFileFormat",)
+#: The keys RISE UP needs, listed apart from the rest when missing: the ones
+#: every adapter's folder check requires
+#: (``datasets.compliance.REQUIRED_DESCRIPTION_FIELDS``). Without
+#: ``TabularFileFormat`` no table is written, since
+#: ``canonical.dataset_tabular_format`` refuses to guess how they are stored.
+#: Without ``Acronym`` a build cannot name the study on its rows (unless the
+#: command is given their source), and no experiment runs on the folder
+#: (``models.io.runs.require_cohort``), so it is needed on every folder, one of
+#: tables a user brings included.
+NEEDED_KEYS: tuple[str, ...] = compliance.REQUIRED_DESCRIPTION_FIELDS
 
 #: What each canonical table holds, in a phrase (``canonical.CANONICAL_TABLES``).
 #: Checked against the tables' columns (``schema.EPOCH_COLUMNS``,
@@ -370,7 +392,8 @@ class Capability:
     them, so a reader is given one job rather than five refusals. ``detail`` is
     the one specific the cause's remedy cannot say (which tables are mid-rebuild,
     which file types were found), shown beside it; it is ``None`` where the
-    remedy already says everything.
+    remedy already says everything. ``caveat`` is a condition of this root's on
+    an available one, said after :data:`CAVEATS`' own.
     """
 
     name: str
@@ -378,6 +401,7 @@ class Capability:
     reason: str | None = None
     cause: str | None = None
     detail: str | None = None
+    caveat: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -447,6 +471,9 @@ class RootReport:
     #: Whether the store's last recorded build finished (``canonical.last_build``): the table
     #: states cannot say, since a build that stopped can leave an earlier build's tables complete.
     last_build: canonical.LastBuild
+    #: Whether computing features from the finest epochs table has to wait for that build
+    #: (``canonical.epochs_await_build``, the sweep's own rule).
+    epochs_await_build: bool
 
     # -- the label files under labels/
     label_files: tuple[str, ...]
@@ -459,8 +486,10 @@ class RootReport:
 
     @property
     def missing_description_keys(self) -> tuple[str, ...]:
-        """Expected keys the description does not carry, in declared order."""
-        return tuple(k for k in DESCRIPTION_KEYS if k not in self.description_keys)
+        """Expected keys the description does not carry, in declared order. A blank ``Acronym`` counts as none
+        (:attr:`acronym`), as the folder check and every build read it."""
+        return tuple(k for k in DESCRIPTION_KEYS
+                     if k not in self.description_keys or (k == compliance.ACRONYM_FIELD and not self.acronym))
 
     def state_of(self, table: str, epoch_length_s: int | None = None) -> str:
         """The recorded state of one table, or ``absent`` if it was not seen."""
@@ -521,7 +550,8 @@ def _describe_description(
             problems.append(str(exc))
             continue
         if field == "acronym":
-            acronym = value
+            # A blank short name is none (provenance.compose_source): it names no study on a row.
+            acronym = value if provenance.compose_source(value, None) is not None else None
         elif field == "tabular_format":
             fmt = value
         else:
@@ -617,6 +647,7 @@ def _describe_store(root: paths.StorePath, filesystem) -> dict[str, t.Any]:
         "store_bytes": None,
         "store_problems": (),
         "last_build": canonical.LastBuild(canonical.BUILD_UNRECORDED),
+        "epochs_await_build": False,
     }
     problems: list[str] = []
 
@@ -633,6 +664,11 @@ def _describe_store(root: paths.StorePath, filesystem) -> dict[str, t.Any]:
     problems.extend(found)
     out["epoch_lengths"] = lengths
     out["table_states"] = states
+    try:
+        out["epochs_await_build"] = canonical.epochs_await_build(
+            root, out["last_build"], epoch_length_s=lengths[0] if lengths else None, filesystem=filesystem)
+    except (ValueError, OSError) as exc:
+        problems.append(f"the epochs table's state could not be read: {exc}")
 
     if lengths:
         try:
@@ -811,16 +847,13 @@ def _unrecognised_entries(root: paths.StorePath, filesystem) -> tuple[str, ...]:
 def feature_configs(root: paths.StorePath, filesystem) -> tuple[str, ...]:
     """The window configurations ``features/`` holds, by directory name.
 
-    The configuration is *in the path*, so this needs no file read.
+    The configuration is *in the path*, so this needs no file read: the package's one listing
+    (``io.features.list_feature_sets``), empty where there is no folder to list.
     """
-    features = canonical.features_dir(root)
-    if not paths.is_dir(features, filesystem):
-        return ()
     try:
-        listed = paths.list_dir(features, filesystem)
-    except (ValueError, FileNotFoundError, OSError):
+        return tuple(features_io.list_feature_sets(root, filesystem=filesystem))
+    except (ValueError, OSError):
         return ()
-    return tuple(sorted(name for name, is_file in listed if not is_file))
 
 
 # --- the entry point --------------------------------------------------------
@@ -863,6 +896,7 @@ def _nothing_to_report(root: str, kind: str) -> RootReport:
         store_bytes=None,
         store_problems=(),
         last_build=canonical.LastBuild(canonical.BUILD_UNRECORDED),
+        epochs_await_build=False,
         label_files=(),
         label_files_problems=(),
         feature_configs=(),
@@ -969,6 +1003,7 @@ def describe_root(
         store_bytes=store["store_bytes"],
         store_problems=store["store_problems"],
         last_build=store["last_build"],
+        epochs_await_build=store["epochs_await_build"],
         label_files=label_files,
         label_files_problems=label_files_problems,
         feature_configs=feature_configs(located, filesystem),
@@ -1032,11 +1067,14 @@ def capabilities(report: RootReport) -> tuple[Capability, ...]:
     running = report.last_build.state == canonical.BUILD_RUNNING
     stopped = report.last_build.state == canonical.BUILD_STOPPED
     started = f"The last build was started {_started_words(report.last_build)}."
+    # No epochs table: the job is adding the tables, or finishing the build that stopped before writing them.
+    missing = CAUSE_REBUILD if report.epochs_await_build else CAUSE_CANONICAL
 
     # Viewing reads every table a recording is drawn from, so one table caught
     # mid-rebuild refuses it; the features read only the epochs table. A table
     # that reads as finished in a store whose last build did not finish may be an
-    # earlier build's (canonical.last_build), so it is refused like a stale one.
+    # earlier build's (canonical.last_build), so viewing is refused like over a
+    # stale one; features are computed from it, their build unknown.
     if running:
         out.append(Capability(
             CAN_VIEW, False,
@@ -1071,11 +1109,11 @@ def capabilities(report: RootReport) -> tuple[Capability, ...]:
             CAN_VIEW, False,
             "this dataset has no epochs table, the bin-by-bin record every view of a "
             "recording is drawn from",
-            CAUSE_CANONICAL, "The epochs table, the record itself, is missing.",
+            missing, "The epochs table, the record itself, is missing.",
         ))
     else:
         out.append(Capability(
-            CAN_VIEW, False, "this dataset has no canonical tables yet", CAUSE_CANONICAL,
+            CAN_VIEW, False, "this dataset has no canonical tables yet", missing,
         ))
 
     if running:
@@ -1084,16 +1122,14 @@ def capabilities(report: RootReport) -> tuple[Capability, ...]:
             "a run is writing this dataset, and the last build of the canonical tables has not finished",
             CAUSE_BUILD_RUNNING, started,
         ))
-    elif epochs == canonical.STATE_COMPLETE and stopped:
-        # With another table part-written, the job is the one viewing waits on: finishing the build.
+    elif report.epochs_await_build:
         out.append(Capability(
             CAN_FEATURES, False,
-            "the last build of the canonical tables did not finish, so the epochs table may be from an "
-            "earlier build",
-            CAUSE_REBUILD if stale or partial else CAUSE_BUILD_STOPPED, started,
+            "the last build of the canonical tables did not finish, and left the epochs table unfinished",
+            CAUSE_REBUILD, started,
         ))
     elif epochs == canonical.STATE_COMPLETE:
-        out.append(Capability(CAN_FEATURES, True))
+        out.append(Capability(CAN_FEATURES, True, caveat=UNFINISHED_BUILD_CAVEAT if stopped else None))
     elif epochs == canonical.STATE_ABSENT:
         out.append(Capability(
             CAN_FEATURES, False,
@@ -1240,9 +1276,9 @@ def description_words(report: RootReport) -> tuple[str, ...]:
 def missing_description_words(report: RootReport) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The keys the description leaves out, in words: those RISE UP needs, then the rest."""
     missing = report.missing_description_keys
-    needed = tuple(DESCRIPTION_KEY_WORDS.get(k, k) for k in missing if k in NEEDED_TO_WRITE)
+    needed = tuple(DESCRIPTION_KEY_WORDS.get(k, k) for k in missing if k in NEEDED_KEYS)
     optional = tuple(DESCRIPTION_KEY_WORDS.get(k, k) for k in missing
-                     if k not in NEEDED_TO_WRITE and k not in NOT_SAID_WHEN_MISSING)
+                     if k not in NEEDED_KEYS and k not in NOT_SAID_WHEN_MISSING)
     return needed, optional
 
 
@@ -1251,21 +1287,24 @@ def available_words(capability: Capability, report: RootReport) -> str:
 
     :data:`CAN_BUILD` reads as :data:`CAN_REBUILD_WORDS` where the canonical
     tables are already finished (:func:`all_tables_finished`), and a capability
-    with a note in :data:`CAVEATS` ends with :data:`CAVEAT_MARK`, which starts
-    the note (:func:`caveat_words`).
+    with a note (:func:`caveat_words`) ends with :data:`CAVEAT_MARK`, which starts
+    the note.
     """
     name = capability.name
     if name == CAN_BUILD and all_tables_finished(report):
         name = CAN_REBUILD_WORDS
-    if capability.name in CAVEATS:
+    if caveat_words(capability):
         name += CAVEAT_MARK
     where = WHERE.get(capability.name)
     return f"{name} · *{where}*" if where else name
 
 
 def caveat_words(capability: Capability) -> str | None:
-    """The note under "You can:" for ``capability``, led by :data:`CAVEAT_MARK`; ``None`` without one. **Pure.**"""
-    note = CAVEATS.get(capability.name)
+    """The note under "You can:" for ``capability``, led by :data:`CAVEAT_MARK`; ``None`` without one. **Pure.**
+
+    :data:`CAVEATS`' own, then this root's (:attr:`Capability.caveat`).
+    """
+    note = " ".join(n for n in (CAVEATS.get(capability.name), capability.caveat) if n)
     return f"{CAVEAT_MARK} {note}" if note else None
 
 
@@ -1295,11 +1334,15 @@ def shown_state(state: str, last: canonical.LastBuild) -> str:
     return state
 
 
-def _started_words(last: canonical.LastBuild) -> str:
-    """``2026-11-18 17:04 UTC``, when the last build started; ``at a time not recorded`` where the record does
-    not say."""
-    when = last.started_utc
+def recorded_time_words(when: t.Any) -> str:
+    """``2026-11-18 17:04 UTC``, a time a record holds (ISO 8601, UTC) as the pages write it; ``at a time not
+    recorded`` where it holds none. **Pure.**"""
     return f"{str(when)[:16].replace('T', ' ')} UTC" if when else "at a time not recorded"
+
+
+def _started_words(last: canonical.LastBuild) -> str:
+    """When the last build started (:func:`recorded_time_words`)."""
+    return recorded_time_words(last.started_utc)
 
 
 #: How many ids a sentence names before saying how many more there are.

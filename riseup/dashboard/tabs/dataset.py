@@ -462,7 +462,7 @@ def _render_demo(opened: str | None, *, opened_holds_nothing: bool) -> None:
     argv = demo_view.demo_argv(folder, kind)
     pane.command_box(pp.command_text(demo_view.RUNNER, argv))
     if st.button(demo_view.button_label(kind), type="primary", key=f"{_DEMO_KEY}.go"):
-        refused = pane.invalid(pane.parser(demo_view.RUNNER), argv)
+        refused = pane.invalid(demo_view.RUNNER, argv)
         if refused:
             st.error(f"Not started: {refused}")
         elif pane.is_live(folder):
@@ -544,9 +544,9 @@ def _render_description(report, dataset_view) -> None:
     st.subheader("Dataset description")
     if not report.description_present:
         st.markdown(
-            "No `dataset_description.json` here: a small file naming the dataset "
-            "and saying how its tables are saved. RISE UP needs it before it can "
-            "write canonical tables into this folder."
+            "No `dataset_description.json` here: a small file giving the dataset "
+            "a short name and saying how its tables are saved. RISE UP needs it "
+            "before it can build canonical tables or run experiments in this folder."
         )
     else:
         facts = dataset_view.description_words(report)
@@ -557,8 +557,8 @@ def _render_description(report, dataset_view) -> None:
         # sentence saying the file is not there says the same thing twice.
         if needed:
             st.warning(
-                "Missing, and needed before RISE UP can write tables here: "
-                + ", ".join(needed) + "."
+                "Missing, and needed before RISE UP can build tables or run experiments "
+                "here: " + ", ".join(needed) + "."
             )
         if optional:
             st.caption("Not given: " + ", ".join(optional) + ".")
