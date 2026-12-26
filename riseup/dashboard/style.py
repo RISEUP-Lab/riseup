@@ -387,7 +387,13 @@ def version() -> str:
 
 def imprint() -> str:
     """The right-hand footer line."""
-    return f"© {COPYRIGHT_YEAR} {COPYRIGHT_HOLDER} · RISE UP v{version()} · {LICENCE}"
+    return " · ".join(_imprint_parts())
+
+
+def _imprint_parts() -> tuple[str, str, str]:
+    """The holder, the version and the licence. The footer keeps each on one line, so a narrow window breaks the line
+    between two of them and never inside one ("CC BY" above "4.0")."""
+    return f"© {COPYRIGHT_YEAR} {COPYRIGHT_HOLDER}", f"RISE UP v{version()}", LICENCE
 
 
 def theme_options() -> dict[str, str]:
@@ -713,11 +719,12 @@ def footer() -> None:
     its element has no height, but Streamlit puts a gap before each element,
     which at the top of the page would push the wordmark down.
     """
+    note = " · ".join(f"<span>{part}</span>" for part in _imprint_parts())
     st.markdown(
         f"""
         <div class="riseup-footer">
           <div class="riseup-footer__funders">{acknowledgement(links=True)}</div>
-          <div class="riseup-footer__note">{imprint()}</div>
+          <div class="riseup-footer__note">{note}</div>
         </div>
         """,
         unsafe_allow_html=True,

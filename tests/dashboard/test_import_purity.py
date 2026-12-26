@@ -20,14 +20,13 @@ from __future__ import annotations
 
 import ast
 import pathlib
-import subprocess
-import sys
 
 import pytest
 
 import riseup as _riseup_package
 import riseup.dashboard as _dashboard_package
 import riseup.viz as _viz_package
+from tests.dashboard import _light_install
 
 RISEUP_ROOT = pathlib.Path(_riseup_package.__file__).parent
 VIZ_ROOT = pathlib.Path(_viz_package.__file__).parent
@@ -245,33 +244,9 @@ def test_the_console_entry_point_imports_streamlit_lazily():
     )
 
 
-#: The packages of the ``models`` extra that ``riseup[dashboard]`` alone does not install, by the name each is
-#: imported under (scikit-learn, h5py and Pillow come with it, through scikit-digital-health and Streamlit).
-ONLY_IN_THE_MODELS_EXTRA = ("einops", "pydantic", "ruamel", "safetensors", "schedulefree", "skops", "tensorboard",
-                            "torch", "torchaudio", "torchinfo", "torchvision", "wandb")
-
-_PAGE_WITHOUT_THE_MODELS_EXTRA = """
-import sys
-class Without:  # a finder that does not find the packages named, as where they are not installed
-    def __init__(self, finder):
-        self.finder = finder
-    def find_spec(self, name, path=None, target=None):
-        return None if name.partition(".")[0] in sys.argv[2:] else self.finder.find_spec(name, path, target)
-    def __getattr__(self, name):
-        return getattr(self.finder, name)
-sys.meta_path[:] = [Without(finder) for finder in sys.meta_path]
-from streamlit.testing.v1 import AppTest
-page = AppTest.from_file(sys.argv[1], default_timeout=300).run()
-assert not page.exception, [e.message for e in page.exception]
-print(*[tab.label for tab in page.tabs], sep="\\n")
-"""
-
-
 def test_the_dashboard_starts_without_the_models_extra():
     """``riseup[dashboard]`` alone starts the dashboard, every tab in place: processing recordings and reading tables
-    need no modelling library, and Study design says what to install when a study is designed. The page is drawn in a
-    process of its own, because in this one the modelling library is already imported."""
-    drawn = subprocess.run([sys.executable, "-c", _PAGE_WITHOUT_THE_MODELS_EXTRA, str(DASHBOARD_ROOT / "app.py"),
-                            *ONLY_IN_THE_MODELS_EXTRA], capture_output=True, text=True, encoding="utf-8", check=False)
-    assert drawn.returncode == 0, drawn.stderr[-3000:]
-    assert {"Dataset", "Preprocess", "Explore", "Study design", "Models", "Results"} <= set(drawn.stdout.splitlines())
+    need no modelling library, and Study design says what to install when a study is designed."""
+    page = _light_install.draw()
+    assert not page.errors
+    assert {"Dataset", "Preprocess", "Explore", "Study design", "Models", "Results"} <= set(page.tabs)

@@ -4,10 +4,23 @@ Every release of RISE UP and what it changed. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/); the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0a5] - 2026-12-27
+
+This is 0.1.0a3 with the faults below and under 0.1.0a4 put right. Neither was published on PyPI, so
+everything listed under both is new to somebody who used 0.1.0a2.
+
+### Fixed
+
+- **Results opens without the `models` extra.** Installed as `riseup[dashboard]`, on a dataset
+  holding a recorded experiment, the Results tab showed `No module named 'pydantic'`, in 0.1.0a2 too.
+  It now shows every model tried and what the experiment found, and the parts that read the models
+  back in detail say how to install `models`. So does any other part of the dashboard that needs it.
+- **The footer keeps "CC BY 4.0" on one line.** The copyright, the version and the licence fit beside
+  the acknowledgement on a full-width page, and in a narrower window the line breaks between them.
+
 ## [0.1.0a4] - 2026-12-26
 
-This is 0.1.0a3 with one fault put right. 0.1.0a3 was never published on PyPI, so everything listed
-under it is new to somebody who used 0.1.0a2.
+Not published on PyPI: 0.1.0a5 holds everything below.
 
 ### Fixed
 
@@ -18,7 +31,7 @@ under it is new to somebody who used 0.1.0a2.
 
 ## [0.1.0a3] - 2026-12-26
 
-Not published on PyPI: 0.1.0a4 holds everything below.
+Not published on PyPI: 0.1.0a5 holds everything below.
 
 In short, for somebody who used 0.1.0a2:
 
@@ -1253,6 +1266,7 @@ processing again with the next.
   quality-check record. Until a later release guards against it, leave such a recording out of the
   participants file.
 
+[0.1.0a5]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a5
 [0.1.0a4]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a4
 [0.1.0a3]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a3
 [0.1.0a2]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a2

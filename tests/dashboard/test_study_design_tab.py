@@ -1846,6 +1846,22 @@ def test_without_the_models_extra_opening_a_saved_experiment_says_what_to_instal
     assert j.by_key(app.radio, j.analysis_key("clustering", root)).value is None  # nothing opened
 
 
+def test_without_the_models_extra_starting_from_a_recorded_experiment_says_what_to_install(monkeypatch):
+    """The Models tab's *Start a new experiment from this one*: its callback runs before the page is drawn, so what it
+    meets is said by it."""
+    from riseup.dashboard import cache
+    from riseup.dashboard.tabs import study_design
+    from riseup.experiments import readers
+    from riseup.viz.views import machine as machine_view
+
+    def missing(record):
+        raise ModuleNotFoundError("No module named 'pydantic'", name="pydantic")
+
+    monkeypatch.setattr(cache, "experiment_record", lambda *args: {})
+    monkeypatch.setattr(readers, "spec_of_record", missing)
+    assert study_design.open_recorded("root", "ex-0", None) == (False, machine_view.MODELS_EXTRA_WORDS)
+
+
 def test_a_missing_module_the_models_extra_would_not_bring_still_raises(tmp_path, monkeypatch):
     from riseup.experiments import compose
 

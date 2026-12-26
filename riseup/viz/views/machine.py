@@ -31,12 +31,18 @@ MODELS_EXTRA_MODULES: frozenset[str] = frozenset({
     "PIL", "einops", "h5py", "pydantic", "ruamel", "safetensors", "schedulefree", "skops", "sklearn", "tensorboard",
     "torch", "torchaudio", "torchinfo", "torchvision", "wandb"})
 
-#: What Study design says where the modelling library cannot be imported for want of the ``models`` extra
-#: (:func:`models_extra_words`). ``uv tool install`` of an installed tool with another extra adds it.
-MODELS_EXTRA_WORDS: str = (f"Designing and training a study needs the `models` extra, which is not installed here: "
+#: What Study design needs the ``models`` extra for: the subject of its sentence (:func:`models_extra_words`).
+DESIGNING: str = "Designing and training a study"
+
+#: What a part of a page says after its own subject where the modelling library cannot be imported for want of the
+#: ``models`` extra (:func:`models_extra_words`). ``uv tool install`` of an installed tool with another extra adds it.
+NEEDS_MODELS_WORDS: str = (f"needs the `models` extra, which is not installed here: "
                            f"install `{MODELS_INSTALL}` the way you installed RISE UP "
                            f"(`uv tool install \"{MODELS_INSTALL}\"` or `pip install \"{MODELS_INSTALL}\"`), then "
                            "restart the app.")
+
+#: What Study design says there.
+MODELS_EXTRA_WORDS: str = f"{DESIGNING} {NEEDS_MODELS_WORDS}"
 
 _SHARE_WORDS: str = " (the share of the computer this app may use)"
 
@@ -118,24 +124,26 @@ def _engine_words(machine: Machine) -> str:
     return f"Deep-learning models would run on its GPU ({gpu})."
 
 
-def models_extra_words(error: ModuleNotFoundError) -> str | None:
+def models_extra_words(error: ModuleNotFoundError, what: str = DESIGNING) -> str | None:
     """What to install where an import failed for want of a package of the ``models`` extra; ``None`` otherwise.
 
-    :data:`MODELS_EXTRA_WORDS` where the module that could not be found (``error.name``, its top-level package) is
-    one of :data:`MODELS_EXTRA_MODULES`; ``None`` for any other module, which the page lets raise as it is, since
-    installing the extra would not bring it.
+    ``what`` and :data:`NEEDS_MODELS_WORDS` where the module that could not be found (``error.name``, its top-level
+    package) is one of :data:`MODELS_EXTRA_MODULES`; ``None`` for any other module, which the page lets raise as it
+    is, since installing the extra would not bring it.
 
     Parameters
     ----------
     error : ModuleNotFoundError
         As Python raises it: ``error.name`` is ``"pydantic"`` for ``No module named 'pydantic'``.
+    what : str
+        What needs the extra, the sentence's subject.
 
     Returns
     -------
     str or None
     """
     package = (error.name or "").partition(".")[0]
-    return MODELS_EXTRA_WORDS if package in MODELS_EXTRA_MODULES else None
+    return f"{what} {NEEDS_MODELS_WORDS}" if package in MODELS_EXTRA_MODULES else None
 
 
 def machine_line(machine: Machine) -> str:
@@ -181,6 +189,6 @@ def progress_words(machine: Machine) -> str:
     return words + f" Here it trains on the GPU ({gpu})."
 
 
-__all__ = ["COMMAND_LABEL", "MODELS_EXTRA_MODULES", "MODELS_EXTRA_WORDS", "MODELS_INSTALL", "Machine", "NOTHING_YET",
-           "NO_OUTCOME_CAUSES", "NO_PYTORCH", "OUT_OF_MEMORY", "PROGRESS_LABEL", "PYTORCH_EXTRA", "RUN_DETAILS_LABEL",
-           "machine_line", "models_extra_words", "progress_words"]
+__all__ = ["COMMAND_LABEL", "DESIGNING", "MODELS_EXTRA_MODULES", "MODELS_EXTRA_WORDS", "MODELS_INSTALL", "Machine",
+           "NEEDS_MODELS_WORDS", "NOTHING_YET", "NO_OUTCOME_CAUSES", "NO_PYTORCH", "OUT_OF_MEMORY", "PROGRESS_LABEL",
+           "PYTORCH_EXTRA", "RUN_DETAILS_LABEL", "machine_line", "models_extra_words", "progress_words"]

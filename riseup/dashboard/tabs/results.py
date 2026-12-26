@@ -56,6 +56,7 @@ from riseup.analysis import curves
 from riseup.analysis import experiment as analysis_experiment
 from riseup.analysis.io import results as results_io
 from riseup.dashboard import cache
+from riseup.dashboard import extras
 from riseup.dashboard import navigation
 from riseup.dashboard import reset as reset_ui
 from riseup.dashboard import save_form
@@ -126,10 +127,13 @@ def _render_experiments(root: str, filesystem) -> None:
     if readers.is_clustering(experiment.record):
         from riseup.dashboard.tabs import results_clusters
 
-        results_clusters.render(root, filesystem, analysis_id, experiment)
+        with extras.needs_models("Reading the clusters"):
+            results_clusters.render(root, filesystem, analysis_id, experiment)
     else:
-        _render_detail(root, filesystem, analysis_id, experiment, readouts)
-    _render_files(root, filesystem, analysis_id)
+        with extras.needs_models("Reading each model in detail"):
+            _render_detail(root, filesystem, analysis_id, experiment, readouts)
+    with extras.needs_models("Listing this experiment's files"):
+        _render_files(root, filesystem, analysis_id)
 
 
 # --- (a) every model tried on the question -------------------------------------------------------

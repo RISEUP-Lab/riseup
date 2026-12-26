@@ -192,7 +192,7 @@ tab makes the same demo datasets with a button.
 
 ## About this release
 
-This is RISE UP 0.1.0a4, an alpha release: it works, it is tested, and it will change. RISE UP is
+This is RISE UP 0.1.0a5, an alpha release: it works, it is tested, and it will change. RISE UP is
 developed at Imperial College London, funded by Wellcome through the Mental Health Data Prize, and
 released under the [CC BY 4.0 licence](https://creativecommons.org/licenses/by/4.0/).
 

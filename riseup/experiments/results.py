@@ -314,11 +314,9 @@ def readouts(record: t.Mapping[str, t.Any], results: pd.DataFrame | None = None)
     inputs = record.get("inputs") or {}
     spec_rungs = (record.get("spec") or {}).get("rungs") or {}
     found: dict[str, dict[str, t.Any]] = {}
-    from riseup.models import experiment as model_experiment
-
     for rung, entries in (inputs.items() if isinstance(inputs, t.Mapping) else ()):
         # A rung reading a set fitted on people is recorded by round; every round reads the same sets.
-        read = _sets_read(model_experiment.recorded_inputs(entries))
+        read = _sets_read(model_schema.recorded_inputs(entries))
         if read is None:
             continue
         body = spec_rungs.get(_base(str(rung)))

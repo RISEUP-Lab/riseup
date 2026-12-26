@@ -25,6 +25,9 @@ rate never recorded for a few people): a row of the same tables named from
 its card, wherever a model is named; under the results, the people it gave no score, counted as the
 experiment counted them.
 
+**Without the ``models`` extra** (``riseup[dashboard]`` alone): what each experiment found is shown, and the parts that
+read its models back say what to install.
+
 **Every cohort**: on the synthetic All of Us root (``_analyse_roots.aou_root``: no recording
 sessions, some people with no heart-rate sensor), a classification experiment with a readout is read
 with no control or word that only makes sense with sessions, the readout named and the people it
@@ -42,12 +45,14 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from riseup.dashboard import cli
+from riseup.dashboard import extras
 from riseup.dashboard import guards
 from riseup.dashboard import jobs
 from riseup.dashboard import navigation
 from riseup.dashboard import state
 from riseup.dashboard import style
 from riseup.experiments import readers
+from tests.dashboard import _light_install
 from tests.experiments import _analyse_roots as ar
 from tests.models import _kept_root as kr
 
@@ -1245,3 +1250,30 @@ def test_a_novelty_records_choice_is_labelled_across_detectors_and_no_other_is()
     for other in ({"units": {"task_kind": "binary"}}, {"units": {"task_kind": "clustering"}}, {}, None):
         assert results_tab._across_detectors(other) is None
         assert other is None or not readers.is_novelty(other)
+
+
+# --- without the models extra ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("experiment", "heading", "part"),
+                         [("supervised", "Each model in detail", "Reading each model in detail"),
+                          ("made", "The clusters", "Reading the clusters")])
+def test_without_the_models_extra_results_shows_what_was_found_and_says_what_to_install(request, experiment, heading,
+                                                                                       part):
+    """An experiment recorded where the extra is installed (a colleague's, say) and opened where it is not: the tables
+    of what it found are drawn, the part reading its models back says what to install, and the page goes on to where
+    its files are."""
+    from riseup.viz.views import experiment_files as files_view
+    from riseup.viz.views import machine as machine_view
+
+    found = request.getfixturevalue(experiment)
+    page = _light_install.draw(found.root if experiment == "made" else found[0], "Results")
+    assert not page.errors
+    assert ["What this experiment found", heading, files_view.FILES_HEADING] == page.subheaders[-3:]
+    assert f"{part} {machine_view.NEEDS_MODELS_WORDS}" in page.warnings
+
+
+def test_a_package_missing_from_any_other_install_is_raised_as_it_is():
+    """What to install is said for the ``models`` extra's packages alone: installing it would not bring another."""
+    with pytest.raises(ModuleNotFoundError, match="xgboost"), extras.needs_models("Reading each model in detail"):
+        raise ModuleNotFoundError("No module named 'xgboost'", name="xgboost")

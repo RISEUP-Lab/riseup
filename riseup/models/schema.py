@@ -1134,6 +1134,17 @@ def seed_rung(rung: str, seed: int) -> str:
     return f"{rung}{SEED_SEPARATOR}{int(seed)}"
 
 
+def recorded_inputs(entry: t.Any) -> t.Any:
+    """One round's inputs of a rung, as an experiment's record keeps them (``record["inputs"][rung]``).
+
+    The entry itself or, where the inputs are recorded by round (a rung reading an embedding set fitted on people),
+    the first round's. Every round reads the same sources and sets; only the run each job read differs.
+    """
+    if isinstance(entry, t.Mapping) and entry and all(isinstance(v, list) for v in entry.values()):
+        return next(iter(entry.values()))
+    return entry
+
+
 #: The threshold policies: where a threshold metric's cut-off comes from (``analysis.thresholds``). Defined here,
 #: the contract, since the planner checks a spec's ``metrics.threshold_policy`` against them
 #: (``models.experiment``) and the scorer resolves it (``analysis.thresholds``).

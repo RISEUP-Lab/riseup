@@ -89,6 +89,7 @@ import typing as t
 import streamlit as st
 
 from riseup.dashboard import cache
+from riseup.dashboard import extras
 from riseup.dashboard import navigation
 from riseup.dashboard import pane
 from riseup.dashboard import reset as reset_ui
@@ -101,7 +102,6 @@ from riseup.experiments import design as design_reader
 from riseup.experiments import specs
 from riseup.viz import docs
 from riseup.viz.views import features as features_view
-from riseup.viz.views import machine as machine_view
 from riseup.viz.views import model as model_view
 from riseup.viz.views import preprocess as pp
 from riseup.viz.views import reset as reset_words
@@ -232,7 +232,7 @@ def render() -> None:
     try:
         answers = _answers(root, filesystem)  # draws nothing; stores the design and what is missing for the Models tab
     except ModuleNotFoundError as error:
-        st.warning(_models_extra_words(error), icon=":material/warning:")
+        st.warning(extras.words(error), icon=":material/warning:")
         st.session_state[_missing_key(root)] = None  # not worked out: Models sends the reader back here
         return
     n_steps = len(answers.steps)
@@ -251,15 +251,6 @@ def render() -> None:
                 st.caption(on_screen.reason)  # what this step still needs, in the page's words
     steps_ui.footer(answers.steps, prefix=PREFIX, root=root, current=current, has_end=True,
                     end_title=view.SUMMARY_HEADING)
-
-
-def _models_extra_words(error: ModuleNotFoundError) -> str:
-    """What to install where ``error`` is a package of the ``models`` extra missing
-    (``machine_view.models_extra_words``); any other missing module is raised again as it is."""
-    words = machine_view.models_extra_words(error)
-    if words is None:
-        raise error
-    return words
 
 
 def render_missing(still: t.Sequence[view.Missing] | None, *, on_models: bool) -> None:
@@ -1254,7 +1245,7 @@ def open_saved(root: str, name: str | None) -> None:
         st.session_state[f"{PREFIX}::opened.{root}"] = (False, f"`{name}` can't be opened as it stands: {error}")
         return
     except ModuleNotFoundError as error:  # reading a spec needs the models extra: what to install, not a traceback
-        st.session_state[f"{PREFIX}::opened.{root}"] = (False, _models_extra_words(error))
+        st.session_state[f"{PREFIX}::opened.{root}"] = (False, extras.words(error))
         return
     st.session_state[f"{PREFIX}::opened.{root}"] = (True, f"`{name}` is open here and on the **Models** tab.")
 
@@ -1273,6 +1264,8 @@ def open_recorded(root: str, analysis_id: str, filesystem) -> tuple[bool, str]:
         load(root, f"from_{analysis_id}", raw, task, filesystem=filesystem)
     except (KeyError, ValueError, TypeError) as error:
         return False, f"`{analysis_id}` can't be opened in the forms: {error}"
+    except ModuleNotFoundError as error:  # reading its spec needs the models extra, as in open_saved
+        return False, extras.words(error)
     return True, (f"`{analysis_id}` is open, as it ran, on the **Study design** and **Models** tabs: change it there "
                   "(its labels, groups or models), save it under a new name and launch it.")
 

@@ -568,9 +568,18 @@ def test_the_footer_carries_the_imprint_with_the_installed_version():
     on its own is worse than one bumped at a release."""
     html = _html(_run())
 
-    assert style.imprint() in html
+    note = re.search(r'<div class="riseup-footer__note">(.*?)</div>', html).group(1)
+    assert re.sub(r"</?span>", "", note) == style.imprint()
     assert style.imprint() == (f"© {style.COPYRIGHT_YEAR} Imperial College London · RISE UP v{style.version()} "
                                "· CC BY 4.0")
+
+
+def test_the_imprint_breaks_only_between_its_parts():
+    """In a window too narrow for the footer's two halves side by side, the licence reads "CC BY 4.0" on one line, not
+    "CC BY" above "4.0": the holder, the version and the licence are each kept whole."""
+    note = re.search(r'<div class="riseup-footer__note">(.*?)</div>', _html(_run())).group(1)
+    assert re.findall(r"<span>(.*?)</span>", note) == style.imprint().split(" · ")
+    assert re.search(r"\.riseup-footer__note span\s*\{\s*white-space:\s*nowrap;", style.stylesheet())
 
 
 def test_the_header_is_the_wordmark_and_nothing_else():

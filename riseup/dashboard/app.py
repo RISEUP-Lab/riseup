@@ -22,6 +22,7 @@ from __future__ import annotations
 import streamlit as st
 
 from riseup.dashboard import cache
+from riseup.dashboard import extras
 from riseup.dashboard import navigation
 from riseup.dashboard import state
 from riseup.dashboard import style
@@ -69,7 +70,8 @@ if state.has_root():
 for tab, title in zip(tabs, titles, strict=True):
     if not tab.open:
         continue
-    with tab:
+    # A tab names the part of its page that needs the modelling library; whatever it does not name is caught here.
+    with tab, extras.needs_models("The rest of this page"):
         RENDERERS[title]()
 
 # Outside the tab container: one footer below whichever tab is open, rather

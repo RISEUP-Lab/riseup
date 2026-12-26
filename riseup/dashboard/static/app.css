@@ -754,7 +754,7 @@ code {
   border-top: 1px solid var(--riseup-ink);
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem 1.6rem;
+  gap: 0.35rem 1rem;
   justify-content: space-between;
   align-items: baseline;
   font-size: 0.84rem;
@@ -782,9 +782,15 @@ code {
   border-bottom-color: var(--riseup-accent);
 }
 
+/* Unspaced and close to the acknowledgement, the two fit side by side on the
+   page's full width; in a narrower window the line breaks between the holder,
+   the version and the licence, never inside one. */
 .riseup-footer__note {
   text-align: right;
   flex: 1 1 260px;
   font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
+}
+
+.riseup-footer__note span {
+  white-space: nowrap;
 }

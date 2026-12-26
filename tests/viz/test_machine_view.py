@@ -96,6 +96,8 @@ def test_a_missing_package_of_the_models_extra_names_the_install_and_any_other_m
     assert '`uv tool install "riseup[dashboard,models]"`' in words
     assert '`pip install "riseup[dashboard,models]"`' in words
     assert words.endswith("then restart the app.")
+    of_results = view.models_extra_words(ModuleNotFoundError(name="pydantic"), "Reading each model in detail")
+    assert of_results == words.replace("Designing and training a study", "Reading each model in detail")
     # Installing the models extra would not bring these: another extra's package, the package's own, an unnamed one.
     for name in ("xgboost", "shap", "neurokit2", "riseup.not_shipped_here", None):
         assert view.models_extra_words(ModuleNotFoundError(name=name)) is None, name

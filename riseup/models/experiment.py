@@ -364,7 +364,6 @@ __all__ = [
     "FITTED_INPUT_NESTED_BAYES",
     "FITTED_INPUT_REFUSALS",
     "fitted_input_refusal",
-    "recorded_inputs",
     "EmbeddingSet",
     "FINAL_ROUND",
     "INNERS",
@@ -5247,7 +5246,7 @@ def _inputs_by_rung(plan: ExperimentPlan) -> dict[str, t.Any] | None:
     content versions, a network's channels), recorded once where it is the same
     in every round. A rung reading an embedding set fitted on people reads one
     run per job, so its inputs differ by round and are recorded by round,
-    ``{outer: inputs}`` (the outer as text); :func:`recorded_inputs` gives one
+    ``{outer: inputs}`` (the outer as text); :func:`models.schema.recorded_inputs` gives one
     round's of either form, for a reader that needs what was read, not which
     run. For an
     ``apply`` experiment, what each application's id hashes about the model and
@@ -5269,15 +5268,6 @@ def _inputs_by_rung(plan: ExperimentPlan) -> dict[str, t.Any] | None:
             # The single form wherever the rounds agree, so no earlier record's id moves.
             by_rung[name] = first if all(inputs == first for inputs in found.values()) else found
     return by_rung or None
-
-
-def recorded_inputs(entry: t.Any) -> t.Any:
-    """One round's inputs of a rung as an experiment record keeps them (:func:`_inputs_by_rung`): the entry itself,
-    or, where they are recorded by round (a rung reading an embedding set fitted on people), the first round's. Every
-    round reads the same sources and sets; only the run each job read differs."""
-    if isinstance(entry, t.Mapping) and entry and all(isinstance(v, list) for v in entry.values()):
-        return next(iter(entry.values()))
-    return entry
 
 
 # --- the scored rows -------------------------------------------------------------------
