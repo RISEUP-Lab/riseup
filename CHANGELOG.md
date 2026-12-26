@@ -4,7 +4,21 @@ Every release of RISE UP and what it changed. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/); the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0a4] - 2026-12-26
+
+This is 0.1.0a3 with one fault put right. 0.1.0a3 was never published on PyPI, so everything listed
+under it is new to somebody who used 0.1.0a2.
+
+### Fixed
+
+- **The dashboard starts without the `models` extra again.** Installed as `riseup[dashboard]`, to
+  process recordings and read tables, 0.1.0a3 showed `No module named 'pydantic'` in place of the
+  dashboard. Designing and training a study still need `models`, and Study design says how to install
+  it.
+
 ## [0.1.0a3] - 2026-12-26
+
+Not published on PyPI: 0.1.0a4 holds everything below.
 
 In short, for somebody who used 0.1.0a2:
 
@@ -1239,5 +1253,7 @@ processing again with the next.
   quality-check record. Until a later release guards against it, leave such a recording out of the
   participants file.
 
+[0.1.0a4]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a4
+[0.1.0a3]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a3
 [0.1.0a2]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a2
 [0.1.0a1]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a1

@@ -48,8 +48,11 @@ whole route: it re-exports the record readers of ``analysis.io.results`` (``list
 ``readers.read_application``, which reads an application's scores back. A caller of :func:`run` builds
 its options and catches a paused search through the same import: ``models.experiment.ExperimentOptions``
 and ``models.search.SearchPaused`` are re-exported as ``ExperimentOptions`` and ``SearchPaused``
-(``tests/experiments/test_public_api.py`` holds the list).
+(``tests/experiments/test_public_api.py`` holds the list). Those two are imported when asked for: their
+modules need the ``models`` extra, and the dashboard, which starts without it, imports this package.
 """
+
+import typing as t
 
 from riseup.analysis.io.results import (
     list_cluster_comparisons,
@@ -77,8 +80,10 @@ from riseup.experiments.pipeline import (
 )
 from riseup.experiments.readers import read_application
 from riseup.models.apply import apply
-from riseup.models.experiment import ExperimentOptions
-from riseup.models.search import SearchPaused
+
+if t.TYPE_CHECKING:
+    from riseup.models.experiment import ExperimentOptions
+    from riseup.models.search import SearchPaused
 
 __all__ = [
     "AlreadyRecorded",
@@ -109,3 +114,15 @@ __all__ = [
     "score_and_record",
     "task_view",
 ]
+
+
+def __getattr__(name: str):
+    if name == "ExperimentOptions":
+        from riseup.models.experiment import ExperimentOptions
+
+        return ExperimentOptions
+    if name == "SearchPaused":
+        from riseup.models.search import SearchPaused
+
+        return SearchPaused
+    raise AttributeError(f"module 'riseup.experiments' has no attribute {name!r}")

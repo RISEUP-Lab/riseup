@@ -562,9 +562,9 @@ def test_apply_reproduces_the_kept_assignments_and_identifies_no_cluster(base_ro
         # The positive cluster it decides by is the kept round's, identified on task_select, never on this root.
         assert manifest["decision_rule"]["positive_cluster"] == rule["positive_cluster"]
     # Ward is never kept, and an application of a model that assigns no new key is refused.
-    from riseup.models import apply as apply_mod
+    from riseup.models import registry
 
-    assert "ward" in apply_mod.registry.FIT_ONLY_MODELS
+    assert "ward" in registry.FIT_ONLY_MODELS
 
 
 def test_ami_needs_a_representative_sample(tmp_path):

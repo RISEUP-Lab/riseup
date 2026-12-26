@@ -1,4 +1,5 @@
-"""Check an installed ``riseup``: every module imports, every runner and the dashboard answer ``--help``.
+"""Check an installed ``riseup``: every module imports, every runner and the dashboard answer ``--help``, and the
+dashboard's page is drawn.
 
 Run it with the interpreter of the environment to check, from outside the repository, so that
 ``riseup`` is the installed one::
@@ -11,6 +12,9 @@ extra not installed here) is reported and skipped; with ``--strict`` it fails. A
 a ``riseup`` module missing from the installation, an exception at import, a runner whose
 ``--help`` does not exit 0, a dashboard command that does not answer.
 
+The page is drawn wherever Streamlit is installed, and there a missing package fails too: the dashboard
+starts with the ``dashboard`` extra alone, whatever its analyses need besides.
+
 Exit status: 0 when everything passed or was skipped, 1 otherwise.
 """
 
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import os
 import re
 import subprocess
@@ -30,6 +35,14 @@ from pathlib import Path
 NOT_IMPORTED = {
     "riseup.dashboard.app": "the Streamlit page, run by `streamlit run`",
 }
+#: Draws the dashboard's page once, as a browser opening it does, and exits 1 with what the page raised.
+PAGE = """
+import importlib.util, pathlib, sys
+from streamlit.testing.v1 import AppTest
+app = pathlib.Path(importlib.util.find_spec("riseup.dashboard").origin).with_name("app.py")
+page = AppTest.from_file(str(app), default_timeout=300).run()
+sys.exit("".join(f"{e.message}\\n" for e in page.exception) or (0 if page.tabs else "the page has no tabs"))
+"""
 MISSING = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
 
 
@@ -107,6 +120,14 @@ def main(argv: list[str] | None = None) -> int:
             skipped.append(f"{label}: needs {missing.group(1)}")
         else:
             failed.append(f"{label}: exit {result.returncode}\n{result.stderr.strip()[-2000:]}")
+
+    if importlib.util.find_spec("streamlit") is None:
+        (failed if args.strict else skipped).append("the dashboard's page: needs streamlit")
+    else:
+        page = subprocess.run([sys.executable, "-I", "-c", PAGE], capture_output=True, text=True, encoding="utf-8",
+                              env=environment, check=False)
+        if page.returncode != 0:
+            failed.append(f"the dashboard's page: exit {page.returncode}\n{page.stderr.strip()[-2000:]}")
 
     for line in skipped:
         print(f"skipped (an extra not installed): {line}")

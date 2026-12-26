@@ -87,7 +87,7 @@ import numpy as np
 import pandas as pd
 
 from riseup.models import kept as kept_mod
-from riseup.models import registry, schema
+from riseup.models import schema
 from riseup.models.io import runs
 from riseup.models.tasks import spec as task_spec
 from riseup.preprocessing import schema as pre_schema
@@ -509,6 +509,8 @@ def is_per_person(record: t.Mapping[str, t.Any]) -> bool:
     KeyError
         A model the registry does not hold, which no application could load either.
     """
+    from riseup.models import registry  # needs the models extra; readers of applications import this module without it
+
     spec = registry.MODELS.get(str(record["learner"]["model"])).spec
     return spec is not None and not spec.fits_across_people
 
@@ -867,6 +869,8 @@ def plan(
     found = kept if isinstance(kept, kept_mod.KeptModel) else kept_mod.resolve(
         kept, kept_root=kept_root, target_root=target_root, filesystem=filesystem)
     record = found.record
+    from riseup.models import registry
+
     if str(record["learner"]["model"]) in registry.FIT_ONLY_MODELS:
         raise kept_mod.KeptRefused(f"the kept model {record['learner']['model']!r} assigns only the keys it was fitted "
                                    "on: it cannot score another dataset folder")
@@ -1162,7 +1166,7 @@ def array_inputs(record: t.Mapping[str, t.Any], units: pd.DataFrame, root, *, ro
 def _predict_array(plan_: ApplicationPlan, model, *, device, byte_budget, force_full_read):
     """A kept network's predictions: the target's arrays, standardised with the kept statistics, scored by
     ``fit.array_outputs`` as its entry declares (a classifier's probabilities, a regressor's numbers)."""
-    from riseup.models import fit
+    from riseup.models import fit, registry
 
     record = plan_.kept.record
     standard = array_inputs(record, plan_.units.units, plan_.root, round_id=plan_.kept.round_id,
@@ -1219,7 +1223,7 @@ def run(
     run_marker.RunInProgress
         Another process is writing this application (exit 4).
     """
-    from riseup.models import fit
+    from riseup.models import fit, registry
 
     root, filesystem = plan_.root, plan_.filesystem
     record = plan_.kept.record
