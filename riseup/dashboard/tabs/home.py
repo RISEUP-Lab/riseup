@@ -1,8 +1,7 @@
 """The home page: what RISE UP is for, what it is, and what it is not.
 
-**Prose only.** The workflow diagram is off the page, and not packaged, until it is
-redrawn without the parts not built (:func:`riseup.dashboard.style.figure` says how it
-comes back). Nothing here reads a dataset, computes anything or
+**Prose, and one figure** of what RISE UP does at a glance, drawn by
+``docs/scripts/overview_figure.py``. Nothing here reads a dataset, computes anything or
 touches the store -- it is the page a visitor lands on, and every other tab is
 where the work happens.
 
@@ -50,12 +49,21 @@ place, so that the same study can be run end to end without leaving the
 platform. It is used either as a dashboard or as a Python package, catering for
 different audiences with different needs and levels of programming expertise.
 Whatever the device and whatever the cohort, a dataset is first brought to one
-common format -- the canonical tables -- and that format is the contract
+common format, the canonical tables, and that format is the contract
 everything else is written against; a dataset already in it can be supplied
 directly. On top of that contract sit processing and visualisation, and a suite
 of models to pick from and compare for classification, clustering and
 regression.
 """
+
+#: The figure under the mission (``style.OVERVIEW``), in words, for a reader who cannot see it.
+OVERVIEW_ALT: str = (
+    "What RISE UP does, from left to right. Raw recordings from an Axivity, an Empatica E4 or an Empatica EmbracePlus "
+    "are processed, and tables made from any other device are checked; consumer devices, such as Fitbit, come in a "
+    "later release. All become the canonical tables, one common format, from which features are computed. With what is "
+    "known about each person, the study design leads to classification, regression and clustering, and to online "
+    "novelty detection, under development. In the results every model is compared with the others and with chance, and "
+    "the chosen one is kept.")
 
 #: How to begin, for someone who has just installed the app: point it at the
 #: folder, and the Dataset tab, which measures that folder, says the rest; with no
@@ -86,18 +94,12 @@ def guide_line() -> str:
 #: not (:func:`progress`).
 PROGRESS: str = """
 Today RISE UP reads raw recordings from Axivity, Empatica E4 and Empatica
-EmbracePlus devices, and takes any other dataset once it is brought to the
-canonical tables, whatever device recorded it. Readers for more devices and
-formats are being added. From the canonical tables it computes measures of daily
-rhythm and summary statistics over windows of days, and it trains and compares
-models that tell groups apart, predict a number or find clusters among people:
-classical machine learning on those measures
-(logistic and ridge regression, random forests, gradient-boosted trees), neural
-networks that read the recording itself, and frozen foundation models for time
-series. Permutation controls train a model again on shuffled labels to check the
-experiment itself{explained}. It runs a classification, regression or
-clustering study from the Dataset tab to the reading of its results; a bespoke
-pre-trained model is planned.
+EmbracePlus devices, and takes data from any other device once it is in the
+canonical tables. From there it runs a classification, regression or clustering
+study end to end: it computes measures of daily rhythm, compares classical
+models, neural networks and pre-trained foundation models, and checks the results
+against chance{explained}. Online novelty detection is included and under
+development. A reader for Fitbit data will come in a later release.
 """
 
 #: What :data:`PROGRESS` adds where the app shows the Explain tab.
@@ -138,6 +140,7 @@ def render() -> None:
     ):
         st.subheader(heading)
         _paragraph(copy)
+    style.figure(style.OVERVIEW, OVERVIEW_ALT)
 
     st.subheader("Getting started")
     style.prose(GETTING_STARTED + "\n\n" + guide_line())

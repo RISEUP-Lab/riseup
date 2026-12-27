@@ -117,6 +117,9 @@ RADIUS: str = "3px"
 _STATIC = "static"
 _STYLESHEET = "app.css"
 
+#: The figure of what RISE UP does, on the Home tab (``docs/scripts/overview_figure.py`` draws it).
+OVERVIEW = "overview.svg"
+
 
 class Tone(t.NamedTuple):
     """One of Streamlit's named colours, in the three forms it draws it in.
@@ -201,12 +204,6 @@ class Palette:
         Streamlit's seven named colours, which its messages and coloured words
         are drawn in: muted towards the paper's warmth, each text colour
         readable on its own wash and on the page.
-    figure_ground : str
-        The card :func:`figure` draws a supplied image on -- **white in both
-        looks**. A figure in black line art over pastel fills, as the workflow
-        diagram is, would lose every outline and label on a dark page if its
-        background were transparent, while its fills floated. A figure that
-        does not travel with its own ground gets one.
     logo : str
         The wordmark file for this palette, named for the ground it sits on
         rather than for the colour it is, because that is the question the
@@ -228,7 +225,6 @@ class Palette:
     link: str
     code_tint: str
     tones: Tones
-    figure_ground: str
     logo: str
 
     def css_variables(self) -> str:
@@ -252,7 +248,6 @@ class Palette:
             "primary": self.primary,
             "link": self.link,
             "code-tint": self.code_tint,
-            "figure": self.figure_ground,
             "serif": SERIF_FAMILY,
         }
         return " ".join(f"--riseup-{key}: {value};" for key, value in pairs.items())
@@ -288,7 +283,6 @@ LIGHT = Palette(
         violet=Tone("#6E5A9C", "#56437F", "#ECE6F1"),
         gray=Tone("#8A8176", "#5F584E", "#EDE8DF"),
     ),
-    figure_ground="#FFFFFF",
     logo="logo-on-light.svg",
 )
 
@@ -323,7 +317,6 @@ DARK = Palette(
         violet=Tone("#A693D3", "#C6B8E8", "#29252F"),
         gray=Tone("#999084", "#B5AD9F", "#2C2925"),
     ),
-    figure_ground="#FFFFFF",
     logo="logo-on-dark.svg",
 )
 
@@ -664,22 +657,15 @@ def header() -> None:
 
 
 def figure(filename: str, alt: str) -> None:
-    """Draw a packaged image on its own card, centred.
+    """Draw a packaged image the width of the page, centred.
 
-    The card is white in both themes (:class:`Palette`), because a supplied
-    figure carries its own background, and line art would not survive having it
-    removed.
-
-    No page calls it for now: the workflow diagram it was written for is off
-    Home, and not packaged, until it is redrawn without the parts not built.
-    Bringing it back is three edits: the image in ``pyproject.toml``'s package
-    data, its name in :func:`assets`, and one call to this from
-    ``tabs/home.render``.
+    The image brings its own background and border, so it reads the same in both
+    looks, and nothing is drawn round it. ``alt`` says in words what it shows.
     """
     st.markdown(
         f"""
         <figure class="riseup-figure">
-          <img src="{image_data_uri(filename)}" alt="{alt}" />
+          <img src="{image_data_uri(filename)}" alt="{html.escape(alt)}" />
         </figure>
         """,
         unsafe_allow_html=True,
@@ -836,3 +822,4 @@ def assets() -> t.Iterator[t.Any]:
     yield root.joinpath(_STATIC).joinpath(_STYLESHEET)
     for palette in PALETTES.values():
         yield root.joinpath(_STATIC).joinpath(palette.logo)
+    yield root.joinpath(_STATIC).joinpath(OVERVIEW)

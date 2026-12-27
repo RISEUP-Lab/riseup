@@ -1,6 +1,6 @@
 # A guide to the RISE UP dashboard
 
-This guide to RISE UP 0.1.0a5, an alpha release, walks through the dashboard tab by tab: what each
+This guide to RISE UP 0.1.0a6, an alpha release, walks through the dashboard tab by tab: what each
 step does, in a few lines, and which library does the work. It is a short introduction; the pages
 named at its end go into more detail.
 
@@ -73,7 +73,7 @@ installed by hand: for MOMENT, install RISE UP from a terminal, as the README's 
 [uv](https://docs.astral.sh/uv/), which also fetches Python 3.14 if you do not have it:
 
 ```bash
-uv tool install "riseup[dashboard,models]"
+uv tool install --python 3.14 "riseup[dashboard,models]"
 riseup-dashboard
 ```
 
@@ -83,7 +83,7 @@ one, pick **Light** or **Dark** in the ⋮ menu at the top right.
 
 The command names the `models` extra because the dashboard's analyses need it. Some work needs
 another optional extra added inside the square brackets: `e4` or `eplus` to process Empatica
-recordings, as in `uv tool install "riseup[dashboard,models,e4]"`. The
+recordings, as in `uv tool install --python 3.14 "riseup[dashboard,models,e4]"`. The
 [README](https://github.com/RISEUP-Lab/riseup/blob/main/README.md) lists the other extras and how much
 memory your computer needs to process raw recordings. On Windows, keep your dataset folder at a
 short path, such as `C:\data\my-study`. To see the options for starting the app,
@@ -250,8 +250,7 @@ dataset or what it still needs. Three are built:
   look for; afterwards, Results can compare them with any label file of categories, such as how
   active people say they are.
 
-The page also lists ranking and normative modelling, which are not built, and online novelty
-detection, which is under development.
+The page also lists online novelty detection, which is under development and runs from a terminal.
 
 **Step 2. Which labels do you want to use?** A **label** is what is known about a person apart from the
 wearable data, such as a diagnosis or a score, and it is either a **category** or a **number**. Each
@@ -324,7 +323,8 @@ offers four families:
   a multilayer perceptron, a convolutional network, an LSTM and a Transformer, plus, for a
   classification, an LSTM or Transformer over a person's consecutive windows.
 - **Foundation models for time series**: published networks used unchanged,
-  [Chronos-2](https://github.com/amazon-science/chronos-forecasting),
+  [Chronos-2 and Chronos-3](https://github.com/amazon-science/chronos-forecasting),
+  [TimesFM 2.5](https://github.com/google-research/timesfm),
   [MOMENT](https://github.com/moment-timeseries-foundation-model/moment),
   [MantisV2](https://pypi.org/project/mantis-tsfm/) and the
   [Pretrained Actigraphy Transformer](https://github.com/njacobsonlab/Pretrained-Actigraphy-Transformer).

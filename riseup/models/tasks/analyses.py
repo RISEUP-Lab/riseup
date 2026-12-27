@@ -1,11 +1,11 @@
 """The analyses: the kinds of question a researcher can ask of a cohort, as data.
 
 An **analysis** is what the dashboard's Study design tab offers first --
-classification, regression, clustering, and the analyses it lists but does not run
-(online novelty detection, ranking, normative modelling); self-supervised
-pre-training is declared too, run from the library alone and never listed by
-the page. It is not a new kind of task: each analysis the page runs is a
-task spec of one preset and one or more target kinds, so it is declared here
+classification, regression, clustering, and online novelty detection, which it
+lists but does not run. Declared too, and never listed by the page: ranking and
+normative modelling, which are not built, and self-supervised pre-training, run
+from the library alone. It is not a new kind of task: each analysis the page
+runs is a task spec of one preset and one or more target kinds, so it is declared here
 by those axes (its ``question``, ``spec.QUESTIONS``; its ``target_kinds``,
 ``spec.TARGET_KINDS``), and its preset is found from its question
 (:func:`preset_for`, through ``presets.for_question``), never named. A new

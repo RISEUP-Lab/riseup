@@ -1,4 +1,4 @@
-"""The two pages that are only prose: Home and Contact.
+"""The two pages that are prose, Home's with one figure: Home and Contact.
 
 There is no computation to test here, so these tests pin the three things that
 would actually be wrong rather than merely differently worded:
@@ -16,6 +16,7 @@ would actually be wrong rather than merely differently worded:
 from __future__ import annotations
 
 import ast
+import importlib.util
 import pathlib
 import re
 import sys
@@ -188,18 +189,44 @@ def test_the_progress_section_stays_short(monkeypatch, switch):
 
 def test_home_names_the_explain_tab_only_where_the_app_shows_it(monkeypatch):
     assert "explain" not in _text(_run()).lower()
-    assert "to check the experiment itself. It runs" in _flat(home_tab.progress())
+    assert "checks the results against chance. Online novelty detection" in _flat(home_tab.progress())
     monkeypatch.setenv(model_view.EXPLAIN_TAB_VARIABLE, "1")
-    assert "on the Explain tab (new, and marked experimental) or from a terminal. It runs" in _flat(_text(_run()))
+    assert "on the Explain tab (new, and marked experimental) or from a terminal. Online" in _flat(_text(_run()))
 
 
-def test_the_workflow_diagram_is_off_the_home_page_and_out_of_the_package():
-    """Off the page, and not packaged, until it is redrawn without the parts not built: the app reads the
-    stylesheet and the two wordmarks, and the wheel's package data names exactly those."""
-    html = "\n".join(element.value for element in _run().markdown)
-    assert 'class="riseup-figure"' not in html
+def test_home_shows_the_overview_figure_under_the_mission_with_its_words():
+    """One figure of what RISE UP does, between the mission and how to begin, described for a reader who cannot see
+    it. It shows nothing the page may not claim: what is not in the release says so, and explanations are named only
+    where the app shows them."""
+    html = [element.value for element in _run().markdown]
+    (figure,) = [k for k, text in enumerate(html) if 'class="riseup-figure"' in text]
+    assert style.image_data_uri(style.OVERVIEW) in html[figure]
+    assert home_tab.OVERVIEW_ALT in html[figure]
+    assert _flat(home_tab.MISSION) in html[figure - 1]
+    drawn = (REPO / "riseup" / "dashboard" / "static" / style.OVERVIEW).read_text(encoding="utf-8")
+    for words in ("(in a later release)", "(under development)", "symptom severity"):
+        assert words in drawn
+    for words in ("ranking", "normative", "explain"):
+        assert words not in drawn.lower() and words not in home_tab.OVERVIEW_ALT.lower()
+
+
+def test_the_overview_figure_is_one_drawing_wherever_it_is_shown():
+    """The app's copy and the documentation's are what ``docs/scripts/overview_figure.py`` draws, and the
+    documentation's keeps its place: PyPI's page of each release shows it from that address on GitHub."""
+    script = REPO / "docs" / "scripts" / "overview_figure.py"
+    spec = importlib.util.spec_from_file_location("overview_figure", script)
+    figure = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(figure)
+    assert [path.relative_to(REPO).as_posix() for path in figure.OUTPUTS] == [
+        "docs/user-guide/img/overview.svg", "riseup/dashboard/static/overview.svg"]
+    for path in figure.OUTPUTS:
+        assert path.read_text(encoding="utf-8") == figure.draw(), f"run {script.name} again: {path.name} is not its drawing"
+
+
+def test_the_images_the_app_reads_are_the_ones_the_wheel_carries():
+    """The stylesheet, the two wordmarks and the overview figure, and the wheel's package data names exactly those."""
     shipped = sorted(path.name for path in style.assets())
-    assert shipped == sorted(["app.css", style.LIGHT.logo, style.DARK.logo])
+    assert shipped == sorted(["app.css", style.LIGHT.logo, style.DARK.logo, style.OVERVIEW])
     with open(REPO / "pyproject.toml", "rb") as handle:
         package_data = tomllib.load(handle)["tool"]["setuptools"]["package-data"]["riseup.dashboard"]
     assert sorted(package_data) == [f"static/{name}" for name in shipped]
@@ -225,11 +252,14 @@ def test_with_no_documentation_site_the_guide_is_named_in_words(monkeypatch):
     assert "](http" not in text
 
 
-def test_home_says_nothing_of_online_detection():
-    """Online novelty detection is not run from the dashboard, so Home does not offer it."""
-    copy = _flat(" ".join([home_tab.MOTIVATION, home_tab.MISSION, home_tab.GETTING_STARTED,
-                           home_tab.progress()])).lower()
-    assert "online" not in copy
+def test_home_names_online_detection_only_as_under_development():
+    """Online novelty detection is not run from the dashboard, so Home does not offer it: the page's prose names it
+    once, in the progress note, as under development."""
+    offered = _flat(" ".join([home_tab.MOTIVATION, home_tab.MISSION, home_tab.GETTING_STARTED])).lower()
+    assert "online" not in offered
+    progress = _flat(home_tab.progress())
+    assert progress.count("nline") == 1
+    assert "Online novelty detection is included and under development." in progress
 
 
 # --- contact ----------------------------------------------------------------

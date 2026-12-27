@@ -4,6 +4,31 @@ Every release of RISE UP and what it changed. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/); the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0a6] - 2026-12-27
+
+What RISE UP does, in one figure, and an install command that works wherever uv finds an older Python
+first. How data are processed, and what every analysis computes, are as in 0.1.0a5.
+
+### Added
+
+- **A figure of what RISE UP does, from a study's data to its results**, on the dashboard's Home tab, in
+  the README and on the documentation's home page. What is still to come, or under development, is
+  dashed.
+
+### Changed
+
+- **Home's "Progress" says what RISE UP does today** in fewer words, online novelty detection included.
+- **Study design lists only analyses that exist.** Ranking and normative modelling, listed there as
+  "Not built.", are gone from the page.
+
+### Fixed
+
+- **The documented uv commands name Python 3.14**: `uv tool install --python 3.14
+  "riseup[dashboard,models]"`. Without `--python 3.14`, uv takes the first Python it finds, and where
+  that is an older one (conda's, or the one in Apple's developer tools) it can stop with "No solution
+  found". The README of 0.1.0a5 and earlier on PyPI still shows the command without it.
+- **The dashboard guide names every foundation model**: Chronos-3 and TimesFM 2.5 were missing.
+
 ## [0.1.0a5] - 2026-12-27
 
 This is 0.1.0a3 with the faults below and under 0.1.0a4 put right. Neither was published on PyPI, so
@@ -1266,6 +1291,7 @@ processing again with the next.
   quality-check record. Until a later release guards against it, leave such a recording out of the
   participants file.
 
+[0.1.0a6]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a6
 [0.1.0a5]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a5
 [0.1.0a4]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a4
 [0.1.0a3]: https://github.com/RISEUP-Lab/riseup/releases/tag/v0.1.0a3

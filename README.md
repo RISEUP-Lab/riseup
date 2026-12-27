@@ -15,7 +15,11 @@ study, a page for each device, sensor and table, and a reference for the command
 
 What holds it together is one common format. Whatever the device and whatever the cohort, a dataset
 is first brought to the **canonical tables** (one row per epoch, per night, per day), and everything
-downstream is written against them. A dataset already in that format can be supplied directly.
+downstream is written against them. A dataset already in that format can be supplied directly. The
+figure shows the way from a study's data to its results; what is dashed is still to come or under
+development.
+
+![What RISE UP does: raw recordings, or tables from any other device, become the canonical tables; with what is known about each person they lead to classification, regression, clustering and, under development, online novelty detection; every model is compared with the others and with chance, and the chosen one is kept.](https://raw.githubusercontent.com/RISEUP-Lab/riseup/main/docs/user-guide/img/overview.svg)
 
 > **RISE UP is a research tool, not a clinical decision support tool.** It is not a medical
 > device, is not certified or intended for clinical use, and may not be used to support decisions
@@ -23,7 +27,7 @@ downstream is written against them. A dataset already in that format can be supp
 
 ## Status: alpha
 
-This is **0.1.0a5, an alpha release**. Commands, settings, file layouts and stored values may
+This is **0.1.0a6, an alpha release**. Commands, settings, file layouts and stored values may
 change from one alpha to the next without notice, and a dataset processed with one release may need
 processing again with the next. **Online novelty detection is included and under development**;
 **support for the All of Us Research Program's data will come in a later release**. What each
@@ -75,7 +79,7 @@ package. RISE UP needs **Python 3.14**. The simplest way is with
 [uv](https://docs.astral.sh/uv/), which also fetches Python 3.14 if you do not have it:
 
 ```bash
-uv tool install "riseup[dashboard,models]"
+uv tool install --python 3.14 "riseup[dashboard,models]"
 riseup-dashboard
 ```
 
@@ -138,7 +142,8 @@ process unless given `--sensors accelerometer`; `riseup.run.eplus_materialize` a
 `explain`, `embed`, `compare_clusters`, `learners` and `leaderboard`) need `models`, most of them
 even for `--help`; and the others need only the core.
 
-Combine them as you need, for example `uv tool install "riseup[dashboard,e4,eplus,models]"`.
+Combine them as you need, for example
+`uv tool install --python 3.14 "riseup[dashboard,e4,eplus,models]"`.
 
 **MOMENT** is installed by hand: its library cannot be a dependency of a package on PyPI (every
 release of it on PyPI pins an old `transformers` that the other foundation models exclude). Beside
@@ -148,7 +153,7 @@ release of it on PyPI pins an old `transformers` that the other foundation model
 pip install "momentfm @ git+https://github.com/moment-timeseries-foundation-model/moment.git@38f7310ad594100747ca2a8357e9c7ca7d323e0e"
 ```
 
-or, with uv, `uv tool install "riseup[dashboard,foundation]" --with "momentfm @ git+https://github.com/moment-timeseries-foundation-model/moment.git@38f7310ad594100747ca2a8357e9c7ca7d323e0e"`.
+or, with uv, `uv tool install --python 3.14 "riseup[dashboard,foundation]" --with "momentfm @ git+https://github.com/moment-timeseries-foundation-model/moment.git@38f7310ad594100747ca2a8357e9c7ca7d323e0e"`.
 
 ### Requirements
 

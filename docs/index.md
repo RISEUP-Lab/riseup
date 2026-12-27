@@ -12,6 +12,16 @@ writing code. The **Python package**, `riseup`, is the same software as a librar
 you run in a terminal or an IDE; the dashboard is built on it. This site documents the package. For the
 dashboard, read the [dashboard guide](user-guide/dashboard.md).
 
+The figure shows what it does at a glance, read from left to right: whatever a study brings, it is
+first brought to one common format, the canonical tables, and every analysis starts from there.
+
+<figure markdown="span">
+  ![What RISE UP does: raw recordings, or tables from any other device, become the canonical tables; with what is known about each person they lead to classification, regression, clustering and, under development, online novelty detection; every model is compared with the others and with chance, and the chosen one is kept.](user-guide/img/overview.svg)
+  <figcaption>What RISE UP does, from a study's data to its results. What is dashed is not in this
+  release (a reader for consumer devices, such as Fitbit) or is under development (online novelty
+  detection).</figcaption>
+</figure>
+
 !!! warning "Research software, not a medical device"
     RISE UP is provided for scientific research only. It is not certified or intended for clinical
     use, and must not be used to support decisions about a person's diagnosis, monitoring or
@@ -192,7 +202,7 @@ tab makes the same demo datasets with a button.
 
 ## About this release
 
-This is RISE UP 0.1.0a5, an alpha release: it works, it is tested, and it will change. RISE UP is
+This is RISE UP 0.1.0a6, an alpha release: it works, it is tested, and it will change. RISE UP is
 developed at Imperial College London, funded by Wellcome through the Mental Health Data Prize, and
 released under the [CC BY 4.0 licence](https://creativecommons.org/licenses/by/4.0/).
 

@@ -46,7 +46,6 @@
   --riseup-primary: #a35800;
   --riseup-link: #8c4a00;
   --riseup-code-tint: rgba(29, 26, 22, 0.055);
-  --riseup-figure: #ffffff;
 
   /* Barely round: `style.RADIUS`, which Streamlit's own widgets also take. */
   --riseup-radius: 3px;
@@ -170,17 +169,9 @@ body {
   color: var(--riseup-ink);
 }
 
-/* A supplied figure carries its own background. This one is black line art over
-   pastel fills, so it is drawn on a card that stays white in both themes rather
-   than having its ground keyed out -- which would erase every outline and label
-   at night and leave the fills floating. `style.Palette.figure_ground` is where
-   that decision is written down. */
+/* A figure brings its own light background and border, the same in both looks, so nothing is drawn round it. */
 .riseup-figure {
   margin: 0 0 2rem;
-  padding: 1.1rem;
-  border: 1px solid var(--riseup-line);
-  border-radius: var(--riseup-radius);
-  background: var(--riseup-figure);
   text-align: center;
 }
 

@@ -26,7 +26,7 @@ def test_how_an_analysis_uses_labels_travels_in_the_frame():
     """② says it beneath what a label is (``compose.ANALYSIS_WORD_COLUMNS``' ``label_use``)."""
     (said,) = view.analysis_choices(_frame([_row("classification", "z", label_use="It learns from labels.")]))
     assert said.label_use == "It learns from labels."
-    (unsaid,) = view.analysis_choices(_frame([_row("ranking", status="planned", supported=False)]))
+    (unsaid,) = view.analysis_choices(_frame([_row("novelty", status="command_line", supported=False)]))
     assert unsaid.label_use is None
 
 
@@ -40,13 +40,12 @@ def test_each_analysis_takes_one_of_four_states_and_its_validating_label_files()
         _row("ranking", None, supported=False, validated=False, status="planned"),
     ])
     choices = {c.key: c for c in view.analysis_choices(frame)}
-    assert list(choices) == ["classification", "regression", "clustering", "novelty", "ranking"]
+    assert list(choices) == ["classification", "regression", "clustering", "novelty"]  # what is not built is not listed
     assert (choices["classification"].state, choices["classification"].labellings) == (view.AVAILABLE, ("z",))
     assert (choices["regression"].state, choices["regression"].reason) == (
         view.UNAVAILABLE, "no label file of numbers per visit")
     assert (choices["clustering"].state, choices["clustering"].labellings) == (view.AVAILABLE, ("z",))
     assert choices["novelty"].state == view.PLANNED and choices["novelty"].command_line
-    assert choices["ranking"].state == view.PLANNED and not choices["ranking"].command_line
     # Every analysis the dashboard runs may be picked, so what it lacks can be made on the page.
     assert [c.key for c in choices.values() if c.selectable] == ["classification", "regression", "clustering"]
 
@@ -193,35 +192,34 @@ def test_a_wait_a_pane_can_end_is_said_before_another_reason():
     assert (only.reason, only.needs) == ("no frozen split", "split")
 
 
-def test_an_analysis_not_in_the_dashboard_says_only_whether_it_runs_from_a_terminal():
-    """One the library runs says it runs from a terminal and is under development; one not built says that; no
-    command, no date and no link."""
-    planned, command_line = view.analysis_choices(_frame([
+def test_an_analysis_not_in_the_dashboard_says_only_that_it_runs_from_a_terminal():
+    """One the library runs says it runs from a terminal and is under development, with no command, no date and no
+    link; one not built is not listed, since the page claims nothing that is not there."""
+    (choice,) = view.analysis_choices(_frame([
         _row("ranking", status="planned", supported=False), _row("novelty", status="command_line", supported=False)]))
-    assert view.PLANNED_WORDS == "Not built."
     assert view.COMMAND_LINE_WORDS == "Runs from a terminal, under development."
-    for choice, words in ((planned, view.PLANNED_WORDS), (command_line, view.COMMAND_LINE_WORDS)):
-        assert not choice.selectable
-        assert view.state_words(choice) == f"**{words}**"
-        assert "command line" not in view.analysis_caption(choice) and "yet" not in view.analysis_caption(choice)
+    assert choice.key == "novelty" and not choice.selectable
+    assert view.state_words(choice) == f"**{view.COMMAND_LINE_WORDS}**"
+    assert "command line" not in view.analysis_caption(choice) and "yet" not in view.analysis_caption(choice)
     assert view.PLANNED_ICON == ":material/construction:"
 
 
-def test_an_analysis_kept_in_the_library_is_never_listed():
+def test_an_analysis_kept_in_the_library_or_not_built_is_never_listed():
     """Self-supervised pre-training stays in the library and its docs, and the page never
-    lists it (status ``library``); novelty detection, run from a terminal, is still listed. The statuses are the
+    lists it (status ``library``), nor what is not built (``planned``); novelty detection, run from a terminal, is still
+    listed. The statuses are the
     library's own (``analyses.STATUSES``)."""
     from riseup.models.tasks import analyses
 
     frame = _frame([_row(key, status=entry.status, supported=entry.status == "dashboard")
                     for key, entry in analyses.ANALYSES.items()])
     listed = [c.key for c in view.analysis_choices(frame)]
-    assert listed == [k for k, a in analyses.ANALYSES.items() if a.status != "library"]
-    assert "pretraining" not in listed and "novelty" in listed
+    assert listed == [k for k, a in analyses.ANALYSES.items() if a.status in ("dashboard", "command_line")]
+    assert listed == ["classification", "regression", "clustering", "novelty"]
 
 
 def test_no_word_the_page_shows_holds_an_em_dash():
-    words = [view.PLANNED_WORDS, view.COMMAND_LINE_WORDS, view.READY_WORDS, *view.NEEDS_WORDS.values(),
+    words = [view.COMMAND_LINE_WORDS, view.READY_WORDS, *view.NEEDS_WORDS.values(),
              *view.LEVEL_WORDS.values(),
              *view.UNITS_WORDS.values(), *view.BLOCKS_WORDS.values(), *view.WEIGHTING_WORDS.values(),
              *view.CLUSTER_WORDS.values(), view.OPENED_REFUSE_WORDS, *_fourth_pane_words()]
@@ -795,7 +793,7 @@ def test_a_category_reads_with_its_meaning_and_people_and_a_group_with_its_categ
 
 def test_the_analyses_come_in_two_groups_those_that_learn_from_labels_first():
     """① in two groups: the analyses whose models learn from labels, then those that learn
-    without them, each with the built ones before the planned ones; every analysis that predicts a label is in the
+    without them, each with the ones the dashboard runs before the others; every analysis that predicts a label is in the
     first group, and clustering and novelty detection are in the second."""
     from riseup.models.tasks import analyses
     from riseup.models.tasks import spec as task_spec
@@ -809,15 +807,14 @@ def test_the_analyses_come_in_two_groups_those_that_learn_from_labels_first():
                                    docs=None, command_line=False)
 
     choices = [choice("classification", view.AVAILABLE), choice("regression", view.UNAVAILABLE),
-               choice("clustering", view.AVAILABLE), choice("novelty", view.PLANNED),
-               choice("ranking", view.PLANNED), choice("normative", view.PLANNED)]
+               choice("novelty", view.PLANNED), choice("clustering", view.AVAILABLE)]
     labelled, unlabelled = view.analysis_groups(choices)
     assert (labelled.learns_from_labels, labelled.heading, labelled.caption) == (
         True, "Models that learn from labels", None)
-    assert [c.key for c in labelled.choices] == ["classification", "regression", "ranking"]
+    assert [c.key for c in labelled.choices] == ["classification", "regression"]
     assert (unlabelled.learns_from_labels, unlabelled.heading) == (False, "Models that learn without labels")
     assert unlabelled.caption == view.WITHOUT_LABELS_CAPTION and "never guide" in unlabelled.caption
-    assert [c.key for c in unlabelled.choices] == ["clustering", "novelty", "normative"]
+    assert [c.key for c in unlabelled.choices] == ["clustering", "novelty"]
     assert view.analysis_groups(choices[:2]) == (labelled.__class__(
         learns_from_labels=True, heading="Models that learn from labels", caption=None, choices=tuple(choices[:2])),)
 

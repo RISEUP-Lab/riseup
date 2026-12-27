@@ -406,13 +406,11 @@ def test_every_analysis_is_listed_with_what_it_does_why_it_matters_and_its_state
     assert captions[0] == f"Why it matters: {analyses.ANALYSES['classification'].why}  \nReady on this dataset."
     assert captions[1].endswith("  \nNeeds a label file of numbers: make one in ②.")
     markdown = [m.value for m in app.markdown]
-    # Two groups: those that learn from labels first; ranking beneath the first.
+    # Two groups: those that learn from labels first; novelty detection beneath the second.
     first, second = (markdown.index(f"**{h}**") for h in view.ANALYSIS_GROUP_HEADINGS.values())
-    ranking = markdown.index(f":material/construction: **{analyses.ANALYSES['ranking'].name}.** "
-                             f"{analyses.ANALYSES['ranking'].asks}")
     novelty = markdown.index(f":material/construction: **{analyses.ANALYSES['novelty'].name}.** "
                              f"{analyses.ANALYSES['novelty'].asks}")
-    assert first < ranking < second < novelty
+    assert first < second < novelty
     assert view.WITHOUT_LABELS_CAPTION in [c.value for c in app.caption]
     # The two lists are one choice, and the page says so first.
     assert [c.value for c in app.caption].index(view.ANALYSIS_ONE_CHOICE_WORDS) < [
@@ -423,15 +421,14 @@ def test_every_analysis_is_listed_with_what_it_does_why_it_matters_and_its_state
     assert j.by_key(app.radio, j.design_key("analysis", root)).value is None
     j.by_key(app.radio, j.design_key("analysis", root)).set_value("classification").run()
     assert j.by_key(app.radio, j.analysis_key("clustering", root)).value is None
-    for key in ("novelty", "ranking", "normative"):
-        entry = analyses.ANALYSES[key]
-        state = view.COMMAND_LINE_WORDS if key == "novelty" else view.PLANNED_WORDS
-        assert f":material/construction: **{entry.name}.** {entry.asks}" in markdown, key
-        assert f"Why it matters: {entry.why}  \n**{state}**" in [c.value for c in app.caption], key
+    why = analyses.ANALYSES["novelty"].why
+    assert f"Why it matters: {why}  \n**{view.COMMAND_LINE_WORDS}**" in [c.value for c in app.caption]
     assert "command line" not in j.texts(app)
-    # Self-supervised pre-training stays in the library: the page never lists it.
-    assert analyses.ANALYSES["pretraining"].name not in j.texts(app)
-    assert not any(analyses.ANALYSES["pretraining"].name in str(o) for o in analysis.options)
+    # Self-supervised pre-training stays in the library, and what is not built stays off the page: neither is listed.
+    for key in ("pretraining", "ranking", "normative"):
+        name = analyses.ANALYSES[key].name
+        assert name.lower() not in j.texts(app).lower(), key
+        assert not any(name in str(o) for o in analysis.options), key
 
 
 def test_an_analysis_not_available_yet_still_offers_to_make_what_it_needs(tmp_path):

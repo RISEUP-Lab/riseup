@@ -2,7 +2,7 @@
 # skips with its reason.
 #
 #   checks   the lock matches pyproject.toml; every riseup.* and tests.* import resolves.
-#   tests    the test suite on Linux, the slow E4 pathway suite apart.
+#   tests    the test suite on Linux, in four parts side by side, the slow E4 pathway suite apart.
 #   wheel    build the sdist and the wheel, check their metadata, install the wheel with the
 #            dashboard and the E4 and EmbracePlus extras into a clean environment on Linux,
 #            Windows and macOS, and import every module and run every command's --help there.
@@ -51,6 +51,10 @@ jobs:
 
   tests:
     if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -67,10 +71,14 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Install the development environment from the lock
         run: uv sync --frozen
+      # Every test file falls in exactly one part: the files, largest first, dealt out in turn.
       - name: The test suite, the E4 pathway suite apart
-        run: >-
-          uv run --frozen pytest -q -rs -p no:cacheprovider --durations=25
-          --ignore=tests/preprocessing/datasets/e4
+        run: |
+          find tests -name 'test_*.py' -not -path 'tests/preprocessing/datasets/e4/*' -print0 \
+            | xargs -0 ls -S | awk 'NR % 4 == ${{ matrix.part }}' > "$RUNNER_TEMP/files"
+          wc -l "$RUNNER_TEMP/files"
+          test -s "$RUNNER_TEMP/files"
+          uv run --frozen pytest -q -rs -p no:cacheprovider --durations=25 $(cat "$RUNNER_TEMP/files")
 
   wheel:
     if: github.event_name != 'schedule'

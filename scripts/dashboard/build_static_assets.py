@@ -1,12 +1,9 @@
 #!/usr/bin/env python
 """
-Build the dashboard's packaged images from the original artwork.
+Build the dashboard's two wordmarks from the original artwork.
 
-Two jobs, both of which turn a file a designer produced into one the app can
-serve: the **wordmark**, which ships twice because the app follows the reader's
-theme, and the **workflow diagram**, which is merely made small enough to
-inline. The diagram is not packaged until it is redrawn, and its step runs only
-where its original is present.
+The **wordmark** ships twice because the app follows the reader's theme. (The
+Home tab's figure is drawn by ``docs/scripts/overview_figure.py``.)
 
 The app follows the reader's light or dark theme, and **one flat image cannot
 serve both**. To clear a 3:1 contrast ratio against white *and* against a dark
@@ -33,15 +30,6 @@ group goes missing, a new one appears or a shape sits outside every group.
 Each output is written out rather than patched into the source, so it carries
 the geometry and nothing else: no editor metadata and no title.
 
-The workflow diagram
---------------------
-Resized and quantised, and **its white background is kept**. The diagram is
-black line art -- frame, arrows, labels -- over pastel fills, so keying the
-white out would leave the fills floating with every outline and label erased on
-a dark page. It is therefore drawn on a white card in both themes, which is
-what the stylesheet's ``--riseup-figure`` token is for. Revisit when the
-diagram itself is redrawn.
-
 The colours are **not defined here**. They come from
 ``riseup.dashboard.style.LIGHT`` and ``riseup.dashboard.style.DARK``, which are
 the same constants the page tokens and the Streamlit theme are built from -- so
@@ -62,7 +50,6 @@ import pathlib
 import sys
 import xml.etree.ElementTree as ET
 
-from PIL import Image
 
 from riseup.dashboard import style
 
@@ -84,15 +71,6 @@ ROLES: dict[str, str] = {
 }
 
 _SVG = "http://www.w3.org/2000/svg"
-
-#: The workflow diagram: the original, the copy the app would draw, and how wide
-#: it is written. The page never draws it above ~1,100 CSS pixels, and the original is
-#: 1,580 wide and 355 KB -- which the page would carry as ~470 KB of base64.
-DIAGRAM_SOURCE = "workflow-source.png"
-DIAGRAM = "workflow.png"
-DIAGRAM_WIDTH = 1200
-DIAGRAM_COLOURS = 128
-
 
 def read_groups(source: pathlib.Path) -> tuple[str, dict[str, list[str]]]:
     """The artwork's ``viewBox`` and, per named group, its paths' ``d`` attributes.
@@ -149,16 +127,6 @@ def wordmark(view_box: str, groups: dict[str, list[str]], palette: style.Palette
     )
 
 
-def build_diagram(source: pathlib.Path, target: pathlib.Path) -> None:
-    """Resize and quantise the workflow diagram, white background and all."""
-    diagram = Image.open(source).convert("RGB")
-    height = round(DIAGRAM_WIDTH * diagram.size[1] / diagram.size[0])
-    diagram = diagram.resize((DIAGRAM_WIDTH, height), Image.LANCZOS)
-    diagram.quantize(colors=DIAGRAM_COLOURS, method=Image.MEDIANCUT).save(
-        target, optimize=True
-    )
-
-
 def run(args: argparse.Namespace) -> int:
     static = pathlib.Path(style.__file__).parent / "static"
     artwork = static / ARTWORK
@@ -167,10 +135,9 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     targets = {palette: static / palette.logo for palette in (style.LIGHT, style.DARK)}
-    diagram_source, diagram = static / DIAGRAM_SOURCE, static / DIAGRAM
 
     # The OVERWRITE guard, before any work.
-    existing = [path for path in (*targets.values(), diagram) if path.exists()]
+    existing = [path for path in targets.values() if path.exists()]
     if existing and not args.overwrite:
         print(
             f"\n{'!' * 70}\n  REFUSING TO OVERWRITE\n"
@@ -187,12 +154,6 @@ def run(args: argparse.Namespace) -> int:
             f"{palette.ink_deep} / {palette.ink_mid} / {palette.ink_accent}  "
             f"{target.stat().st_size / 1024:.0f} KiB"
         )
-
-    if diagram_source.is_file():
-        build_diagram(diagram_source, diagram)
-        print(f"{diagram.name:22} {diagram.stat().st_size / 1024:.0f} KiB")
-    else:
-        print(f"no {DIAGRAM_SOURCE}; the diagram was not rebuilt")
     return 0
 
 

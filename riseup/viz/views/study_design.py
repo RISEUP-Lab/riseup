@@ -11,12 +11,12 @@ analyses this root supports, ``compose.analyses_for``; the people in several sta
 ``tests/experiments/test_layering.py``). This module turns them into what the page lists and says:
 
 - :func:`analysis_choices` -- one row per analysis the page lists (never one the library keeps to itself, status
-  ``library``: self-supervised pre-training), in one of four states (:data:`AVAILABLE`, :data:`UNVALIDATED`,
-  :data:`UNAVAILABLE`, :data:`PLANNED`), and the label files each may read; :func:`analysis_groups`, ①'s two
+  ``library``: self-supervised pre-training; nor one not built, status ``planned``), in one of four states
+  (:data:`AVAILABLE`, :data:`UNVALIDATED`, :data:`UNAVAILABLE`, :data:`PLANNED`), and the label files each may read; :func:`analysis_groups`, ①'s two
   groups, the analyses whose models learn from labels (:data:`LEARN_FROM_LABELS`) and those that learn without
   them; :func:`analysis_label`,
   :func:`analysis_caption` and :func:`state_words` -- each analysis's name, what it does, why it matters and its
-  state on this dataset (for the ones the page does not run, :data:`COMMAND_LINE_WORDS` or :data:`PLANNED_WORDS`
+  state on this dataset (for one the page does not run, :data:`COMMAND_LINE_WORDS`
   and nothing more), and :data:`NEEDS_WORDS`, what a waiting analysis needs, made in a pane
   below; :func:`not_ready_notice`, the box under an analysis picked that cannot run yet, only for a reason no pane
   below can fix; :func:`waiting_words`, why a label file of the right kind cannot be used yet, in the same words where a
@@ -164,7 +164,6 @@ __all__ = [
     "PLANNED",
     "COMMAND_LINE_WORDS",
     "PLANNED_ICON",
-    "PLANNED_WORDS",
     "READY_WORDS",
     "TOGETHER_WORDS",
     "SESSIONS_COUNT_WORDS",
@@ -237,10 +236,9 @@ UNAVAILABLE: str = "unavailable"
 #: An analysis the dashboard does not run.
 PLANNED: str = "planned"
 
-#: The label for an analysis the dashboard does not run, by whether the library runs it: one built and run from a
-#: terminal (status ``command_line``), and one not built (status ``planned``). Not clickable, no date, no command.
+#: The label for an analysis the dashboard does not run: one built and run from a terminal (status
+#: ``command_line``). Not clickable, no date, no command. One not built (status ``planned``) is not listed at all.
 COMMAND_LINE_WORDS: str = "Runs from a terminal, under development."
-PLANNED_WORDS: str = "Not built."
 
 #: The icon an analysis the dashboard does not run is listed with (a Material Symbol, in Streamlit's Markdown).
 PLANNED_ICON: str = ":material/construction:"
@@ -263,7 +261,7 @@ DESCRIBE_READY_WORDS: str = "Ready on this dataset to describe everyone. To hold
 #: The statuses of ``models.tasks.analyses.STATUSES``, as the page reads them: run here; run from a terminal, under
 #: development; and kept in the library, never listed (``tests/viz/test_study_design_view.py`` builds its
 #: frame from the library's own statuses).
-_DASHBOARD, _COMMAND_LINE, _LIBRARY = "dashboard", "command_line", "library"
+_DASHBOARD, _COMMAND_LINE = "dashboard", "command_line"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,7 +340,7 @@ def analysis_choices(frame: pd.DataFrame) -> tuple[AnalysisChoice, ...]:
     """Each analysis of ``compose.analyses_for``'s frame as the page lists it, in the frame's order. **Pure.**
 
     An analysis whose status is ``library`` (self-supervised pre-training: in the library and its documentation, never
-    on the page) is left out; the library's report keeps its row.
+    on the page) or ``planned`` (not built) is left out; the library's report keeps its row.
 
     ``frame`` holds one row per (analysis, label file) with ``analysis``, ``labelling``, ``supported``,
     ``validated``, ``reason``, ``needs`` (``tasks.support.check_analyses``) and the analysis's ``name``, ``asks``,
@@ -358,7 +356,7 @@ def analysis_choices(frame: pd.DataFrame) -> tuple[AnalysisChoice, ...]:
         rows = frame.loc[frame["analysis"].astype(str) == key]
         first = rows.iloc[0]
         status = str(first["status"])
-        if status == _LIBRARY:
+        if status not in (_DASHBOARD, _COMMAND_LINE):
             continue
         supported = rows["supported"].fillna(False).astype(bool).to_numpy()
         validated = rows["validated"].fillna(False).astype(bool).to_numpy()
@@ -439,8 +437,7 @@ def state_words(choice: AnalysisChoice, *, describe_ready: bool = False) -> str:
     Ready (a clustering of everyone too: the outcome pane says nothing validates it); ready to describe everyone
     where only the held-out designs wait for a split (``describe_ready``, :func:`ready_to_describe`:
     :data:`DESCRIBE_READY_WORDS`); what it needs, where a pane below makes it (:data:`NEEDS_WORDS`); the library's
-    reason otherwise; or, for one the dashboard does not run, :data:`COMMAND_LINE_WORDS` (run from a terminal) or
-    :data:`PLANNED_WORDS`, in bold.
+    reason otherwise; or, for one the dashboard does not run, :data:`COMMAND_LINE_WORDS`, in bold.
     """
     if choice.state in (AVAILABLE, UNVALIDATED):
         return READY_WORDS
@@ -450,7 +447,7 @@ def state_words(choice: AnalysisChoice, *, describe_ready: bool = False) -> str:
         if choice.needs in NEEDS_WORDS:
             return NEEDS_WORDS[choice.needs]
         return "Not ready on this dataset" + (f": {choice.reason.rstrip('.')}." if choice.reason else ".")
-    return f"**{COMMAND_LINE_WORDS if choice.command_line else PLANNED_WORDS}**"
+    return f"**{COMMAND_LINE_WORDS}**"
 
 
 def analysis_label(choice: AnalysisChoice) -> str:
@@ -477,10 +474,9 @@ ANALYSIS_ONE_CHOICE_WORDS: str = "Choose one analysis: choosing in either list c
 ANALYSIS_GROUP_HEADINGS: dict[bool, str] = {True: "Models that learn from labels",
                                             False: "Models that learn without labels"}
 
-#: Said under the heading of the analyses that learn without labels: labels may still choose or judge.
-WITHOUT_LABELS_CAPTION: str = ("Labels never guide these models, but they may choose whom a model sees (normative "
-                               "modelling's reference group, such as healthy controls) or judge what it finds (the "
-                               "episodes a novelty detector should flag, the categories clusters are compared with).")
+#: Said under the heading of the analyses that learn without labels: labels may still judge.
+WITHOUT_LABELS_CAPTION: str = ("Labels never guide these models, but they may judge what a model finds (the episodes a "
+                               "novelty detector should flag, the categories clusters are compared with).")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -495,7 +491,7 @@ class AnalysisGroup:
 
 def analysis_groups(choices: t.Sequence[AnalysisChoice]) -> tuple[AnalysisGroup, ...]:
     """①'s analyses in two groups, those that learn from labels (:data:`LEARN_FROM_LABELS`) and those that learn
-    without them; within each, the ones the dashboard runs before the planned ones, each in ``choices``' order. A
+    without them; within each, the ones the dashboard runs before the others, each in ``choices``' order. A
     group with no analysis is left out. **Pure.**"""
     groups = []
     for learns in (True, False):
