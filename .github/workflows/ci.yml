@@ -71,11 +71,12 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Install the development environment from the lock
         run: uv sync --frozen
-      # Every test file falls in exactly one part: the files, largest first, dealt out in turn.
+      # Every test file falls in exactly one part: the files, largest first, dealt out in turn. Each part then runs
+      # folder by folder: pytest loses a folder's shared fixtures if it comes back to it from the folder above.
       - name: The test suite, the E4 pathway suite apart
         run: |
           find tests -name 'test_*.py' -not -path 'tests/preprocessing/datasets/e4/*' -print0 \
-            | xargs -0 ls -S | awk 'NR % 4 == ${{ matrix.part }}' > "$RUNNER_TEMP/files"
+            | xargs -0 ls -S | awk 'NR % 4 == ${{ matrix.part }}' | LC_ALL=C sort > "$RUNNER_TEMP/files"
           wc -l "$RUNNER_TEMP/files"
           test -s "$RUNNER_TEMP/files"
           uv run --frozen pytest -q -rs -p no:cacheprovider --durations=25 $(cat "$RUNNER_TEMP/files")
